@@ -428,9 +428,14 @@ OUTPUT FIELDS (--fields):
         /// Only sessions with this user tag (repeatable; all must match)
         #[arg(long = "tag", value_name = "TAG", help_heading = "Filters")]
         tags: Vec<String>,
-        /// Filter by role (user, assistant, tool_use, tool_result)
-        #[arg(long, help_heading = "Filters")]
-        role: Option<String>,
+        /// Filter by role (user, assistant, tool_use, tool_result); repeatable or comma-separated
+        #[arg(
+            long = "role",
+            value_name = "ROLE",
+            value_delimiter = ',',
+            help_heading = "Filters"
+        )]
+        roles: Vec<String>,
         /// Filter by tool name (e.g., Read, Edit, Bash)
         #[arg(long, help_heading = "Filters")]
         tool: Option<String>,
@@ -1225,7 +1230,10 @@ pub(crate) struct SearchRequest {
     /// Only sessions carrying every one of these user tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tags: Vec<String>,
-    /// Record role such as user, assistant, tool_use, or tool_result.
+    /// Record roles such as user, assistant, tool_use, or tool_result. Empty matches every role.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) roles: Vec<String>,
+    /// A single record role, merged into `roles`.
     pub(crate) role: Option<String>,
     /// Tool name such as Read, Edit, or Bash.
     pub(crate) tool: Option<String>,
@@ -1569,7 +1577,7 @@ pub fn run() -> Result<()> {
             cwd,
             project,
             tags,
-            role,
+            roles,
             tool,
             session,
             source,
@@ -1603,7 +1611,7 @@ pub fn run() -> Result<()> {
                 cwd,
                 project,
                 tags,
-                role,
+                roles,
                 tool,
                 session,
                 source,
@@ -3317,7 +3325,7 @@ fn run_search(
     cwd: Option<PathBuf>,
     project: Option<String>,
     tags: Vec<String>,
-    role: Option<String>,
+    roles: Vec<String>,
     tool: Option<String>,
     session: Option<String>,
     source: Option<SourceFilter>,
@@ -3377,7 +3385,7 @@ fn run_search(
             sort_by_timestamp: sort == SortBy::Ts,
             mode,
             conversation_filters: cwd.is_some()
-                || role.is_some()
+                || !roles.is_empty()
                 || tool.is_some()
                 || session.is_some()
                 || !tags.is_empty()
@@ -3395,7 +3403,7 @@ fn run_search(
             cwd,
             project,
             tags,
-            role,
+            roles,
             tool,
             session,
             source,
@@ -3425,7 +3433,7 @@ fn run_search(
         cwd,
         project,
         tags,
-        role,
+        roles,
         tool,
         session,
         source,
@@ -3497,7 +3505,7 @@ struct MemorySurfaceSearchArgs {
     cwd: Option<PathBuf>,
     project: Option<String>,
     tags: Vec<String>,
-    role: Option<String>,
+    roles: Vec<String>,
     tool: Option<String>,
     session: Option<String>,
     source: Option<SourceFilter>,
@@ -3584,7 +3592,7 @@ fn collect_search_with_memories(
         cwd,
         project,
         tags,
-        role,
+        roles,
         tool,
         session,
         source,
@@ -3610,7 +3618,7 @@ fn collect_search_with_memories(
     if limit == 0 || limit > 500 {
         return Err(anyhow!("limit must be between 1 and 500"));
     }
-    let conversation_only_filters = role.is_some()
+    let conversation_only_filters = !roles.is_empty()
         || tool.is_some()
         || session.is_some()
         || !tags.is_empty()
@@ -3671,7 +3679,7 @@ fn collect_search_with_memories(
             cwd: cwd.clone(),
             project: project.clone(),
             tags,
-            role,
+            roles,
             tool,
             session,
             source,
@@ -3896,7 +3904,7 @@ struct SearchCollectRequest {
     cwd: Option<PathBuf>,
     project: Option<String>,
     tags: Vec<String>,
-    role: Option<String>,
+    roles: Vec<String>,
     tool: Option<String>,
     session: Option<String>,
     source: Option<SourceFilter>,
@@ -4063,7 +4071,7 @@ pub(crate) fn native_request(paths: &Paths, operation: crate::native::Operation)
                     cwd: None,
                     tags: Vec::new(),
                     project,
-                    role: None,
+                    roles: Vec::new(),
                     tool: None,
                     session: None,
                     source: parse_source_filter(source)?,
@@ -4192,7 +4200,7 @@ fn collect_search_with_auto_index(
         cwd,
         project,
         tags,
-        role,
+        roles,
         tool,
         session,
         source,
@@ -4230,7 +4238,7 @@ fn collect_search_with_auto_index(
     let options = QueryOptions {
         query,
         project,
-        role,
+        roles,
         tool,
         session_id: session,
         session_scope: None,
@@ -4271,7 +4279,8 @@ fn collect_search_with_auto_index(
         &SearchSpec {
             query: options.query.clone(),
             project: options.project,
-            role: options.role,
+            roles: options.roles,
+            role: None,
             tool: options.tool,
             session_id: options.session_id,
             session_scope: None,
@@ -4565,8 +4574,13 @@ fn project_located_results(
     Ok(output)
 }
 
-pub(crate) fn mcp_search(root: Option<PathBuf>, request: SearchRequest) -> Result<Value> {
+pub(crate) fn mcp_search(root: Option<PathBuf>, mut request: SearchRequest) -> Result<Value> {
     validate_mcp_search_request(&request)?;
+    if let Some(role) = request.role.take()
+        && !request.roles.contains(&role)
+    {
+        request.roles.push(role);
+    }
     let source = parse_source_filter(request.source)?;
     if request.content == SearchContent::Dreams {
         let results = collect_dream_search(DreamSearchArgs {
@@ -4579,7 +4593,7 @@ pub(crate) fn mcp_search(root: Option<PathBuf>, request: SearchRequest) -> Resul
             sort_by_timestamp: request.sort == McpSearchSort::Ts,
             mode: request.mode.into(),
             conversation_filters: request.cwd.is_some()
-                || request.role.is_some()
+                || !request.roles.is_empty()
                 || request.tool.is_some()
                 || request.session.is_some()
                 || !request.tags.is_empty()
@@ -4602,7 +4616,7 @@ pub(crate) fn mcp_search(root: Option<PathBuf>, request: SearchRequest) -> Resul
                 cwd: request.cwd.map(PathBuf::from),
                 tags: request.tags,
                 project: request.project,
-                role: request.role,
+                roles: request.roles,
                 tool: request.tool,
                 session: request.session,
                 source,
@@ -4637,7 +4651,7 @@ pub(crate) fn mcp_search(root: Option<PathBuf>, request: SearchRequest) -> Resul
         cwd: request.cwd.map(PathBuf::from),
         tags: request.tags,
         project: request.project,
-        role: request.role,
+        roles: request.roles,
         tool: request.tool,
         session: request.session,
         source,
@@ -6051,7 +6065,7 @@ pub(crate) fn collect_session_count(
         let scopes = index.fast_session_scopes_matching_query(&QueryOptions {
             query,
             project: request.project,
-            role: None,
+            roles: Vec::new(),
             tool: None,
             session_id: request.session_id,
             session_scope: None,
@@ -9616,6 +9630,18 @@ mod tests {
         assert!(request.additional_queries.is_empty());
         assert!(request.machines.is_empty());
         assert_eq!(request.origin, SessionOrigin::Regular);
+    }
+
+    #[test]
+    fn mcp_search_request_takes_a_role_set_and_a_lone_role() {
+        let request: SearchRequest = serde_json::from_value(serde_json::json!({
+            "query": "needle",
+            "roles": ["user", "assistant"],
+            "role": "tool_use"
+        }))
+        .unwrap();
+        assert_eq!(request.roles, ["user", "assistant"]);
+        assert_eq!(request.role.as_deref(), Some("tool_use"));
     }
 
     #[test]

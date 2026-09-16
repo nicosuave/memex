@@ -984,3 +984,46 @@ fn sessions_json_wraps_the_same_entries_as_jsonl() {
     assert!(rendered.contains("session"));
     assert!(rendered.contains("test"));
 }
+
+#[test]
+fn search_role_accepts_a_set_by_comma_or_repetition() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(Some(temp.path().to_path_buf())).unwrap();
+    std::fs::write(
+        temp.path().join("config.toml"),
+        "auto_index_on_search = false\n",
+    )
+    .unwrap();
+    let index = SearchIndex::open_or_create(&paths.index).unwrap();
+    let mut writer = index.writer().unwrap();
+    for (id, role) in [
+        (1, "user"),
+        (2, "assistant"),
+        (3, "tool_use"),
+        (4, "tool_result"),
+    ] {
+        let mut record = record(id, "shared rolefilter needle".into());
+        record.role = role.into();
+        index.add_record(&mut writer, &record).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+
+    let roles = |args: &[&str]| {
+        let mut search = vec!["search", "rolefilter", "--machine", "local"];
+        search.extend_from_slice(args);
+        let mut roles = values(temp.path(), &search)
+            .into_iter()
+            .map(|hit| hit["role"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        roles.sort();
+        roles
+    };
+    assert_eq!(roles(&["--role", "user,assistant"]), ["assistant", "user"]);
+    assert_eq!(
+        roles(&["--role", "user", "--role", "tool_result"]),
+        ["tool_result", "user"]
+    );
+    assert_eq!(roles(&["--role", "tool_use"]), ["tool_use"]);
+    assert_eq!(roles(&[]), ["assistant", "tool_result", "tool_use", "user"]);
+}

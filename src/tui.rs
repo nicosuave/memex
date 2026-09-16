@@ -5468,7 +5468,7 @@ fn sessions_from_query(
     let options = QueryOptions {
         query: query.to_string(),
         project: project.map(|s| s.to_string()),
-        role: None,
+        roles: Vec::new(),
         tool: None,
         session_id: None,
         session_scope: None,
@@ -6039,6 +6039,7 @@ fn run_search_request(
             &SearchSpec {
                 query: request.query.clone(),
                 project,
+                roles: Vec::new(),
                 role: None,
                 tool: None,
                 session_id: None,

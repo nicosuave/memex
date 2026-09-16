@@ -56,6 +56,11 @@ pub const SEARCH_TEXT_BUDGET: usize = 2_000;
 pub struct SearchSpec {
     pub query: String,
     pub project: Option<String>,
+    /// Roles a record may carry to match; empty matches every role.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// A single role, as clients before `roles` sent one. Merged into `roles`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     pub tool: Option<String>,
     pub session_id: Option<String>,
@@ -87,6 +92,17 @@ pub struct SearchSpec {
 }
 
 impl SearchSpec {
+    /// Every role asked for, whether by `roles` or by a lone `role`.
+    fn requested_roles(&self) -> Vec<String> {
+        let mut roles = self.roles.clone();
+        if let Some(role) = &self.role
+            && !roles.contains(role)
+        {
+            roles.push(role.clone());
+        }
+        roles
+    }
+
     fn abbreviate(&self, records: &mut [(f32, Record)]) {
         let Some(limit) = self.text_limit else {
             return;
@@ -110,7 +126,7 @@ impl SearchSpec {
         QueryOptions {
             query: self.query.clone(),
             project: self.project.clone(),
-            role: self.role.clone(),
+            roles: self.requested_roles(),
             tool: self.tool.clone(),
             session_id: self.session_id.clone(),
             session_scope: self.session_scope.clone(),
@@ -131,7 +147,7 @@ fn search_filtered_records(
     options: &QueryOptions,
 ) -> Result<Vec<(f32, Record)>> {
     let has_filters = options.project.is_some()
-        || options.role.is_some()
+        || !options.roles.is_empty()
         || options.tool.is_some()
         || options.session_id.is_some()
         || options.session_scope.is_some()
@@ -3929,10 +3945,7 @@ fn matches_filters(record: &Record, options: &QueryOptions) -> bool {
         .project
         .as_ref()
         .is_none_or(|project| record.project == *project)
-        && options
-            .role
-            .as_ref()
-            .is_none_or(|role| record.role == *role)
+        && (options.roles.is_empty() || options.roles.contains(&record.role))
         && options
             .tool
             .as_ref()
@@ -4399,10 +4412,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_spec_asks_for_the_roles_it_lists_and_the_one_it_carries() {
+        let listed: SearchSpec = serde_json::from_str(
+            r#"{"query":"q","limit":5,"mode":"lexical","recency_weight":1.0,
+                "recency_half_life_days":30.0,"roles":["user","assistant"]}"#,
+        )
+        .expect("roles");
+        assert_eq!(
+            listed.requested_roles(),
+            vec!["user".to_string(), "assistant".to_string()]
+        );
+
+        let lone: SearchSpec = serde_json::from_str(
+            r#"{"query":"q","limit":5,"mode":"lexical","recency_weight":1.0,
+                "recency_half_life_days":30.0,"role":"tool_use"}"#,
+        )
+        .expect("role");
+        assert_eq!(lone.requested_roles(), vec!["tool_use".to_string()]);
+
+        let neither: SearchSpec = serde_json::from_str(
+            r#"{"query":"q","limit":5,"mode":"lexical","recency_weight":1.0,
+                "recency_half_life_days":30.0}"#,
+        )
+        .expect("neither");
+        assert!(neither.requested_roles().is_empty());
+    }
+
     fn search_spec(mode: SearchMode) -> SearchSpec {
         SearchSpec {
             query: "query readiness".to_string(),
             project: None,
+            roles: Vec::new(),
             role: None,
             tool: None,
             session_id: None,
@@ -5163,7 +5204,7 @@ mod tests {
 
         let mut spec = search_spec(SearchMode::Semantic);
         spec.project = Some("memex".to_string());
-        spec.role = Some("assistant".to_string());
+        spec.roles = vec!["assistant".to_string()];
         spec.tool = Some("Read".to_string());
         spec.session_id = Some("session".to_string());
         spec.session_scope = Some(vec![SessionScopeKey {

@@ -160,6 +160,7 @@ pub(super) fn run(args: WhyArgs) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(" OR "),
             project: None,
+            roles: Vec::new(),
             role: Some("tool_result".into()),
             tool: None,
             session_id: None,
