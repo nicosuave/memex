@@ -140,15 +140,24 @@ struct StagingCleanup {
     staging_dir: PathBuf,
     final_dir: PathBuf,
     segment_owner: PathBuf,
+    finalized: AtomicBool,
+}
+
+impl StagingCleanup {
+    fn finalize(&self) -> Result<()> {
+        storage::publish_staging_generation(&self.staging_dir, &self.final_dir)?;
+        self.finalized.store(true, AtomicOrdering::Release);
+        Ok(())
+    }
 }
 
 impl Drop for StagingCleanup {
     fn drop(&mut self) {
-        // If the final directory exists, CURRENT may already reference this owner even
-        // if a later publication step failed. Never reclaim its segments here.
+        // A finalized generation may have handed this owner to later generations,
+        // even if a publication step failed or GC removed its own final directory.
         if self.staging_dir.exists()
             && fs::remove_dir_all(&self.staging_dir).is_ok()
-            && !self.final_dir.exists()
+            && !*self.finalized.get_mut()
         {
             let _ = fs::remove_dir_all(&self.segment_owner);
         }
@@ -812,6 +821,7 @@ impl SearchIndex {
             staging_dir: staging_dir.clone(),
             final_dir: generations.join(&generation_name),
             segment_owner: dir.join("segments").join(&generation_name),
+            finalized: AtomicBool::new(false),
         };
         #[cfg(target_os = "macos")]
         let durability = storage::StagingDurability::prepare(dir, &staging_dir)?;
@@ -1014,7 +1024,9 @@ impl SearchIndex {
                 &committed,
             )?;
             pending.directory.sync_for_publication()?;
-            storage::publish_staging_generation(&pending.staging_dir, final_dir)
+            pending
+                .cleanup
+                .finalize()
                 .with_context(|| format!("publish index generation {}", pending.generation_name))?;
         }
         #[cfg(windows)]
@@ -5564,6 +5576,7 @@ mod tests {
             staging_dir: staging.clone(),
             final_dir: temp.path().join(GENERATIONS_DIR).join(&owner),
             segment_owner: temp.path().join("segments").join(&owner),
+            finalized: AtomicBool::new(false),
         };
         // Adoption succeeds, then metadata copying fails against this directory.
         assert!(
@@ -5641,11 +5654,7 @@ mod tests {
             )
             .unwrap();
         let owner = pending.cleanup.segment_owner.clone();
-        let published = temp
-            .path()
-            .join(GENERATIONS_DIR)
-            .join(&pending.generation_name);
-        storage::publish_staging_generation(&pending.staging_dir, &published).unwrap();
+        pending.cleanup.finalize().unwrap();
         atomic_write_current(temp.path(), &pending.generation_name).unwrap();
         // Model a sync failure after CURRENT changed but before published was marked.
         assert!(!pending.published.load(AtomicOrdering::Acquire));
