@@ -42,7 +42,7 @@ fn core_indexes_searches_reads_and_rebuilds_from_native_paths() {
     let home = temp.path();
     let root = home.join("memex données");
     let source = home.join("agent logs");
-    let path = source.join("test.jsonl");
+    let path = source.join("native-path-session.jsonl");
     let cwd = home.join("project résumé");
     let recorded_cwd = cwd.join("nested");
     fs::create_dir_all(&recorded_cwd).unwrap();
