@@ -63,8 +63,11 @@ jobs:
           version: 1.30.0
           cache-generation: windows-core-v1
 
-      - name: Check core and test targets
-        run: mbx clippy --locked --all-targets --features profiling -- -D warnings
+      - name: Lint the Windows core
+        run: mbx clippy --locked -- -D warnings
+
+      - name: Check test targets and profiling
+        run: mbx check --locked --all-targets --features profiling
 
       - name: Test indexing, search, transcript reads, and rebuild
         run: mbx test --locked --test claude_profiles_cli core_indexes_searches_reads_and_rebuilds_from_native_paths
