@@ -18,7 +18,8 @@ fn run(home: &Path, root: &Path, arguments: &[&str]) -> Output {
         .unwrap();
     assert!(
         output.status.success(),
-        "{}",
+        "{arguments:?} exited with {}: {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     output
@@ -34,6 +35,96 @@ fn transcript(home: &Path, relative: &str, session: &str) {
         ),
     )
     .unwrap();
+}
+
+#[test]
+fn core_indexes_searches_reads_and_rebuilds_from_native_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let root = home.join("memex données");
+    let source = home.join("agent logs");
+    let path = source.join("native-path-session.jsonl");
+    let cwd = home.join("project résumé");
+    let recorded_cwd = cwd.join("nested");
+    fs::create_dir_all(&recorded_cwd).unwrap();
+    #[cfg(not(windows))]
+    let recorded_cwd = recorded_cwd.canonicalize().unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("config.toml"), "auto_index_on_search = false\n").unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "{}\r\n",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "native-path-user",
+                "sessionId": "native-path-session",
+                "cwd": recorded_cwd,
+                "timestamp": "2026-10-11T10:00:00Z",
+                "message": {"role": "user", "content": "nativepath needle"}
+            })
+        ),
+    )
+    .unwrap();
+    let source_args = [
+        "--only-source",
+        "claude",
+        "--claude-path",
+        source.to_str().unwrap(),
+        "--no-embeddings",
+    ];
+
+    for command in [&["index"][..], &["index", "rebuild"][..]] {
+        let indexed = run(home, &root, &[command, &source_args].concat());
+        let search_args = [
+            "search",
+            "nativepath",
+            "--format",
+            "jsonl",
+            "--machine",
+            "local",
+        ];
+        let unscoped = run(home, &root, &search_args);
+        assert!(
+            String::from_utf8_lossy(&unscoped.stdout).contains("native-path-session"),
+            "unscoped search missed the indexed record; index output: {}",
+            String::from_utf8_lossy(&indexed.stdout)
+        );
+        let scope = ["--cwd", cwd.to_str().unwrap(), "--trace"];
+        let search = run(home, &root, &[search_args.as_slice(), &scope].concat());
+        let hit: Value = serde_json::from_slice(&search.stdout).unwrap_or_else(|error| {
+            panic!(
+                "parse search output: {error}; stdout: {}; stderr: {}",
+                String::from_utf8_lossy(&search.stdout),
+                String::from_utf8_lossy(&search.stderr)
+            )
+        });
+        assert_eq!(hit["session_id"], "native-path-session");
+        assert_eq!(
+            Path::new(hit["source_path"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            path.canonicalize().unwrap()
+        );
+        let page = run(
+            home,
+            &root,
+            &["session", "native-path-session", "--machine", "local"],
+        );
+        assert!(
+            String::from_utf8(page.stdout)
+                .unwrap()
+                .contains("nativepath needle")
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("state/retrieval-traces.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
 }
 
 fn index(home: &Path, root: &Path) {

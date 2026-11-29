@@ -7,6 +7,19 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
+pub(crate) use crate::windows::{try_lock_with_metadata, unlock_with_metadata};
+
+#[cfg(not(windows))]
+pub(crate) fn try_lock_with_metadata(file: &File) -> Result<(), TryLockError> {
+    file.try_lock()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn unlock_with_metadata(file: &File) -> std::io::Result<()> {
+    file.unlock()
+}
+
 pub const INGEST_LEASE_TIMEOUT: Duration = Duration::from_secs(30);
 const INGEST_LEASE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -53,7 +66,7 @@ impl IngestLease {
 
     fn try_acquire_path(path: PathBuf, operation: String) -> Result<LeaseAttempt> {
         let mut file = open_lease_file(&path)?;
-        match file.try_lock() {
+        match try_lock_with_metadata(&file) {
             Ok(()) => {
                 write_holder(&mut file, operation)?;
                 Ok(LeaseAttempt::Acquired(Self { file }))
@@ -96,7 +109,7 @@ impl IngestLease {
 impl Drop for IngestLease {
     fn drop(&mut self) {
         let _ = self.file.set_len(0);
-        let _ = self.file.unlock();
+        let _ = unlock_with_metadata(&self.file);
     }
 }
 
@@ -109,9 +122,9 @@ pub fn is_embedding_held(paths: &Paths) -> bool {
     let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
         return false;
     };
-    match file.try_lock() {
+    match try_lock_with_metadata(&file) {
         Ok(()) => {
-            let _ = file.unlock();
+            let _ = unlock_with_metadata(&file);
             false
         }
         Err(TryLockError::WouldBlock) => true,
@@ -123,9 +136,9 @@ fn is_path_held_by(path: &Path, pid: u32) -> bool {
     let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
         return false;
     };
-    match file.try_lock() {
+    match try_lock_with_metadata(&file) {
         Ok(()) => {
-            let _ = file.unlock();
+            let _ = unlock_with_metadata(&file);
             false
         }
         Err(TryLockError::WouldBlock) => read_holder(path).is_some_and(|holder| holder.pid == pid),

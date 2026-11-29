@@ -679,7 +679,11 @@ fn activate(
     checkpoint(connection)?;
     failure.check("after_checkpoint")?;
     failure.check("before_database_sync")?;
-    File::open(location(state_path, DATABASE)?)?.sync_all()?;
+    File::options()
+        .read(true)
+        .write(cfg!(windows))
+        .open(location(state_path, DATABASE)?)?
+        .sync_all()?;
     failure.check("after_database_file_sync")?;
     super::super::sync_directory(super::super::parent_directory(state_path)?)?;
     failure.check("after_database_sync")?;
@@ -767,7 +771,11 @@ fn publish_backup(
             return Err(error.error.into());
         }
         verify_backup(&path, error.file.as_file_mut())?;
-        File::open(&path)?.sync_all()?;
+        File::options()
+            .read(true)
+            .write(cfg!(windows))
+            .open(&path)?
+            .sync_all()?;
     }
     super::super::sync_directory(super::super::parent_directory(state_path)?)
 }

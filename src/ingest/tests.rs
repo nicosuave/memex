@@ -1,7 +1,8 @@
 use super::discovery::{
-    FILE_IDENTITY_PREFIX_BYTES, Narrowing, changed_ns, discovered_metadata, file_identity,
-    modified_ns, prepare_refresh, unchanged_file_metadata,
+    FILE_IDENTITY_PREFIX_BYTES, Narrowing, discovered_metadata, file_identity, prepare_refresh,
 };
+#[cfg(unix)]
+use super::discovery::{changed_ns, modified_ns, unchanged_file_metadata};
 use super::execution::{
     RecordSender, build_parser_thread_pool, catch_parser_panic, execute_refresh, finish_file_task,
     parse_claude_file, parse_codex_session, parse_copilot_session, parse_pi_file, record_channel,
@@ -6105,6 +6106,7 @@ fn bob_ingest_accepts_custom_database_names_and_skips_unreadable_ones() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn bob_exclusions_match_the_real_directory_of_a_symlinked_database() {
     use crate::sources::bob::fixtures;

@@ -23,7 +23,7 @@ dialoguer = "0.11"
 chrono = { version = "0.4", features = ["serde"] }
 directories = "5.0"
 fastembed = { version = "5.17.4", default-features = false, features = ["hf-hub-native-tls"] }
-model2vec-rs = "0.1.4"
+model2vec-rs = { version = "0.1.4", default-features = false }
 # Keeps ort's download-binaries default off under feature unification.
 ort = { version = "2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "api-22"] }
 ndarray = { version = "0.17", default-features = false }
@@ -86,6 +86,18 @@ sha2 = { version = "0.10", features = ["asm"] }
 ort = { version = "2.0.0-rc.13", default-features = false, features = ["coreml"] }
 fsevent-sys = "4"
 
+[target.'cfg(not(windows))'.dependencies]
+model2vec-rs = { version = "0.1.4", features = ["onig"] }
+
+[target.'cfg(windows)'.dependencies]
+# Model2Vec's onig feature also enables esaxx_fast, whose C++ build forces a
+# static MSVC runtime. Enable the tokenizer features for loading and inference.
+model2vec-tokenizers = { package = "tokenizers", version = "0.21", default-features = false, features = ["onig", "http", "progressbar"] }
+# The prebuilt Windows ONNX Runtime distribution includes DirectML. Memex
+# still selects the CPU provider by default.
+ort = { version = "2.0.0-rc.13", default-features = false, features = ["directml"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO"] }
+
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
@@ -108,6 +120,10 @@ pkg-url = "{ repo }/releases/download/v{ version }/memex-{ version }-linux-x86_6
 
 [package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
 pkg-url = "{ repo }/releases/download/v{ version }/memex-{ version }-linux-arm64.tar.gz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/memex-{ version }-windows-x86_64.zip"
+pkg-fmt = "zip"
 
 [[bench]]
 name = "index"

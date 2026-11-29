@@ -1567,6 +1567,13 @@ impl AnalyticsWriter {
                 ..SessionMetadata::default()
             };
         };
+        // Windows transcripts can record an 8.3 alias for an existing directory. Scope
+        // arguments already resolve aliases, so store the resolved path for matching too.
+        #[cfg(windows)]
+        let cwd = std::fs::canonicalize(&cwd)
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .unwrap_or(cwd);
         let mut git = GitMetadata::from(self.repositories.resolve(Path::new(&cwd)));
         if key.source == SourceKind::Kiro && git.repo_project.is_none() && !Path::new(&cwd).exists()
         {
@@ -2855,6 +2862,13 @@ fn session_selection_sql(
     }
     push_tag_clauses(tags, &mut clauses, &mut values);
     if let Some(cwd) = cwd {
+        // The Windows API returns verbatim paths from canonicalize; transcripts and existing
+        // catalogs can hold ordinary drive/UNC paths with either separator.
+        #[cfg(windows)]
+        let cwd = cwd
+            .replace('\\', "/")
+            .replace("//?/UNC/", "//")
+            .replace("//?/", "");
         let root = cwd.trim_end_matches('/').to_string();
         // Escape LIKE wildcards so a path like /tmp/foo_bar doesn't also
         // match sessions under /tmp/fooXbar.
@@ -2862,7 +2876,21 @@ fn session_selection_sql(
             .replace('\\', "\\\\")
             .replace('%', "\\%")
             .replace('_', "\\_");
+        #[cfg(not(windows))]
         clauses.push("(cwd = ? OR cwd LIKE ? ESCAPE '\\' OR git_root = ?)".to_string());
+        #[cfg(windows)]
+        {
+            let normalize = |column| {
+                format!(
+                    "replace(replace(replace({column}, '\\', '/'), '//?/UNC/', '//'), '//?/', '')"
+                )
+            };
+            let cwd = normalize("cwd");
+            let git_root = normalize("git_root");
+            clauses.push(format!(
+                "({cwd} = ? COLLATE NOCASE OR {cwd} LIKE ? ESCAPE '\\' OR {git_root} = ? COLLATE NOCASE)"
+            ));
+        }
         values.push(rusqlite::types::Value::Text(root.clone()));
         values.push(rusqlite::types::Value::Text(format!("{escaped}/%")));
         values.push(rusqlite::types::Value::Text(root));

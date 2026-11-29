@@ -41,6 +41,8 @@ pub mod vector_backfill;
 pub mod watch;
 pub mod web;
 pub mod web_auth;
+#[cfg(windows)]
+mod windows;
 
 pub mod vector_transfer;
 

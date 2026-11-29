@@ -32,7 +32,25 @@ cargo install cargo-binstall
 cargo binstall --locked --git https://github.com/nicosuave/memex
 ```
 
-Prebuilt for macOS arm64 and Linux x86_64/arm64; other targets fall back to compiling from source.
+Prebuilt for macOS arm64, Linux x86_64/arm64, and Windows x64 (MSVC).
+
+### Windows (x64)
+
+On Windows 11, download `memex-VERSION-windows-x86_64.zip` from the
+[GitHub releases](https://github.com/nicosuave/memex/releases). Extract
+`memex.exe` into a directory on PATH. Windows builds use the system DirectML
+library. The default embedding provider is CPU.
+
+```powershell
+memex index --no-embeddings
+memex search "deployment rollback" --format text
+memex daemon run --no-embeddings
+```
+
+Use Ctrl+C to stop the foreground daemon. Check it from another terminal with
+`memex daemon status`. Automatic service registration is available on macOS
+and Linux. To upgrade on Windows, exit the running processes, replace
+`memex.exe` from the new release, and run `memex skill update`.
 
 ### Cargo (Build from source)
 
@@ -41,6 +59,9 @@ Prebuilt for macOS arm64 and Linux x86_64/arm64; other targets fall back to comp
 sudo apt update && sudo apt install -y build-essential libssl-dev pkg-config
 cargo install --locked --git https://github.com/nicosuave/memex
 ```
+
+On Windows, use the x64 MSVC Rust toolchain and Visual Studio Build Tools with
+the Desktop development with C++ workload and a Windows 11 SDK.
 
 ### Native Mac App
 
@@ -133,8 +154,8 @@ The shared `memex-search` skill is installed once at
 For Claude Code, use `memex skill install --target claude`; its copy lives at
 `~/.claude/skills/memex-search/SKILL.md`.
 
-Launching `memex` in a human terminal offers an update when a newer release is
-available. Press Enter to update Memex and refresh its installed skill copies, or
+On macOS and Linux, launching `memex` in a human terminal offers an update when a
+newer release is available. Press Enter to update Memex and refresh its installed skill copies, or
 choose no to continue into the TUI. Homebrew installs run `brew update` followed by
 `brew upgrade` for the formula recorded in the installation receipt (`memex` for
 Homebrew core, or the fully qualified tap formula); skills are refreshed by the

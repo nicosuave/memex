@@ -40,6 +40,65 @@ jobs:
       - name: Check Nix daemon activation
         run: bash nix/tests/activation.sh
 
+  windows-core:
+    name: Windows core (x64)
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Set up Boxington
+        uses: jdx/mr-boxington-action@a20e1ffcd962370fb2b6045c13b7b349f7b03386
+        with:
+          # Native Windows build script execution was fixed in Boxington 1.27.
+          version: 1.30.0
+          cache-generation: windows-core-v1
+
+      - name: Test indexing, search, transcript reads, and rebuild
+        run: mbx test --locked --test claude_profiles_cli core_indexes_searches_reads_and_rebuilds_from_native_paths
+
+      - name: Test daemon watches and locks
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          mbx test --locked --test daemon_cli daemon_event_mode_indexes_new_transcripts_without_resync
+          mbx test --locked --lib daemon_runtime::tests
+          mbx test --locked --lib lease::tests
+
+      - name: Test vector storage
+        run: mbx test --locked --lib vector::tests
+
+      - name: Test index publication recovery
+        run: mbx test --locked --lib failed_publication_after_rename_preserves_current_segment_owner
+
+      - name: Test MCP over stdio
+        run: mbx test --locked --test mcp_stdio handshake_catalog_errors_and_eof
+
+      - name: Lint the Windows core
+        run: mbx clippy --locked -- -D warnings
+
+      - name: Check test targets and profiling
+        run: mbx check --locked --all-targets --features profiling
+
+      - name: Build and upload Windows CLI
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          mbx build --locked --target-dir target
+          & ./target/debug/memex.exe --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: memex-windows-x86_64
+          path: target/debug/memex.exe
+          if-no-files-found: error
+
   frontend:
     runs-on: ubuntu-latest
     steps:

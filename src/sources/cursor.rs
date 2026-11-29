@@ -402,6 +402,12 @@ fn stable_turn_bucket(value: &str) -> u32 {
 pub fn usage_databases() -> Vec<PathBuf> {
     let user = if cfg!(target_os = "macos") {
         super::common::home().join("Library/Application Support/Cursor/User")
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| super::common::home().join("AppData/Roaming"))
+            .join("Cursor/User")
     } else {
         super::common::home().join(".config/Cursor/User")
     };

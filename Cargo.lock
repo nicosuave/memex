@@ -3119,6 +3119,7 @@ dependencies = [
  "tantivy",
  "tempfile",
  "tiny_http",
+ "tokenizers 0.21.4",
  "tokenizers 0.22.2",
  "tokio",
  "toml",
@@ -3130,6 +3131,7 @@ dependencies = [
  "url",
  "usearch",
  "walkdir",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

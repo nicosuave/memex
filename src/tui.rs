@@ -7551,9 +7551,9 @@ fn list_index_from_mouse(pos: ratatui::layout::Position, area: Rect, len: usize)
 mod tests {
     use super::*;
     use crate::types::{RecordLinks, SourceKind};
-    use ratatui::{
-        TerminalOptions, Viewport, backend::TestBackend, buffer::Buffer, widgets::Widget,
-    };
+    #[cfg(unix)]
+    use ratatui::{TerminalOptions, Viewport};
+    use ratatui::{backend::TestBackend, buffer::Buffer, widgets::Widget};
     use std::hint::black_box;
 
     fn create_stale_schema_index(dir: &std::path::Path) {
@@ -7873,6 +7873,7 @@ mod tests {
     }
 
     /// `(source, session id, flat project, repository project, last activity, kind)`.
+    #[cfg(unix)]
     type FixtureSession = (
         SourceKind,
         &'static str,
@@ -7884,6 +7885,7 @@ mod tests {
 
     /// One session per entry, each a single user record in the index and, unless named in
     /// `index_only`, in the session catalog. Refreshing before a read is off.
+    #[cfg(unix)]
     fn seed_machine(root: &std::path::Path, sessions: &[FixtureSession], index_only: &[&str]) {
         use crate::analytics::AnalyticsWriter;
 
@@ -7927,6 +7929,7 @@ mod tests {
     /// `legacy` ignores the project grouping as Memex 0.24 through 0.33 do, `old` predates the
     /// sessions operation, and `offline` is unreachable. The fake `ssh` logs every host it is
     /// asked to reach.
+    #[cfg(unix)]
     struct FederatedFixture {
         paths: Paths,
         config: UserConfig,
@@ -7936,6 +7939,7 @@ mod tests {
         temp: tempfile::TempDir,
     }
 
+    #[cfg(unix)]
     impl FederatedFixture {
         /// Callers hold `env_lock()` for as long as the fixture lives: it prepends the fake
         /// `ssh` to `PATH` and pins every machine's source roots inside its directory.
@@ -8102,8 +8106,10 @@ cat '{peers}'/"$host.response"
     }
 
     /// A listed session as `(machine, session id, project, last activity)`.
+    #[cfg(unix)]
     type ListedRow = (String, String, String, u64);
 
+    #[cfg(unix)]
     fn row(machine: &str, session_id: &str, project: &str, ts: u64) -> ListedRow {
         (
             machine.to_string(),
@@ -8113,6 +8119,7 @@ cat '{peers}'/"$host.response"
         )
     }
 
+    #[cfg(unix)]
     #[test]
     fn federated_home_list_reads_session_catalogs_and_falls_back_for_old_peers() {
         let _lock = crate::test_support::env_lock();
@@ -8152,6 +8159,7 @@ cat '{peers}'/"$host.response"
         assert_eq!(old.snippet, format!("opening of {}", old.session_id));
     }
 
+    #[cfg(unix)]
     #[test]
     fn federated_home_list_applies_every_filter_on_each_machine() {
         use crate::analytics::SessionKindFilter;
@@ -8225,6 +8233,7 @@ cat '{peers}'/"$host.response"
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn federated_home_list_for_only_local_contacts_no_peer() {
         let _lock = crate::test_support::env_lock();
@@ -8243,6 +8252,7 @@ cat '{peers}'/"$host.response"
         assert!(fixture.take_ssh_log().is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn federated_home_list_lists_local_from_its_index_without_a_session_catalog() {
         let _lock = crate::test_support::env_lock();

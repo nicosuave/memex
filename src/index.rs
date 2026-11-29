@@ -132,21 +132,33 @@ struct PendingGeneration {
     published: AtomicBool,
     _staging_lease: Arc<GenerationLease>,
     directory: storage::SharedDirectory,
-    _cleanup: StagingCleanup,
+    cleanup: StagingCleanup,
 }
 
 #[derive(Debug)]
 struct StagingCleanup {
     staging_dir: PathBuf,
+    final_dir: PathBuf,
     segment_owner: PathBuf,
+    finalized: AtomicBool,
+}
+
+impl StagingCleanup {
+    fn finalize(&self) -> Result<()> {
+        storage::publish_staging_generation(&self.staging_dir, &self.final_dir)?;
+        self.finalized.store(true, AtomicOrdering::Release);
+        Ok(())
+    }
 }
 
 impl Drop for StagingCleanup {
     fn drop(&mut self) {
-        // After the generation rename, CURRENT may already reference this owner even
-        // if a later publication sync failed. Only an unrenamed staging directory
-        // can be discarded, and inherited owners belong to other generations.
-        if self.staging_dir.exists() && fs::remove_dir_all(&self.staging_dir).is_ok() {
+        // A finalized generation may have handed this owner to later generations,
+        // even if a publication step failed or GC removed its own final directory.
+        if self.staging_dir.exists()
+            && fs::remove_dir_all(&self.staging_dir).is_ok()
+            && !*self.finalized.get_mut()
+        {
             let _ = fs::remove_dir_all(&self.segment_owner);
         }
     }
@@ -807,7 +819,9 @@ impl SearchIndex {
         fs::create_dir(&staging_dir)?;
         let cleanup = StagingCleanup {
             staging_dir: staging_dir.clone(),
+            final_dir: generations.join(&generation_name),
             segment_owner: dir.join("segments").join(&generation_name),
+            finalized: AtomicBool::new(false),
         };
         #[cfg(target_os = "macos")]
         let durability = storage::StagingDurability::prepare(dir, &staging_dir)?;
@@ -828,7 +842,7 @@ impl SearchIndex {
             published: AtomicBool::new(false),
             _staging_lease: staging_lease,
             directory: directory.clone(),
-            _cleanup: cleanup,
+            cleanup,
         });
         let index = if staging_dir.join("meta.json").exists() {
             let existing = Index::open(directory.clone())?;
@@ -996,29 +1010,30 @@ impl SearchIndex {
         }
 
         let _store_guard = storage::lock_store(&pending.index_root)?;
-        if pending.staging_dir.exists() {
+        let final_dir = &pending.cleanup.final_dir;
+        if !final_dir.exists() {
+            anyhow::ensure!(
+                pending.staging_dir.exists(),
+                "index generation {} has neither staging nor published data",
+                pending.generation_name
+            );
             let committed = committed_files(&self.index)?;
             pending.directory.prepare_publication(
                 &pending.index_root,
                 &pending.generation_name,
                 &committed,
             )?;
-        }
-        let final_dir = pending
-            .index_root
-            .join(GENERATIONS_DIR)
-            .join(&pending.generation_name);
-        if pending.staging_dir.exists() {
             pending.directory.sync_for_publication()?;
-            fs::rename(&pending.staging_dir, &final_dir)
+            pending
+                .cleanup
+                .finalize()
                 .with_context(|| format!("publish index generation {}", pending.generation_name))?;
-        } else if !final_dir.exists() {
-            bail!(
-                "index generation {} has neither staging nor published data",
-                pending.generation_name
-            );
         }
-        pending.directory.seal_at(&final_dir)?;
+        #[cfg(windows)]
+        pending
+            .directory
+            .pin_generation(Arc::new(acquire_generation_lease(final_dir)?));
+        pending.directory.seal_at(final_dir)?;
         fsync_directory(&pending.index_root.join(GENERATIONS_DIR))?;
         atomic_write_current(&pending.index_root, &pending.generation_name)?;
         pending.published.store(true, AtomicOrdering::Release);
@@ -2581,7 +2596,8 @@ fn validate_committed_generation(generation: &Path) -> Result<u64> {
 fn create_generation_lease_file(generation: &Path) -> Result<()> {
     let file = OpenOptions::new()
         .create(true)
-        .append(true)
+        .truncate(false)
+        .write(true)
         .open(generation.join(GENERATION_LEASE_FILE))?;
     fsync_file(&file)?;
     Ok(())
@@ -2596,7 +2612,7 @@ fn acquire_generation_lease(generation: &Path) -> Result<GenerationLease> {
         }
         Err(error) => return Err(error.into()),
     };
-    lock_generation_shared(&file)?;
+    file.lock_shared()?;
     Ok(GenerationLease { file: Some(file) })
 }
 
@@ -2714,45 +2730,20 @@ fn prune_legacy_index_files_with_sync(
     Ok(())
 }
 
-#[cfg(unix)]
-fn lock_generation_shared(file: &File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(unix))]
-fn lock_generation_shared(_file: &File) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
 fn try_lock_generation_exclusive(generation: &Path) -> Result<Option<File>> {
-    use std::os::fd::AsRawFd;
+    use std::fs::TryLockError;
+
     let path = generation.join(GENERATION_LEASE_FILE);
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(file));
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error.into()),
     }
-    let error = io::Error::last_os_error();
-    let raw_error = error.raw_os_error();
-    if raw_error == Some(libc::EWOULDBLOCK) || raw_error == Some(libc::EAGAIN) {
-        Ok(None)
-    } else {
-        Err(error.into())
-    }
-}
-
-#[cfg(not(unix))]
-fn try_lock_generation_exclusive(_generation: &Path) -> Result<Option<File>> {
-    Ok(None)
 }
 
 fn atomic_write_current(index_root: &Path, generation_name: &str) -> Result<()> {
@@ -5583,7 +5574,9 @@ mod tests {
         fs::create_dir_all(staging.join("meta.json")).unwrap();
         let cleanup = StagingCleanup {
             staging_dir: staging.clone(),
+            final_dir: temp.path().join(GENERATIONS_DIR).join(&owner),
             segment_owner: temp.path().join("segments").join(&owner),
+            finalized: AtomicBool::new(false),
         };
         // Adoption succeeds, then metadata copying fails against this directory.
         assert!(
@@ -5626,7 +5619,7 @@ mod tests {
                 &committed_files(&update.index).unwrap(),
             )
             .unwrap();
-        let abandoned_owner = pending._cleanup.segment_owner.clone();
+        let abandoned_owner = pending.cleanup.segment_owner.clone();
         assert!(abandoned_owner.is_dir());
         drop(update);
         assert!(!abandoned_owner.exists());
@@ -5660,12 +5653,8 @@ mod tests {
                 &committed_files(&index.index).unwrap(),
             )
             .unwrap();
-        let owner = pending._cleanup.segment_owner.clone();
-        let published = temp
-            .path()
-            .join(GENERATIONS_DIR)
-            .join(&pending.generation_name);
-        fs::rename(&pending.staging_dir, &published).unwrap();
+        let owner = pending.cleanup.segment_owner.clone();
+        pending.cleanup.finalize().unwrap();
         atomic_write_current(temp.path(), &pending.generation_name).unwrap();
         // Model a sync failure after CURRENT changed but before published was marked.
         assert!(!pending.published.load(AtomicOrdering::Acquire));

@@ -89,8 +89,9 @@ fn uri_path(path: &Path) -> String {
     let mut out = String::new();
     for byte in path.to_string_lossy().bytes() {
         match byte {
-            b'?' | b'#' | b'%' | b' ' => out.push_str(&format!("%{byte:02X}")),
-            _ => out.push(byte as char),
+            b'?' | b'#' | b'%' => out.push_str(&format!("%{byte:02X}")),
+            b'!'..=b'~' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out

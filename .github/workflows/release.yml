@@ -89,6 +89,38 @@ jobs:
             memex-*.tar.gz
             memex-*.sha256
 
+  build-windows:
+    runs-on: windows-2025
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Package
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          $binary = './target/x86_64-pc-windows-msvc/release/memex.exe'
+          & $binary --version
+          $artifact = "memex-${version}-windows-x86_64.zip"
+          Compress-Archive -LiteralPath $binary -DestinationPath $artifact
+          $sha = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $artifact" | Set-Content -Encoding ascii "$artifact.sha256"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: memex-windows-x86_64
+          path: |
+            memex-*.zip
+            memex-*.sha256
+          if-no-files-found: error
+
   build-qt-appimage:
     # ONNX Runtime 1.28's Linux binaries require glibc 2.38+, making Ubuntu
     # 24.04 the oldest supported Ubuntu LTS for the bundled memex CLI.
@@ -129,7 +161,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [build-macos, build-linux]
+    needs: [build-macos, build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts

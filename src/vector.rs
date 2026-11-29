@@ -160,8 +160,7 @@ impl VectorIndex {
         let index_path = storage.path.join("usearch.index");
         let ids_path = storage.path.join("doc_ids.bin");
         let index = Index::new(&IndexOptions::default())?;
-        index
-            .load(path_str(&index_path)?)
+        load_index(&index, &index_path)
             .with_context(|| format!("load vector index {}", index_path.display()))?;
 
         let ids_bytes = fs::read(&ids_path)
@@ -304,7 +303,7 @@ impl VectorIndex {
             let index_path = temporary.join("usearch.index");
             let ids_path = temporary.join("doc_ids.bin");
             let meta_path = temporary.join("meta.json");
-            self.index.save(path_str(&index_path)?)?;
+            save_index(&self.index, &index_path)?;
             save_doc_ids(&ids_path, &self.doc_id_set)?;
             save_metadata(
                 &meta_path,
@@ -521,18 +520,66 @@ fn unique_generation_name() -> String {
     format!("generation-{nanos}-{}-{sequence}", std::process::id())
 }
 
+#[cfg(not(windows))]
 fn path_str(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| anyhow!("invalid path: {}", path.display()))
 }
 
+#[cfg(not(windows))]
+fn load_index(index: &Index, path: &Path) -> Result<()> {
+    index.load(path_str(path)?)?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn save_index(index: &Index, path: &Path) -> Result<()> {
+    index.save(path_str(path)?)?;
+    Ok(())
+}
+
+// Use Rust's Unicode-aware file APIs on Windows. USearch takes narrow filenames.
+#[cfg(windows)]
+fn load_index(index: &Index, path: &Path) -> Result<()> {
+    let file = fs::File::open(path)?;
+    // SAFETY: published vector generations are immutable.
+    let bytes = unsafe { memmap2::Mmap::map(&file)? };
+    index.load_from_buffer(&bytes)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn save_index(index: &Index, path: &Path) -> Result<()> {
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.set_len(index.serialized_length() as u64)?;
+    // SAFETY: the file has just been created in the writer's private staging directory.
+    let mut bytes = unsafe { memmap2::MmapMut::map_mut(&file)? };
+    index.save_to_buffer(&mut bytes)?;
+    bytes.flush()?;
+    Ok(())
+}
+
 fn sync_file(path: &Path) -> Result<()> {
+    fs::File::options()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)?
+        .sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn sync_directory(path: &Path) -> Result<()> {
     fs::File::open(path)?.sync_all()?;
     Ok(())
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
-    fs::File::open(path)?.sync_all()?;
+#[cfg(windows)]
+fn sync_directory(_path: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -820,23 +867,22 @@ mod tests {
     #[test]
     fn test_save_and_reload() {
         let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("vector données");
 
         // Create and populate index
         {
-            let mut idx = VectorIndex::open_or_create(tmp.path(), 64, Some("test")).unwrap();
+            let mut idx = VectorIndex::open_or_create(&root, 64, Some("test")).unwrap();
             let v1 = make_vector(64, 1.0);
             let v2 = make_vector(64, 2.0);
             idx.add(100, &v1).unwrap();
             idx.add(200, &v2).unwrap();
             idx.save().unwrap();
-            let pointer: VectorGenerationPointer = serde_json::from_slice(
-                &fs::read(tmp.path().join(CURRENT_GENERATION_FILE)).unwrap(),
-            )
-            .unwrap();
+            let pointer: VectorGenerationPointer =
+                serde_json::from_slice(&fs::read(root.join(CURRENT_GENERATION_FILE)).unwrap())
+                    .unwrap();
             assert_eq!(pointer.version, 1);
             assert!(
-                tmp.path()
-                    .join(GENERATIONS_DIR)
+                root.join(GENERATIONS_DIR)
                     .join(pointer.generation)
                     .join("usearch.index")
                     .is_file()
@@ -845,7 +891,7 @@ mod tests {
 
         // Reload and verify
         {
-            let idx = VectorIndex::open(tmp.path()).unwrap();
+            let idx = VectorIndex::open(&root).unwrap();
             assert!(idx.contains(100));
             assert!(idx.contains(200));
             assert!(!idx.contains(300));

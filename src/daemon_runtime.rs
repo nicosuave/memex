@@ -5,6 +5,7 @@
 //! authority to send signals to a PID.
 
 use crate::config::Paths;
+use crate::lease::{try_lock_with_metadata, unlock_with_metadata};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions, TryLockError};
@@ -42,7 +43,7 @@ impl DaemonRuntime {
             .write(true)
             .open(lock_path(paths))
             .context("failed to open daemon runtime lock")?;
-        match lock.try_lock() {
+        match try_lock_with_metadata(&lock) {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 return Err(anyhow!(
@@ -109,7 +110,7 @@ impl Drop for DaemonRuntime {
         // Remove metadata while still holding the lock. Never unlink the lock
         // file: another opener must always contend on the same inode.
         let _ = std::fs::remove_file(&self.state_path);
-        let _ = self.lock.unlock();
+        let _ = unlock_with_metadata(&self.lock);
     }
 }
 
@@ -146,9 +147,9 @@ pub fn read(paths: &Paths) -> Result<Option<RuntimeInfo>> {
 }
 
 fn is_locked(file: &File) -> Result<bool> {
-    match file.try_lock() {
+    match try_lock_with_metadata(file) {
         Ok(()) => {
-            file.unlock()?;
+            unlock_with_metadata(file)?;
             Ok(false)
         }
         Err(TryLockError::WouldBlock) => Ok(true),

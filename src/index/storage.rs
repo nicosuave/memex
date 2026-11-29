@@ -27,6 +27,17 @@ impl PublicationSync {
         file.sync_data()
     }
 
+    fn existing_file(&self, path: &Path) -> Result<()> {
+        // Windows requires write access to flush an existing file.
+        let file = File::options()
+            .read(true)
+            .write(cfg!(windows))
+            .open(path)
+            .with_context(|| format!("open publication file {}", path.display()))?;
+        self.file(&file)
+            .with_context(|| format!("flush publication file {}", path.display()))
+    }
+
     fn directory(&self, path: &Path) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         if let Some(durability) = &self.durability {
@@ -101,7 +112,7 @@ impl Manifest {
             fs::write(directory.join(FORMAT), FORMAT_VERSION)?;
         }
         if let Some(sync) = sync {
-            sync.file(&File::open(directory.join(FORMAT))?)?;
+            sync.existing_file(&directory.join(FORMAT))?;
             sync.directory(directory)?;
         }
         Ok(())
@@ -300,7 +311,7 @@ impl SharedDirectory {
         sync_owner(root, owner, &sync)?;
         for name in ["meta.json", ".managed.json"] {
             if !view.durable_metadata.contains(Path::new(name)) && view.path.join(name).is_file() {
-                sync.file(&File::open(view.path.join(name))?)?;
+                sync.existing_file(&view.path.join(name))?;
             }
         }
         next.write(&view.path, Some(&sync))?;
@@ -587,6 +598,33 @@ pub(super) fn open_directory(root: &Path, path: &Path) -> Result<Box<dyn Directo
             _generation_lease: None,
         }))
     }
+}
+
+#[cfg(not(windows))]
+pub(super) fn publish_staging_generation(staging: &Path, target: &Path) -> Result<()> {
+    Ok(fs::rename(staging, target)?)
+}
+
+#[cfg(windows)]
+pub(super) fn publish_staging_generation(staging: &Path, target: &Path) -> Result<()> {
+    // Windows cannot rename a directory containing open files. The staging lease
+    // and searchers can stay alive because the manifest already points to the shared
+    // segment store. Publish a fresh directory containing only the sealed metadata.
+    let parent = target.parent().context("published generation directory")?;
+    let sealed = tempfile::Builder::new().prefix(".gc-").tempdir_in(parent)?;
+    let sync = PublicationSync::default();
+    for name in [FORMAT, MANIFEST, "meta.json", ".managed.json"] {
+        let source = staging.join(name);
+        if name == ".managed.json" && !source.try_exists()? {
+            continue;
+        }
+        let destination = sealed.path().join(name);
+        fs::copy(source, &destination)?;
+        sync.existing_file(&destination)?;
+    }
+    create_generation_lease_file(sealed.path())?;
+    fs::rename(sealed.path(), target)?;
+    Ok(())
 }
 
 pub(super) fn index_root(generation: &Path) -> &Path {
