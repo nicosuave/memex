@@ -31,7 +31,9 @@ subsets, and Memex splits them so cached tokens are not billed twice. Rows goose
 carries forward without a model name (schema upgrades, edited conversations)
 count toward the totals and stay unpriced.
 
-`--cost auto` prefers a provider-stored request cost and otherwise applies the versioned built-in API price catalog. `--cost source` uses only stored costs; `--cost reprice` always applies the catalog. Calculated costs are API-equivalent estimates, not subscription charges. Events with unknown models or prices remain in token totals and are reported as unpriced.
+`--cost auto` prefers the stored cost, including an explicit zero, and uses the bundled `genai-prices` catalog when the source allows estimation. `--cost source` uses only stored costs. `--cost reprice` applies the catalog to all events with token usage. The report identifies the offline catalog version in `price_catalog`.
+
+Calculated costs estimate what the recorded tokens would cost at API rates, including for subscription usage. Memex uses the recorded time and prompt length. Aggregate rows use base rates because their individual prompt lengths are unknown. An explicit provider must match the catalog. When the provider is missing, Memex lets the catalog infer it from the model. Unmatched models and consumed input or output with no positive catalog charge stay in token totals as unpriced. This includes free models whose catalog entries have empty price cards.
 
 Each source also reports prompt-cache efficiency: the cache hit rate, plus an estimate of cache waste — prompt tokens that were in the previous request's prompt but were re-billed at input rates instead of read from cache, priced at catalog rates and attributed to idle gaps past the cache TTL or model switches where those apply. Waste is estimated per transcript file chain and errs toward undercounting: subagent sidechains, ambiguous dedupe deltas, and prompts that shrink past compaction are not counted.
 

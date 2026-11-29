@@ -8,7 +8,7 @@ use super::compact::UsageAssembly;
 use super::facts::{read_fact_assembly, read_fact_points, scan_usage_from_facts};
 use super::filter::filtered_events;
 use super::merge::{MergedPos, MergedView, filtered_merged_positions};
-use super::pricing::{PRICE_CATALOG_ID, RateCache, accumulate_usage_event, compute_cache_waste};
+use super::pricing::{PRICE_CATALOG_ID, accumulate_usage_event, compute_cache_waste};
 use super::scan::{FileFingerprint, SCANNERS};
 use super::snapshot::{
     MAX_PARTITIONS, MergedSnapshot, PartitionEntry, Snapshot, USAGE_SCAN_LOCK, ensure_snapshot,
@@ -379,16 +379,9 @@ fn scan_single(
         warnings: warnings.to_vec(),
         ..UsageReport::default()
     };
-    let mut rate_cache = RateCache::default();
     let pricing_start = Instant::now();
     for event in events.iter().map(|&index| assembled.view(index)) {
-        accumulate_usage_event(
-            &mut report,
-            &mut by_source,
-            &event,
-            query.cost_mode,
-            &mut rate_cache,
-        );
+        accumulate_usage_event(&mut report, &mut by_source, &event, query.cost_mode);
     }
     usage_timing(pricing_start, || {
         format!("pricing ({} events)", events.len())
@@ -435,16 +428,9 @@ fn scan_merged(query: &UsageQuery, merged: MergedSnapshot) -> Result<UsageReport
         ..UsageReport::default()
     };
     let view_at = |pos: &MergedPos| parts[pos.part as usize].view(pos.index as usize);
-    let mut rate_cache = RateCache::default();
     let pricing_start = Instant::now();
     for event in matches.iter().map(view_at) {
-        accumulate_usage_event(
-            &mut report,
-            &mut by_source,
-            &event,
-            query.cost_mode,
-            &mut rate_cache,
-        );
+        accumulate_usage_event(&mut report, &mut by_source, &event, query.cost_mode);
     }
     usage_timing(pricing_start, || {
         format!("pricing ({} events)", matches.len())
