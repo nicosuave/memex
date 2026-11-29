@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-/// Maps a transcript for one sequential pass and tells the kernel so, which widens its
+/// Maps a transcript for one sequential pass. On Unix, the hint widens the kernel's
 /// read-ahead window beyond what it does around an ordinary fault. A rebuild reads gigabytes
 /// of transcripts, so the difference is measurable there.
 ///
@@ -21,8 +21,9 @@ use walkdir::WalkDir;
 /// losing it would show up as a slow rebuild and nothing else.
 pub(crate) fn map_sequential(file: &std::fs::File) -> std::io::Result<memmap2::Mmap> {
     let mmap = unsafe { memmap2::Mmap::map(file)? };
+    #[cfg(unix)]
     let _advice = mmap.advise(memmap2::Advice::Sequential);
-    #[cfg(feature = "profiling")]
+    #[cfg(all(unix, feature = "profiling"))]
     if _advice.is_ok() {
         crate::profiling::count!("sources.mmap_advice_accepted", 1);
     } else {

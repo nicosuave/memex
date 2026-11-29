@@ -1263,6 +1263,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn configured_databases_match_through_symlinked_directories() {
         let _guard = crate::test_support::env_lock();
