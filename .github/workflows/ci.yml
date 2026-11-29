@@ -59,7 +59,8 @@ jobs:
       - name: Set up Boxington
         uses: jdx/mr-boxington-action@a20e1ffcd962370fb2b6045c13b7b349f7b03386
         with:
-          version: 1.11.0
+          # Native Windows build script execution was fixed in Boxington 1.27.
+          version: 1.30.0
           cache-generation: windows-core-v1
 
       - name: Check core and test targets
