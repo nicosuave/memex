@@ -76,22 +76,23 @@ fn core_indexes_searches_reads_and_rebuilds_from_native_paths() {
     ];
 
     for command in [&["index"][..], &["index", "rebuild"][..]] {
-        run(home, &root, &[command, &source_args].concat());
-        let search = run(
-            home,
-            &root,
-            &[
-                "search",
-                "nativepath",
-                "--format",
-                "jsonl",
-                "--machine",
-                "local",
-                "--cwd",
-                cwd.to_str().unwrap(),
-                "--trace",
-            ],
+        let indexed = run(home, &root, &[command, &source_args].concat());
+        let search_args = [
+            "search",
+            "nativepath",
+            "--format",
+            "jsonl",
+            "--machine",
+            "local",
+        ];
+        let unscoped = run(home, &root, &search_args);
+        assert!(
+            String::from_utf8_lossy(&unscoped.stdout).contains("native-path-session"),
+            "unscoped search missed the indexed record; index output: {}",
+            String::from_utf8_lossy(&indexed.stdout)
         );
+        let scope = ["--cwd", cwd.to_str().unwrap(), "--trace"];
+        let search = run(home, &root, &[search_args.as_slice(), &scope].concat());
         let hit: Value = serde_json::from_slice(&search.stdout).unwrap_or_else(|error| {
             panic!(
                 "parse search output: {error}; stdout: {}; stderr: {}",

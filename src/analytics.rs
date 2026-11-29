@@ -1567,6 +1567,13 @@ impl AnalyticsWriter {
                 ..SessionMetadata::default()
             };
         };
+        // Windows transcripts can record an 8.3 alias for an existing directory. Scope
+        // arguments already resolve aliases, so store the resolved path for matching too.
+        #[cfg(windows)]
+        let cwd = std::fs::canonicalize(&cwd)
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .unwrap_or(cwd);
         let mut git = GitMetadata::from(self.repositories.resolve(Path::new(&cwd)));
         if key.source == SourceKind::Kiro && git.repo_project.is_none() && !Path::new(&cwd).exists()
         {
