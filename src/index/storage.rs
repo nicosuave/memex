@@ -600,6 +600,33 @@ pub(super) fn open_directory(root: &Path, path: &Path) -> Result<Box<dyn Directo
     }
 }
 
+#[cfg(not(windows))]
+pub(super) fn publish_staging_generation(staging: &Path, target: &Path) -> Result<()> {
+    Ok(fs::rename(staging, target)?)
+}
+
+#[cfg(windows)]
+pub(super) fn publish_staging_generation(staging: &Path, target: &Path) -> Result<()> {
+    // Windows cannot rename a directory containing open files. The staging lease
+    // and searchers can stay alive because the manifest already points to the shared
+    // segment store. Publish a fresh directory containing only the sealed metadata.
+    let parent = target.parent().context("published generation directory")?;
+    let sealed = tempfile::Builder::new().prefix(".gc-").tempdir_in(parent)?;
+    let sync = PublicationSync::default();
+    for name in [FORMAT, MANIFEST, "meta.json", ".managed.json"] {
+        let source = staging.join(name);
+        if name == ".managed.json" && !source.try_exists()? {
+            continue;
+        }
+        let destination = sealed.path().join(name);
+        fs::copy(source, &destination)?;
+        sync.existing_file(&destination)?;
+    }
+    create_generation_lease_file(sealed.path())?;
+    fs::rename(sealed.path(), target)?;
+    Ok(())
+}
+
 pub(super) fn index_root(generation: &Path) -> &Path {
     if generation
         .parent()

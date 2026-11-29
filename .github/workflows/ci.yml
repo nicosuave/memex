@@ -76,6 +76,9 @@ jobs:
       - name: Test vector storage
         run: mbx test --locked --lib vector::tests
 
+      - name: Test index publication recovery
+        run: mbx test --locked --lib failed_publication_after_rename_preserves_current_segment_owner
+
       - name: Test MCP over stdio
         run: mbx test --locked --test mcp_stdio handshake_catalog_errors_and_eof
 

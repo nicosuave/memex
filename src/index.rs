@@ -132,21 +132,24 @@ struct PendingGeneration {
     published: AtomicBool,
     _staging_lease: Arc<GenerationLease>,
     directory: storage::SharedDirectory,
-    _cleanup: StagingCleanup,
+    cleanup: StagingCleanup,
 }
 
 #[derive(Debug)]
 struct StagingCleanup {
     staging_dir: PathBuf,
+    final_dir: PathBuf,
     segment_owner: PathBuf,
 }
 
 impl Drop for StagingCleanup {
     fn drop(&mut self) {
-        // After the generation rename, CURRENT may already reference this owner even
-        // if a later publication sync failed. Only an unrenamed staging directory
-        // can be discarded, and inherited owners belong to other generations.
-        if self.staging_dir.exists() && fs::remove_dir_all(&self.staging_dir).is_ok() {
+        // If the final directory exists, CURRENT may already reference this owner even
+        // if a later publication step failed. Never reclaim its segments here.
+        if self.staging_dir.exists()
+            && fs::remove_dir_all(&self.staging_dir).is_ok()
+            && !self.final_dir.exists()
+        {
             let _ = fs::remove_dir_all(&self.segment_owner);
         }
     }
@@ -807,6 +810,7 @@ impl SearchIndex {
         fs::create_dir(&staging_dir)?;
         let cleanup = StagingCleanup {
             staging_dir: staging_dir.clone(),
+            final_dir: generations.join(&generation_name),
             segment_owner: dir.join("segments").join(&generation_name),
         };
         #[cfg(target_os = "macos")]
@@ -828,7 +832,7 @@ impl SearchIndex {
             published: AtomicBool::new(false),
             _staging_lease: staging_lease,
             directory: directory.clone(),
-            _cleanup: cleanup,
+            cleanup,
         });
         let index = if staging_dir.join("meta.json").exists() {
             let existing = Index::open(directory.clone())?;
@@ -996,29 +1000,28 @@ impl SearchIndex {
         }
 
         let _store_guard = storage::lock_store(&pending.index_root)?;
-        if pending.staging_dir.exists() {
+        let final_dir = &pending.cleanup.final_dir;
+        if !final_dir.exists() {
+            anyhow::ensure!(
+                pending.staging_dir.exists(),
+                "index generation {} has neither staging nor published data",
+                pending.generation_name
+            );
             let committed = committed_files(&self.index)?;
             pending.directory.prepare_publication(
                 &pending.index_root,
                 &pending.generation_name,
                 &committed,
             )?;
-        }
-        let final_dir = pending
-            .index_root
-            .join(GENERATIONS_DIR)
-            .join(&pending.generation_name);
-        if pending.staging_dir.exists() {
             pending.directory.sync_for_publication()?;
-            fs::rename(&pending.staging_dir, &final_dir)
+            storage::publish_staging_generation(&pending.staging_dir, final_dir)
                 .with_context(|| format!("publish index generation {}", pending.generation_name))?;
-        } else if !final_dir.exists() {
-            bail!(
-                "index generation {} has neither staging nor published data",
-                pending.generation_name
-            );
         }
-        pending.directory.seal_at(&final_dir)?;
+        #[cfg(windows)]
+        pending
+            .directory
+            .pin_generation(Arc::new(acquire_generation_lease(final_dir)?));
+        pending.directory.seal_at(final_dir)?;
         fsync_directory(&pending.index_root.join(GENERATIONS_DIR))?;
         atomic_write_current(&pending.index_root, &pending.generation_name)?;
         pending.published.store(true, AtomicOrdering::Release);
@@ -5559,6 +5562,7 @@ mod tests {
         fs::create_dir_all(staging.join("meta.json")).unwrap();
         let cleanup = StagingCleanup {
             staging_dir: staging.clone(),
+            final_dir: temp.path().join(GENERATIONS_DIR).join(&owner),
             segment_owner: temp.path().join("segments").join(&owner),
         };
         // Adoption succeeds, then metadata copying fails against this directory.
@@ -5602,7 +5606,7 @@ mod tests {
                 &committed_files(&update.index).unwrap(),
             )
             .unwrap();
-        let abandoned_owner = pending._cleanup.segment_owner.clone();
+        let abandoned_owner = pending.cleanup.segment_owner.clone();
         assert!(abandoned_owner.is_dir());
         drop(update);
         assert!(!abandoned_owner.exists());
@@ -5636,12 +5640,12 @@ mod tests {
                 &committed_files(&index.index).unwrap(),
             )
             .unwrap();
-        let owner = pending._cleanup.segment_owner.clone();
+        let owner = pending.cleanup.segment_owner.clone();
         let published = temp
             .path()
             .join(GENERATIONS_DIR)
             .join(&pending.generation_name);
-        fs::rename(&pending.staging_dir, &published).unwrap();
+        storage::publish_staging_generation(&pending.staging_dir, &published).unwrap();
         atomic_write_current(temp.path(), &pending.generation_name).unwrap();
         // Model a sync failure after CURRENT changed but before published was marked.
         assert!(!pending.published.load(AtomicOrdering::Acquire));
