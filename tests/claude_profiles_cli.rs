@@ -18,7 +18,8 @@ fn run(home: &Path, root: &Path, arguments: &[&str]) -> Output {
         .unwrap();
     assert!(
         output.status.success(),
-        "{}",
+        "{arguments:?} exited with {}: {}",
+        output.status,
         String::from_utf8_lossy(&output.stderr)
     );
     output
