@@ -27,6 +27,17 @@ impl PublicationSync {
         file.sync_data()
     }
 
+    fn existing_file(&self, path: &Path) -> Result<()> {
+        // Windows requires write access to flush an existing file.
+        let file = File::options()
+            .read(true)
+            .write(cfg!(windows))
+            .open(path)
+            .with_context(|| format!("open publication file {}", path.display()))?;
+        self.file(&file)
+            .with_context(|| format!("flush publication file {}", path.display()))
+    }
+
     fn directory(&self, path: &Path) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         if let Some(durability) = &self.durability {
@@ -101,7 +112,7 @@ impl Manifest {
             fs::write(directory.join(FORMAT), FORMAT_VERSION)?;
         }
         if let Some(sync) = sync {
-            sync.file(&File::open(directory.join(FORMAT))?)?;
+            sync.existing_file(&directory.join(FORMAT))?;
             sync.directory(directory)?;
         }
         Ok(())
@@ -300,7 +311,7 @@ impl SharedDirectory {
         sync_owner(root, owner, &sync)?;
         for name in ["meta.json", ".managed.json"] {
             if !view.durable_metadata.contains(Path::new(name)) && view.path.join(name).is_file() {
-                sync.file(&File::open(view.path.join(name))?)?;
+                sync.existing_file(&view.path.join(name))?;
             }
         }
         next.write(&view.path, Some(&sync))?;

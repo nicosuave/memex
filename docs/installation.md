@@ -39,7 +39,7 @@ Prebuilt for macOS arm64, Linux x86_64/arm64, and Windows x64 (MSVC).
 On Windows 11, download `memex-VERSION-windows-x86_64.zip` from the
 [GitHub releases](https://github.com/nicosuave/memex/releases). Extract
 `memex.exe` into a directory on PATH. Windows builds use the system DirectML
-library; the default embedding provider is CPU.
+library. The default embedding provider is CPU.
 
 ```powershell
 memex index --no-embeddings
