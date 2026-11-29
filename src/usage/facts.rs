@@ -7,7 +7,7 @@
 use super::compact::{FilterFields, UsageAssembly, UsageAssemblyBuilder, UsageEventView};
 use super::filter::FilterPlan;
 use super::merge::{MergedPos, merge_runs};
-use super::pricing::{PRICE_CATALOG_ID, RateCache, accumulate_usage_event, compute_cache_waste};
+use super::pricing::{PRICE_CATALOG_ID, accumulate_usage_event, compute_cache_waste};
 use super::scan::{SCANNERS, source_ordinal};
 use super::usage_timing;
 use super::{
@@ -391,7 +391,6 @@ pub(crate) fn scan_usage_from_facts(
         ..UsageReport::default()
     };
     let mut by_source: HashMap<&'static str, UsageSummary> = HashMap::new();
-    let mut rate_cache = RateCache::default();
     // Time bounds already applied in SQL; remaining predicates match row-for-row
     // with the assembly path, in the same order.
     let matched: Vec<MergedPos> = order
@@ -400,13 +399,7 @@ pub(crate) fn scan_usage_from_facts(
         .filter(|pos| plan.matches(row_at(pos).filter_fields()))
         .collect();
     for event in matched.iter().map(|pos| row_at(pos).view()) {
-        accumulate_usage_event(
-            &mut report,
-            &mut by_source,
-            &event,
-            query.cost_mode,
-            &mut rate_cache,
-        );
+        accumulate_usage_event(&mut report, &mut by_source, &event, query.cost_mode);
     }
     for (source, waste) in compute_cache_waste(matched.iter().map(|pos| row_at(pos).view())) {
         report.cache_waste.absorb(&waste);

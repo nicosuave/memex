@@ -1,11 +1,11 @@
-//! Model pricing catalog and cache-waste estimation.
-//!
-//! The catalog is deliberately small and versioned: unknown models stay
-//! unpriced instead of inheriting a guessed family rate.
+//! Bundled model pricing and cache-waste estimation.
 
 use super::compact::UsageEventView;
 use super::{CacheWaste, CostMode, TokenBuckets, UsageEventData, UsageReport, UsageSummary};
-use std::collections::HashMap;
+use genai_prices::{Calculator, PriceRequest, Usage, UsageKey};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+use std::time::{Duration, UNIX_EPOCH};
 
 impl CacheWaste {
     pub(crate) fn absorb(&mut self, other: &CacheWaste) {
@@ -52,7 +52,6 @@ pub(crate) fn compute_cache_waste<'a>(
 ) -> HashMap<&'static str, CacheWaste> {
     let mut chains: HashMap<(&'a str, &'a str, &'a str), CacheChainState<'a>> = HashMap::new();
     let mut by_source: HashMap<&'static str, CacheWaste> = HashMap::new();
-    let mut rate_cache = RateCache::default();
     for event in events {
         if event.sidechain {
             continue;
@@ -103,8 +102,7 @@ pub(crate) fn compute_cache_waste<'a>(
                     let waste = by_source.entry(event.source).or_default();
                     waste.miss_count += 1;
                     waste.missed_tokens = waste.missed_tokens.saturating_add(missed);
-                    waste.missed_cost_usd +=
-                        cache_miss_cost_usd_cached(&event, missed, &mut rate_cache);
+                    waste.missed_cost_usd += cache_miss_cost_usd(&event, missed);
                     if model != prev.model {
                         waste.model_switch_misses += 1;
                     } else if event.timestamp_ms.saturating_sub(prev.timestamp_ms) >= CACHE_TTL_MS {
@@ -126,99 +124,28 @@ pub(crate) fn compute_cache_waste<'a>(
     by_source
 }
 
-/// Extra USD paid for `missed_tokens` vs. reading them from cache. Missed tokens can only
-/// land in the uncached-input or cache-write buckets, so the paid rate is the blend of this
-/// event's own paid buckets at catalog rates; 0 when the model is unpriced.
-#[allow(dead_code)]
+/// Value a miss by repricing the same prompt as a full cache hit. Keeping its length fixed
+/// preserves the request's price tier. Allocate the difference across the paid input tokens.
 fn cache_miss_cost_usd(event: &UsageEventView<'_>, missed_tokens: u64) -> f64 {
-    let mut cache = RateCache::default();
-    cache_miss_cost_usd_cached(event, missed_tokens, &mut cache)
-}
-
-fn cache_miss_cost_usd_cached(
-    event: &UsageEventView<'_>,
-    missed_tokens: u64,
-    cache: &mut RateCache,
-) -> f64 {
-    let Some(model) = event.model else {
-        return 0.0;
-    };
-    let Some(prices) = cache.prices_for(event.provider, model) else {
-        return 0.0;
-    };
-    let rates = prices.rates_for_event(event);
-    let cache_write_1h = event.tokens.cache_write_1h.min(event.tokens.cache_write);
-    let cache_write_5m = event.tokens.cache_write - cache_write_1h;
-    let paid_tokens = event
+    let paid = event
         .tokens
         .uncached_input
         .saturating_add(event.tokens.cache_write);
-    if paid_tokens == 0 {
+    if paid == 0 {
         return 0.0;
     }
-    // Rates are nano-USD per million tokens; dividing by a million yields nano-USD per token.
-    let paid_nanos = ((event.tokens.uncached_input as u128) * (rates.input as u128)
-        + (cache_write_5m as u128) * (rates.cache_write_5m as u128)
-        + (cache_write_1h as u128) * (rates.cache_write_1h as u128)) as f64
-        / 1_000_000.0;
-    let paid_per_token = paid_nanos / paid_tokens as f64;
-    let read_per_token = rates.cache_read as f64 / 1_000_000.0;
-    missed_tokens as f64 * (paid_per_token - read_per_token).max(0.0) / 1_000_000_000.0
+    let Some(actual) = catalog_cost(event, &event.tokens) else {
+        return 0.0;
+    };
+    let cached = TokenBuckets::disjoint(0, prompt_tokens(&event.tokens), 0, 0);
+    let Some(hit) = catalog_cost(event, &cached) else {
+        return 0.0;
+    };
+    (actual.input_price - hit.input_price).max(0.0) * missed_tokens as f64 / paid as f64
 }
 
-// Rates are nano-USD per million tokens. The catalog is deliberately small and versioned:
-// unknown models remain unpriced instead of silently inheriting a guessed family rate.
-pub(crate) const PRICE_CATALOG_ID: &str = "official-api-prices-2026-07-15";
+pub(crate) const PRICE_CATALOG_ID: &str = "genai-prices-0.2.5";
 
-#[derive(Clone, Copy)]
-struct Rates {
-    input: u64,
-    cache_read: u64,
-    cache_write_5m: u64,
-    cache_write_1h: u64,
-    output: u64,
-}
-
-/// A model's catalog prices. Most models bill every request at `base`; a model priced by prompt
-/// length bills the whole request at its long-prompt rates once the prompt exceeds a threshold.
-#[derive(Clone, Copy)]
-struct ModelPrices {
-    base: Rates,
-    long_prompt: Option<LongPromptTier>,
-}
-
-#[derive(Clone, Copy)]
-struct LongPromptTier {
-    /// Requests whose prompt (uncached input, cache reads and cache writes) exceeds this many
-    /// tokens are billed entirely at `rates`.
-    above_tokens: u64,
-    rates: Rates,
-}
-
-impl ModelPrices {
-    fn flat(base: Rates) -> Self {
-        Self {
-            base,
-            long_prompt: None,
-        }
-    }
-
-    /// Aggregate rows sum many requests, so a per-request prompt threshold cannot be evaluated
-    /// on them; they keep the base rates, which can only undercount.
-    fn rates_for_event<S, P>(&self, event: &UsageEventData<S, P>) -> Rates {
-        match self.long_prompt {
-            Some(tier)
-                if !event.cache_chain_excluded
-                    && prompt_tokens(&event.tokens) > tier.above_tokens =>
-            {
-                tier.rates
-            }
-            _ => self.base,
-        }
-    }
-}
-
-/// Every input token a request sent: uncached input plus cache reads and writes.
 fn prompt_tokens(tokens: &TokenBuckets) -> u64 {
     tokens
         .uncached_input
@@ -226,214 +153,189 @@ fn prompt_tokens(tokens: &TokenBuckets) -> u64 {
         .saturating_add(tokens.cache_write)
 }
 
-const fn usd_per_million(value_milli_usd: u64) -> u64 {
-    value_milli_usd * 1_000_000
-}
-
-#[allow(dead_code)]
 pub(crate) fn event_cost_nanos<S: std::ops::Deref<Target = str>, P>(
     event: &UsageEventData<S, P>,
     mode: CostMode,
 ) -> Option<u64> {
-    let mut cache = RateCache::default();
-    event_cost_nanos_cached(event, mode, &mut cache)
-}
-
-pub(crate) fn event_cost_nanos_cached<S: std::ops::Deref<Target = str>, P>(
-    event: &UsageEventData<S, P>,
-    mode: CostMode,
-    rates: &mut RateCache,
-) -> Option<u64> {
-    let source = event
-        .source_cost_usd
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .and_then(|value| {
-            let nanos = value * 1_000_000_000.0;
-            (nanos <= u64::MAX as f64).then_some(nanos.round() as u64)
-        });
+    let source = event.source_cost_usd.and_then(usd_to_nanos);
     match mode {
         CostMode::Source => source,
-        CostMode::Auto => source.or_else(|| {
-            (!event.cost_authoritative)
-                .then(|| calculated_cost_nanos_cached(event, rates))
-                .flatten()
-        }),
-        CostMode::Reprice => calculated_cost_nanos_cached(event, rates),
+        CostMode::Auto if source.is_some() || event.cost_authoritative => source,
+        CostMode::Auto | CostMode::Reprice => calculated_cost_nanos(event),
     }
 }
 
-/// Caches catalog lookups per distinct raw provider/model pair so the event loop
-/// avoids normalizing (allocating lowercase strings) on every event.
-#[derive(Default)]
-pub(crate) struct RateCache {
-    entries: Vec<(Option<String>, String, Option<ModelPrices>)>,
-}
-
-impl RateCache {
-    fn prices_for(&mut self, provider: Option<&str>, model: &str) -> Option<ModelPrices> {
-        for (cached_provider, cached_model, prices) in &self.entries {
-            if cached_provider.as_deref() == provider && cached_model == model {
-                return *prices;
-            }
-        }
-        let prices = prices_for(provider, model);
-        self.entries
-            .push((provider.map(str::to_owned), model.to_owned(), prices));
-        prices
+fn usd_to_nanos(usd: f64) -> Option<u64> {
+    if usd < 0.0 {
+        return None;
     }
+    let nanos = (usd * 1_000_000_000.0).round();
+    (0.0..u64::MAX as f64)
+        .contains(&nanos)
+        .then_some(nanos as u64)
 }
 
-#[allow(dead_code)]
 fn calculated_cost_nanos<S: std::ops::Deref<Target = str>, P>(
     event: &UsageEventData<S, P>,
 ) -> Option<u64> {
-    let mut cache = RateCache::default();
-    calculated_cost_nanos_cached(event, &mut cache)
+    let price = catalog_cost(event, &event.tokens)?;
+    // Memex has token counts, but an aggregate has no reliable request or tool-call count.
+    usd_to_nanos(price.input_price + price.output_price)
 }
 
-fn calculated_cost_nanos_cached<S: std::ops::Deref<Target = str>, P>(
+fn catalog_cost<S: std::ops::Deref<Target = str>, P>(
     event: &UsageEventData<S, P>,
-    cache: &mut RateCache,
-) -> Option<u64> {
-    let rates = cache
-        .prices_for(event.provider.as_deref(), event.model.as_deref()?)?
-        .rates_for_event(event);
-    let cache_write_1h = event.tokens.cache_write_1h.min(event.tokens.cache_write);
-    let cache_write_5m = event.tokens.cache_write.saturating_sub(cache_write_1h);
-    let total = (event.tokens.uncached_input as u128) * (rates.input as u128)
-        + (event.tokens.cache_read as u128) * (rates.cache_read as u128)
-        + (cache_write_5m as u128) * (rates.cache_write_5m as u128)
-        + (cache_write_1h as u128) * (rates.cache_write_1h as u128)
-        + (event.tokens.output as u128) * (rates.output as u128);
-    // Rates are per million tokens. Reasoning is retained as an output subset and is not charged
-    // a second time.
-    u64::try_from(total / 1_000_000).ok()
-}
-
-fn prices_for(provider: Option<&str>, model: &str) -> Option<ModelPrices> {
-    let model = model.trim().to_ascii_lowercase();
-    let provider = provider.unwrap_or("").trim().to_ascii_lowercase();
-    let exact_or_snapshot = |base: &str| {
-        model == base
-            || model.strip_prefix(base).is_some_and(|suffix| {
-                suffix.starts_with("-20")
-                    && suffix[1..].chars().all(|c| c.is_ascii_digit() || c == '-')
-            })
+    tokens: &TokenBuckets,
+) -> Option<TokenCost> {
+    let model = event.model.as_deref()?.trim().to_ascii_lowercase();
+    let provider = event
+        .provider
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let provider = match provider.as_str() {
+        "" => None,
+        "codex" | "openai-codex" => Some("openai"),
+        "amazon-bedrock" | "bedrock" => Some("aws"),
+        "google-vertex" | "gemini" => Some("google"),
+        "xai" => Some("x-ai"),
+        id => Some(id),
+    };
+    let model = match (provider, snapshot_base(&model)) {
+        // These earlier Mythos names are aliases of Fable but absent from the Anthropic catalog.
+        (None | Some("anthropic"), "claude-mythos-5") => "claude-fable-5",
+        (None | Some("anthropic"), "claude-mythos-5-1") => "claude-fable-5-1",
+        _ => model.as_str(),
     };
 
-    let openai = provider.is_empty()
-        || provider.contains("openai")
-        || provider.contains("codex")
-        || provider.contains("github-copilot");
-    if openai {
-        if exact_or_snapshot("gpt-5.5") {
-            return Some(openai_rates(5_000, 500, 30_000));
-        }
-        if exact_or_snapshot("gpt-5.4") {
-            return Some(openai_rates(2_500, 250, 15_000));
-        }
-        if exact_or_snapshot("gpt-5.4-mini") {
-            return Some(openai_rates(750, 75, 4_500));
-        }
-        if exact_or_snapshot("gpt-5.3-codex") || exact_or_snapshot("gpt-5.2-codex") {
-            return Some(openai_rates(1_750, 175, 14_000));
-        }
-        if exact_or_snapshot("gpt-5-codex") || exact_or_snapshot("gpt-5") {
-            return Some(openai_rates(1_250, 125, 10_000));
-        }
-        if exact_or_snapshot("gpt-4o") {
-            return Some(openai_rates(2_500, 1_250, 10_000));
-        }
-        if exact_or_snapshot("gpt-4o-mini") {
-            return Some(openai_rates(150, 75, 600));
-        }
-    }
-
-    let anthropic = provider.is_empty() || provider.contains("anthropic");
-    if anthropic {
-        // Each Claude Mythos release is the same model, at the same prices, as its Fable release.
-        if exact_or_snapshot("claude-fable-5-2") || exact_or_snapshot("claude-mythos-5-2") {
-            return Some(claude_rates(8_000, 10_000, 16_000, 200, 40_000));
-        }
-        if exact_or_snapshot("claude-fable-5-1") || exact_or_snapshot("claude-mythos-5-1") {
-            return Some(claude_rates(10_000, 12_500, 20_000, 250, 50_000));
-        }
-        if exact_or_snapshot("claude-fable-5") || exact_or_snapshot("claude-mythos-5") {
-            return Some(claude_rates(10_000, 12_500, 20_000, 1_000, 50_000));
-        }
-        if exact_or_snapshot("claude-opus-5-5") {
-            return Some(claude_rates(4_000, 5_000, 8_000, 200, 20_000));
-        }
-        if exact_or_snapshot("claude-sonnet-5-5") {
-            return Some(claude_rates(2_000, 2_500, 4_000, 100, 10_000));
-        }
-        if exact_or_snapshot("claude-haiku-5-5") {
-            // Priced by prompt length: a request whose prompt exceeds 100K tokens, counting cache
-            // reads and writes, bills entirely at the higher row.
-            return Some(ModelPrices {
-                base: claude_row(100, 125, 200, 10, 500),
-                long_prompt: Some(LongPromptTier {
-                    above_tokens: 100_000,
-                    rates: claude_row(500, 625, 1_000, 50, 2_500),
-                }),
-            });
-        }
-        if [
-            "claude-opus-5",
-            "claude-opus-4-8",
-            "claude-opus-4-7",
-            "claude-opus-4-6",
-            "claude-opus-4-5",
-        ]
-        .iter()
-        .any(|base| exact_or_snapshot(base))
-        {
-            return Some(claude_rates(5_000, 6_250, 10_000, 500, 25_000));
-        }
-        if exact_or_snapshot("claude-opus-4-1") || exact_or_snapshot("claude-opus-4") {
-            return Some(claude_rates(15_000, 18_750, 30_000, 1_500, 75_000));
-        }
-        if exact_or_snapshot("claude-sonnet-5") {
-            // Announced as introductory pricing through 2026-08-31, then kept as the standard rate.
-            return Some(claude_rates(2_000, 2_500, 4_000, 200, 10_000));
-        }
-        if ["claude-sonnet-4-6", "claude-sonnet-4-5", "claude-sonnet-4"]
-            .iter()
-            .any(|base| exact_or_snapshot(base))
-        {
-            return Some(claude_rates(3_000, 3_750, 6_000, 300, 15_000));
-        }
-        if exact_or_snapshot("claude-haiku-4-5") {
-            return Some(claude_rates(1_000, 1_250, 2_000, 100, 5_000));
+    // The calculator takes inclusive totals. Cache reads/writes are subsets of input,
+    // one-hour writes are a subset of writes, and reasoning is a subset of output.
+    let prompt = prompt_tokens(tokens);
+    // Aggregate rows combine multiple requests. Scale their token mix to a one-token prompt
+    // to select base rates, then scale the token charges back to the recorded counts.
+    let scale = if event.cache_chain_excluded {
+        prompt.max(1) as f64
+    } else {
+        1.0
+    };
+    let hour = tokens.cache_write_1h.min(tokens.cache_write);
+    let mut usage = Usage::new();
+    for (key, count) in [
+        (UsageKey::INPUT_TOKENS, prompt),
+        (UsageKey::CACHE_READ_TOKENS, tokens.cache_read),
+        (UsageKey::CACHE_WRITE_TOKENS, tokens.cache_write),
+        (UsageKey::CACHE_WRITE_5M_TOKENS, tokens.cache_write - hour),
+        (UsageKey::CACHE_WRITE_1H_TOKENS, hour),
+        (UsageKey::OUTPUT_TOKENS, tokens.output),
+        (
+            UsageKey::OUTPUT_REASONING_TOKENS,
+            tokens.reasoning.min(tokens.output),
+        ),
+    ] {
+        if count > 0 {
+            usage.insert(key, count as f64 / scale);
         }
     }
-    None
-}
-
-fn openai_rates(input: u64, cached: u64, output: u64) -> ModelPrices {
-    ModelPrices::flat(Rates {
-        input: usd_per_million(input),
-        cache_read: usd_per_million(cached),
-        cache_write_5m: usd_per_million(input),
-        cache_write_1h: usd_per_million(input),
-        output: usd_per_million(output),
+    let timestamp = UNIX_EPOCH.checked_add(Duration::from_millis(event.timestamp_ms))?;
+    let mut request = PriceRequest::new(model, &usage).with_timestamp(timestamp);
+    request.provider_id = provider;
+    let price = match genai_prices::calculate(&request) {
+        Ok(price) => price,
+        // Prefer a snapshot's own rate card when one exists. Some previously supported
+        // timestamps have only the base model in this catalog.
+        Err(error) if error.kind() == genai_prices::ErrorKind::ModelNotFound => {
+            let base = snapshot_base(model);
+            if base == model {
+                return None;
+            }
+            request.model = base;
+            genai_prices::calculate(&request).ok()?
+        }
+        Err(_) => return None,
+    };
+    // The upstream resolver can match provider substrings or borrow another provider's model.
+    // An explicit provider in a transcript must own the selected catalog row.
+    if provider.is_some_and(|id| id != price.provider_id)
+        || !CATALOG_MODELS
+            .get(price.provider_id.as_str())?
+            .contains(price.model_id.as_str())
+        || !supported_model_ref(model, &price.model_id, &price.provider_id)
+    {
+        return None;
+    }
+    // A catalog row can exist with an empty price card or prices only for other units.
+    // A source-reported zero is authoritative. A missing token rate is not.
+    if (prompt > 0 && price.input_price == 0.0) || (tokens.output > 0 && price.output_price == 0.0)
+    {
+        return None;
+    }
+    Some(TokenCost {
+        input_price: price.input_price * scale,
+        output_price: price.output_price * scale,
     })
 }
 
-fn claude_rates(input: u64, write_5m: u64, write_1h: u64, read: u64, output: u64) -> ModelPrices {
-    ModelPrices::flat(claude_row(input, write_5m, write_1h, read, output))
+struct TokenCost {
+    input_price: f64,
+    output_price: f64,
 }
 
-/// One row of Anthropic's price table, in milli-USD per million tokens.
-fn claude_row(input: u64, write_5m: u64, write_1h: u64, read: u64, output: u64) -> Rates {
-    Rates {
-        input: usd_per_million(input),
-        cache_read: usd_per_million(read),
-        cache_write_5m: usd_per_million(write_5m),
-        cache_write_1h: usd_per_million(write_1h),
-        output: usd_per_million(output),
+fn snapshot_base(model: &str) -> &str {
+    for (offset, _) in model.match_indices("-20") {
+        let date = &model[offset + 1..];
+        let format = match date.len() {
+            8 => "%Y%m%d",
+            10 => "%Y-%m-%d",
+            _ => continue,
+        };
+        if chrono::NaiveDate::parse_from_str(date, format).is_ok() {
+            return &model[..offset];
+        }
     }
+    model
 }
+
+/// Some upstream rules match arbitrary prefixes. Only accept an identifiable model or
+/// alias so a future release cannot silently inherit an older sibling's price.
+fn supported_model_ref(model: &str, matched: &str, provider: &str) -> bool {
+    if model.eq_ignore_ascii_case(matched) {
+        return true;
+    }
+    let base = snapshot_base(model);
+    let base = base.strip_suffix("-latest").unwrap_or(base);
+    if base == matched {
+        return true;
+    }
+    if provider == "openai" {
+        return base.strip_suffix("-codex") == Some(matched)
+            || base.strip_suffix("-chat") == Some(matched);
+    }
+    if provider == "anthropic" {
+        return matched.strip_suffix("-0") == Some(base);
+    }
+    if provider == "aws" {
+        let model = model
+            .split_once('.')
+            .filter(|(prefix, _)| {
+                matches!(
+                    *prefix,
+                    "us" | "eu" | "apac" | "au" | "jp" | "in" | "us-gov"
+                )
+            })
+            .map_or(model, |(_, rest)| rest);
+        let matched = matched.strip_prefix("regional.").unwrap_or(matched);
+        return model == matched || matched.strip_suffix("-v1:0") == Some(model);
+    }
+    false
+}
+
+static CATALOG_MODELS: LazyLock<HashMap<&str, HashSet<&str>>> = LazyLock::new(|| {
+    Calculator::bundled()
+        .providers()
+        .map(|p| (p.id(), p.models().map(|m| m.id()).collect()))
+        .collect()
+});
 
 /// Shared per-event totals aggregation so single and merged reports cannot drift.
 pub(crate) fn accumulate_usage_event(
@@ -441,7 +343,6 @@ pub(crate) fn accumulate_usage_event(
     by_source: &mut HashMap<&'static str, UsageSummary>,
     event: &UsageEventView<'_>,
     cost_mode: CostMode,
-    rate_cache: &mut RateCache,
 ) {
     let total = event.tokens.additive_total();
     report.events += 1;
@@ -462,7 +363,7 @@ pub(crate) fn accumulate_usage_event(
     report.total_tokens = report.total_tokens.saturating_add(total);
     report.unknown_model_events += u64::from(event.model.is_none());
     report.conservative_events += u64::from(event.conservative_undercount);
-    let cost = event_cost_nanos_cached(event, cost_mode, rate_cache);
+    let cost = event_cost_nanos(event, cost_mode);
     if let Some(cost) = cost {
         report.priced_events += 1;
         report.known_cost_usd += cost as f64 / 1_000_000_000.0;
@@ -759,6 +660,62 @@ mod tests {
         let mut event = cache_event("s", 0, model, 0, 0, 0);
         event.tokens = tokens;
         calculated_cost_nanos(&event)
+    }
+
+    #[test]
+    fn gemini_request_uses_its_prompt_tier_but_aggregate_uses_base_rates() {
+        let mut event = cache_event("s", 0, "gemini-2.5-pro", 100_000, 100_000, 0);
+        event.provider = Some("google".into());
+        event.tokens.output = 10_000;
+        assert_eq!(calculated_cost_nanos(&event), Some(237_500_000));
+        event.tokens.uncached_input += 1;
+        assert_eq!(calculated_cost_nanos(&event), Some(425_002_500));
+        event.cache_chain_excluded = true;
+        assert_eq!(calculated_cost_nanos(&event), Some(237_501_250));
+    }
+
+    #[test]
+    fn deepseek_uses_the_transcript_time_for_peak_and_off_peak_prices() {
+        // Monday 2026-11-23 at 01:00 UTC, the start of a peak window.
+        let mut event = cache_event("s", 1_795_395_600_000, "deepseek-v4-pro", 0, 1_000_000, 0);
+        event.provider = Some("deepseek".into());
+        event.tokens.output = 1_000_000;
+        assert_eq!(calculated_cost_nanos(&event), Some(4_004_000_000));
+        event.timestamp_ms -= 1;
+        assert_eq!(calculated_cost_nanos(&event), Some(2_002_000_000));
+    }
+
+    #[test]
+    fn unknown_routes_models_and_missing_token_rates_stay_unpriced() {
+        for (provider, model) in [
+            ("local", "gemini-2.5-pro"),
+            ("local-openai", "gpt-5"),
+            ("azure", "claude-fable-5-2"), // upstream can borrow Anthropic's row
+            ("google", "gemini-2.5-pro-unreleased"),
+            ("cerebras", "qwen-3-coder-480b"), // listed with an empty price card
+        ] {
+            let mut event = cache_event("s", 0, model, 1_000, 0, 0);
+            event.provider = Some(provider.into());
+            assert_eq!(calculated_cost_nanos(&event), None, "{provider}/{model}");
+        }
+    }
+
+    #[test]
+    fn bedrock_uses_the_regional_price_for_its_inference_profile() {
+        let mut event = cache_event("s", 0, "us.anthropic.claude-sonnet-4-6", 1_000_000, 0, 0);
+        event.provider = Some("amazon-bedrock".into());
+        event.tokens.output = 0;
+        assert_eq!(calculated_cost_nanos(&event), Some(3_300_000_000));
+    }
+
+    #[test]
+    fn snapshots_prefer_their_own_row_and_preserve_legacy_aliases() {
+        let mut event = cache_event("s", 0, "gpt-4o-2024-05-13", 1_000_000, 0, 0);
+        event.tokens.output = 0;
+        event.provider = None;
+        assert_eq!(calculated_cost_nanos(&event), Some(5_000_000_000));
+        event.model = Some("claude-mythos-5-1-20260820".into());
+        assert_eq!(calculated_cost_nanos(&event), Some(10_000_000_000));
     }
 
     #[test]
