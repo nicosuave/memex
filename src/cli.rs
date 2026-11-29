@@ -2171,6 +2171,10 @@ pub fn run() -> Result<()> {
             run_skill_install(None, force.then_some(SkillWriteMode::Replace))?;
         }
         Commands::Update { yes } => {
+            anyhow::ensure!(
+                !cfg!(windows),
+                "on Windows, exit Memex and replace memex.exe with the new release, then run `memex skill update`"
+            );
             if !yes {
                 if !interactive {
                     return Err(anyhow!(
@@ -2514,6 +2518,12 @@ fn build_embed_command_args(index: &IndexArgs, model: &ModelChoice) -> Vec<Strin
     args
 }
 
+#[cfg(windows)]
+fn watch_shutdown_flag() -> Result<Arc<AtomicBool>> {
+    Ok(crate::windows::console_shutdown_flag()?)
+}
+
+#[cfg(not(windows))]
 fn watch_shutdown_flag() -> Result<Arc<AtomicBool>> {
     let shutdown = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
@@ -3060,7 +3070,16 @@ fn run_index_selection(
 /// half-way leaves nothing to search. The new index is at most about the size of the old one.
 fn ensure_rebuild_space(paths: &Paths) -> Result<()> {
     let needed = unique_file_bytes(&paths.index)?;
-    let available = available_bytes(&paths.root)?;
+    let volume = if paths.root.try_exists()? {
+        &paths.root
+    } else {
+        paths
+            .root
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    };
+    let available = available_bytes(volume)?;
     if available < needed {
         anyhow::bail!(
             "rebuild needs about {} MiB free on {} but only {} MiB is available; free space \
@@ -3076,20 +3095,35 @@ fn ensure_rebuild_space(paths: &Paths) -> Result<()> {
 /// Bytes on disk below `dir`, counting each inode once so hard-linked segment files are not
 /// multiplied by their link count.
 fn unique_file_bytes(dir: &Path) -> Result<u64> {
-    use std::os::unix::fs::MetadataExt;
     let mut seen = HashSet::new();
     let mut total = 0;
     for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        if metadata.is_file() && seen.insert((metadata.dev(), metadata.ino())) {
+        if !metadata.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            Some((metadata.dev(), metadata.ino()))
+        };
+        #[cfg(windows)]
+        let identity = crate::windows::file_identity(entry.path()).ok();
+        if identity.is_none_or(|identity| seen.insert(identity)) {
             total += metadata.len();
         }
     }
     Ok(total)
 }
 
+#[cfg(windows)]
+fn available_bytes(path: &Path) -> Result<u64> {
+    crate::windows::available_bytes(path).context("get available space in data directory")
+}
+
+#[cfg(unix)]
 fn available_bytes(path: &Path) -> Result<u64> {
     let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
         .context("data directory path contains a NUL byte")?;
@@ -7407,9 +7441,7 @@ fn run_index_service_status(
     } else if cfg!(target_os = "linux") {
         run_index_service_status_systemd(&config, label, systemd_dir)
     } else {
-        Err(anyhow!(
-            "background service scheduling is only supported on macOS and Linux"
-        ))
+        Ok(())
     };
     result?;
     daemon_upgrade::print_runtime(&paths)?;
@@ -9011,6 +9043,9 @@ impl UpdateSource {
 /// Returns None when a Homebrew keg's formula cannot be identified; such an
 /// installation gets no check rather than falling back to GitHub releases.
 fn update_source(current_exe: &Path) -> Option<UpdateSource> {
+    if cfg!(windows) {
+        return None;
+    }
     if !homebrew_executable(current_exe) {
         return Some(UpdateSource::Release);
     }

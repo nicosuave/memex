@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use memex::analytics::{AnalyticsStore, analytics_path};
 use memex::config::Paths;
 use rusqlite::{Connection, params};

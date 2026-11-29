@@ -22,8 +22,8 @@ Or use the installer:
 curl -fsSL https://raw.githubusercontent.com/nicosuave/memex/main/scripts/setup.sh | sh
 ```
 
-See [installation and updates](docs/installation.md) for Arch Linux, Nix, Cargo,
-source builds, and upgrade behavior.
+See [installation and updates](docs/installation.md) for Windows x64, Arch Linux,
+Nix, Cargo, source builds, and upgrade behavior.
 
 ## Quickstart
 

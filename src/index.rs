@@ -2581,7 +2581,8 @@ fn validate_committed_generation(generation: &Path) -> Result<u64> {
 fn create_generation_lease_file(generation: &Path) -> Result<()> {
     let file = OpenOptions::new()
         .create(true)
-        .append(true)
+        .truncate(false)
+        .write(true)
         .open(generation.join(GENERATION_LEASE_FILE))?;
     fsync_file(&file)?;
     Ok(())
@@ -2596,7 +2597,7 @@ fn acquire_generation_lease(generation: &Path) -> Result<GenerationLease> {
         }
         Err(error) => return Err(error.into()),
     };
-    lock_generation_shared(&file)?;
+    file.lock_shared()?;
     Ok(GenerationLease { file: Some(file) })
 }
 
@@ -2714,45 +2715,20 @@ fn prune_legacy_index_files_with_sync(
     Ok(())
 }
 
-#[cfg(unix)]
-fn lock_generation_shared(file: &File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(unix))]
-fn lock_generation_shared(_file: &File) -> io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
 fn try_lock_generation_exclusive(generation: &Path) -> Result<Option<File>> {
-    use std::os::fd::AsRawFd;
+    use std::fs::TryLockError;
+
     let path = generation.join(GENERATION_LEASE_FILE);
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(file));
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error.into()),
     }
-    let error = io::Error::last_os_error();
-    let raw_error = error.raw_os_error();
-    if raw_error == Some(libc::EWOULDBLOCK) || raw_error == Some(libc::EAGAIN) {
-        Ok(None)
-    } else {
-        Err(error.into())
-    }
-}
-
-#[cfg(not(unix))]
-fn try_lock_generation_exclusive(_generation: &Path) -> Result<Option<File>> {
-    Ok(None)
 }
 
 fn atomic_write_current(index_root: &Path, generation_name: &str) -> Result<()> {

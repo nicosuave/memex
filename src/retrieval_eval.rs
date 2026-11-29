@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// Default reciprocal-rank-fusion constant used by the search skill.
@@ -238,7 +237,7 @@ pub fn trace_path(paths: &Paths) -> PathBuf {
 
 /// Append one trace as exactly one JSONL record.
 ///
-/// The target file is opened with `O_APPEND` and held under an advisory exclusive lock while the
+/// The target file is opened for append and held under an exclusive lock while the
 /// complete line is written. This protects against interleaving between cooperating memex
 /// processes even if `write_all` internally performs more than one OS write.
 pub fn append_trace(paths: &Paths, trace: &RetrievalTrace) -> Result<()> {
@@ -254,23 +253,18 @@ fn append_trace_at_path(path: &Path, trace: &RetrievalTrace) -> Result<()> {
     line.push(b'\n');
     let mut file = OpenOptions::new()
         .create(true)
+        .read(cfg!(windows))
         .append(true)
         .open(path)
         .with_context(|| format!("open retrieval trace file {}", path.display()))?;
-    let lock_result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if lock_result != 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("lock retrieval trace file {}", path.display()));
-    }
+    file.lock()
+        .with_context(|| format!("lock retrieval trace file {}", path.display()))?;
     file.write_all(&line)
         .with_context(|| format!("append retrieval trace {}", path.display()))?;
     file.flush()
         .with_context(|| format!("flush retrieval trace {}", path.display()))?;
-    let unlock_result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-    if unlock_result != 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("unlock retrieval trace file {}", path.display()));
-    }
+    file.unlock()
+        .with_context(|| format!("unlock retrieval trace file {}", path.display()))?;
     Ok(())
 }
 

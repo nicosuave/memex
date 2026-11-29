@@ -325,6 +325,10 @@ fn upgrade_launchd_scheduling(contents: String) -> String {
 }
 
 pub(super) fn reconcile(root: Option<PathBuf>) -> Result<()> {
+    anyhow::ensure!(
+        !cfg!(windows),
+        "background service scheduling is only supported on macOS and Linux"
+    );
     let paths = Paths::new(root)?;
     let config = UserConfig::load(&paths)?;
     let macos = cfg!(target_os = "macos");
