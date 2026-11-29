@@ -2217,6 +2217,7 @@ pub(crate) fn remote_project_summaries(
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn remote_sessions(
     paths: &Paths,
     config: &UserConfig,
