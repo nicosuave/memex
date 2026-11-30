@@ -2,9 +2,10 @@
 use super::surface::{OutputArgs, OutputFormat};
 use crate::config::{Paths, UserConfig};
 use crate::machine::{
-    SearchMode, SearchSpec, SessionPageRequest, federated_search, session_page_context,
+    SearchMode, SearchSpec, SessionPageRequest, federated_search, read_record, session_page_context,
 };
-use crate::retrieval::canonical_record_id;
+use crate::read_budget::ReadField;
+use crate::retrieval::{ContextSelector, canonical_record_id};
 use crate::types::{Record, SourceKind};
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -21,6 +22,11 @@ const MAX_SESSION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_COMMITS: usize = 100;
 const MAX_EVIDENCE_CHARS: usize = 4_000;
 const MAX_REPORT_CHARS: usize = 1_000_000;
+const MAX_SEARCH_CANDIDATES: usize = 20_000;
+const SEARCH_PREVIEW_CHARS: usize = 512;
+const CANDIDATE_READ_CHARS: usize = 64 * 1024;
+const MAX_CANDIDATE_READS: usize = 64;
+const MAX_CANDIDATE_CHARS: usize = 1024 * 1024;
 
 #[derive(Args)]
 pub(super) struct WhyArgs {
@@ -40,7 +46,7 @@ pub(super) struct WhyArgs {
     /// Search these machines (repeatable; defaults to configured machines)
     #[arg(long)]
     machine: Vec<String>,
-    /// Maximum candidate results per commit; hitting this limit is reported as incomplete
+    /// Maximum matching commit headers per commit; additional matches are reported as incomplete
     #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=10_000))]
     limit: u32,
     #[arg(long)]
@@ -148,7 +154,7 @@ pub(super) fn run(args: WhyArgs) -> Result<()> {
     };
     let mut report_chars = 0usize;
     for (sha, lines) in commits {
-        let spec = SearchSpec {
+        let mut spec = SearchSpec {
             query: (4..=sha.len())
                 .map(|n| format!("\"{}\"", &sha[..n]))
                 .collect::<Vec<_>>()
@@ -162,25 +168,106 @@ pub(super) fn run(args: WhyArgs) -> Result<()> {
             source: None,
             since: None,
             until: None,
-            limit: args.limit as usize,
+            limit: (args.limit as usize + 1).max(256),
             multi_query_origin: None,
             mode: SearchMode::Lexical,
             recency_weight: 0.0,
             recency_half_life_days: 30.0,
             min_score: None,
             project_grouping: None,
-            text_limit: Some(256),
+            text_limit: Some(SEARCH_PREVIEW_CHARS),
             tags: Vec::new(),
         };
-        let candidates = federated_search(&paths, &config, &args.machine, &spec, false, &[])?;
-        let mut complete = !candidates.capped
-            && candidates.candidate_count <= args.limit as usize
+        let mut classifications = HashMap::new();
+        let mut remaining_reads = MAX_CANDIDATE_READS;
+        let mut candidate_reads_complete = true;
+        let mut candidate_budget_reached = false;
+        let mut candidate_read_errors = 0;
+        let mut search_failures = Vec::new();
+        let (mut candidates, search_exhausted) = loop {
+            let mut candidates = federated_search(
+                &paths,
+                &config,
+                &args.machine,
+                &spec,
+                false,
+                &search_failures,
+            )?;
+            search_failures = candidates.failures.clone();
+            let exhausted = !candidates.capped && candidates.candidate_count <= spec.limit;
+            candidates.items.retain(|candidate| {
+                let record = &candidate.record;
+                if !matches!(record.source, SourceKind::Claude | SourceKind::Codex)
+                    || record.links.tool_result_is_error == Some(true)
+                    || record.links.parent_tool_use_id.is_none()
+                {
+                    return false;
+                }
+                let key = (candidate.machine.clone(), canonical_record_id(record));
+                *classifications.entry(key).or_insert_with(|| {
+                    match candidate_has_header(
+                        &paths,
+                        &config,
+                        &candidate.machine,
+                        record,
+                        &sha,
+                        &mut remaining_reads,
+                    ) {
+                        Ok(Some(found)) => found,
+                        Ok(None) => {
+                            candidate_reads_complete = false;
+                            candidate_budget_reached = true;
+                            false
+                        }
+                        Err(error) => {
+                            candidate_reads_complete = false;
+                            candidate_read_errors += 1;
+                            if candidate_read_errors <= 10 {
+                                report.warnings.push(format!(
+                                    "{} candidate {}: {error}",
+                                    candidate.machine,
+                                    canonical_record_id(record)
+                                ));
+                            }
+                            false
+                        }
+                    }
+                })
+            });
+            if exhausted
+                || candidates.items.len() > args.limit as usize
+                || spec.limit >= MAX_SEARCH_CANDIDATES
+            {
+                break (candidates, exhausted);
+            }
+            spec.limit = (spec.limit * 2).min(MAX_SEARCH_CANDIDATES);
+        };
+        if candidate_budget_reached {
+            report.warnings.push(format!(
+                "{sha}: candidate content read budget reached; commit-header search is incomplete"
+            ));
+        }
+        if candidate_read_errors > 10 {
+            report.warnings.push(format!(
+                "{sha}: {} additional candidate read errors omitted",
+                candidate_read_errors - 10
+            ));
+        }
+        let matching_limit_reached = candidates.items.len() > args.limit as usize;
+        let mut complete = search_exhausted
+            && candidate_reads_complete
+            && !matching_limit_reached
             && candidates.failures.is_empty();
-        if candidates.capped || candidates.candidate_count > args.limit as usize {
+        if matching_limit_reached {
             report
                 .warnings
                 .push(format!("{sha}: candidate limit reached; increase --limit"));
+        } else if !search_exhausted {
+            report.warnings.push(format!(
+                "{sha}: raw search budget reached; additional matching commit headers may exist"
+            ));
         }
+        candidates.items.truncate(args.limit as usize);
         for (machine, error) in candidates.failures {
             report.warnings.push(format!("{machine}: {error}"));
         }
@@ -382,6 +469,66 @@ fn blame(repo: &Path, target: &str) -> Result<BlameSelection> {
     Ok((commits, uncommitted))
 }
 
+/// Reject ordinary SHA mentions without loading their sessions. Search previews
+/// are bounded on the owning machine, including over SSH. Only inconclusive
+/// previews need paginated reads, and each record is classified once per commit.
+/// `None` means the content budget prevented a definitive classification.
+fn candidate_has_header(
+    paths: &Paths,
+    config: &UserConfig,
+    machine: &str,
+    record: &Record,
+    sha: &str,
+    remaining_reads: &mut usize,
+) -> Result<Option<bool>> {
+    let preview = record.tool_output.as_deref().unwrap_or(&record.text);
+    if commit_header(preview, sha).is_some() {
+        return Ok(Some(true));
+    }
+    if !preview.starts_with('…') && !preview.ends_with('…') {
+        return Ok(Some(false));
+    }
+    let field = if record.tool_output.is_some() {
+        ReadField::ToolOutput
+    } else {
+        ReadField::Text
+    };
+    let selector = ContextSelector::record_id(canonical_record_id(record));
+    let mut text = String::new();
+    let mut offset = 0;
+    loop {
+        if *remaining_reads == 0 || offset >= MAX_CANDIDATE_CHARS {
+            return Ok(None);
+        }
+        *remaining_reads -= 1;
+        let page = read_record(
+            paths,
+            config,
+            machine,
+            &selector,
+            Some(field),
+            offset,
+            Some(CANDIDATE_READ_CHARS),
+        )?;
+        text.push_str(
+            page.record
+                .tool_output
+                .as_deref()
+                .unwrap_or(&page.record.text),
+        );
+        if commit_header(&text, sha).is_some() {
+            return Ok(Some(true));
+        }
+        if !page.content.truncated {
+            return Ok(Some(false));
+        }
+        if page.content.returned_chars == 0 {
+            bail!("candidate content pagination did not advance");
+        }
+        offset += page.content.returned_chars;
+    }
+}
+
 fn load_session(
     paths: &Paths,
     config: &UserConfig,
@@ -548,11 +695,26 @@ fn shell_input(record: &Record) -> Option<Value> {
 
 fn commit_command(record: &Record) -> Option<String> {
     let input = shell_input(record)?;
-    let command = input
-        .get("cmd")
-        .or_else(|| input.get("command"))?
-        .as_str()?
-        .to_string();
+    let value = input.get("cmd").or_else(|| input.get("command"))?;
+    let command = if let Some(command) = value.as_str() {
+        command.to_string()
+    } else {
+        let argv = value
+            .as_array()?
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()?;
+        if argv.len() == 3
+            && Path::new(argv[0])
+                .file_name()
+                .is_some_and(|name| matches!(name.to_str(), Some("sh" | "bash" | "zsh")))
+            && matches!(argv[1], "-c" | "-lc" | "-cl")
+        {
+            argv[2].to_string()
+        } else {
+            shlex::try_join(argv).ok()?
+        }
+    };
     is_commit_command(&command).then_some(command)
 }
 
@@ -563,14 +725,8 @@ fn verify_recorded_sha(evidence: &mut CommitEvidence, sha: &str) -> bool {
     // A short prefix in the queried checkout does not identify a commit recorded
     // elsewhere. Resolve only in the recorded command cwd, never a remote path
     // that happens to exist locally. Directory-changing commands remain ambiguous.
-    static DIRECTORY_SWITCH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?:^|[;&|\n])\s*cd\s|(?:^|\s)(?:-C\s|--git-dir|--work-tree|GIT_DIR=|GIT_WORK_TREE=)",
-        )
-        .unwrap()
-    });
     if evidence.machine == crate::machine::LOCAL_MACHINE_ID
-        && !DIRECTORY_SWITCH.is_match(&evidence.command.text)
+        && command_uses_recorded_directory(&evidence.command.text)
         && let Some(directory) = evidence.command_cwd.as_deref()
         && Path::new(directory).is_absolute()
         && let Ok(resolved) = resolve_commit(Path::new(directory), &evidence.recorded_sha)
@@ -582,10 +738,10 @@ fn verify_recorded_sha(evidence: &mut CommitEvidence, sha: &str) -> bool {
     true
 }
 
-fn is_commit_command(command: &str) -> bool {
+fn shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
     // These require interpreting shell programs or heredoc bodies; do not guess.
     if command.contains("<<") || command.contains("$(") || command.contains('`') {
-        return false;
+        return None;
     }
     let mut quote = None;
     let mut escaped = false;
@@ -606,20 +762,74 @@ fn is_commit_command(command: &str) -> bool {
             }
         } else if character == '\'' || character == '"' {
             quote = Some(character);
-        } else if matches!(character, ';' | '&' | '|' | '\n') {
+        } else if matches!(character, ';' | '&' | '|' | '\n' | '(' | ')') {
             segments.push(&command[start..index]);
             start = index + character.len_utf8();
         }
     }
     if quote.is_some() || escaped {
-        return false;
+        return None;
     }
     segments.push(&command[start..]);
-    let mut commit_count = 0;
-    for segment in segments {
-        let Some(words) = shlex::split(segment) else {
-            return false;
+    segments.into_iter().map(shlex::split).collect()
+}
+
+fn command_uses_recorded_directory(command: &str) -> bool {
+    let Some(segments) = shell_segments(command) else {
+        return false;
+    };
+    for words in &segments {
+        let mut words = words.iter().map(String::as_str).peekable();
+        while words.peek().is_some_and(|word| word.contains('=')) {
+            let assignment = words.next().unwrap();
+            if assignment.starts_with("GIT_DIR=") || assignment.starts_with("GIT_WORK_TREE=") {
+                return false;
+            }
+        }
+        let Some(mut program) = words.next() else {
+            continue;
         };
+        if matches!(program, "builtin" | "command") {
+            let Some(wrapped) = words.next() else {
+                continue;
+            };
+            program = wrapped;
+        }
+        if matches!(
+            program,
+            "cd" | "pushd" | "popd" | "eval" | "source" | "." | "export" | "unset"
+        ) {
+            return false;
+        }
+        if Path::new(program)
+            .file_name()
+            .is_some_and(|name| name == "git")
+        {
+            // Only Git's global options can select another repository. A message
+            // containing '-C' or 'cd' is ordinary data after the subcommand.
+            while let Some(word) = words.next() {
+                if word == "-c" {
+                    words.next();
+                } else if word.starts_with("-C")
+                    || word.starts_with("--git-dir")
+                    || word.starts_with("--work-tree")
+                {
+                    return false;
+                } else if !word.starts_with('-') {
+                    break;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_commit_command(command: &str) -> bool {
+    let Some(segments) = shell_segments(command) else {
+        return false;
+    };
+    let mut commit_count = 0;
+    for words in segments {
         let mut words = words.iter().map(String::as_str).peekable();
         while words
             .peek()
@@ -882,6 +1092,16 @@ mod tests {
     fn codex_links_direct_and_literal_wrapped_calls_but_not_sha_mentions() {
         for (name, input, kind) in [
             (
+                "functions.shell",
+                json!({"command":["git", "commit", "-m", "fix"]}).to_string(),
+                "function_call",
+            ),
+            (
+                "functions.shell",
+                json!({"command":["/bin/bash", "-lc", "git commit -m fix"]}).to_string(),
+                "function_call",
+            ),
+            (
                 "functions.exec_command",
                 json!({"cmd":"git commit -m fix"}).to_string(),
                 "function_call",
@@ -975,6 +1195,30 @@ mod tests {
         assert!(evidence.preceding_prompt.is_none());
         assert!(verify_recorded_sha(&mut evidence, &sha));
         assert!(!evidence.ambiguous);
+        for command in [
+            "git commit -m 'document -C /repo and --git-dir usage'",
+            "git commit -m 'explain cd /repo; pushd /repo'",
+        ] {
+            evidence.command.text = command.into();
+            assert!(verify_recorded_sha(&mut evidence, &sha));
+            assert!(!evidence.ambiguous, "{command}");
+        }
+        for command in [
+            "pushd /other && git commit -m fixture",
+            "builtin cd /other && git commit -m fixture",
+            "command cd /other && git commit -m fixture",
+            "(cd /other && git commit -m fixture)",
+            "git -C /other commit -m fixture",
+            "GIT_DIR=/other git commit -m fixture",
+        ] {
+            assert!(is_commit_command(command), "{command}");
+            evidence.ambiguous = false;
+            evidence.ambiguity = None;
+            evidence.command.text = command.into();
+            assert!(verify_recorded_sha(&mut evidence, &sha));
+            assert!(evidence.ambiguous, "{command}");
+        }
+        evidence.command.text = "git commit -m fixture".into();
         // The same prefix in another checkout is not enough: the source repository
         // resolves it to this SHA, not an unrelated target sharing its prefix.
         let mut other_sha = sha.clone();

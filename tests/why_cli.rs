@@ -36,6 +36,15 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 fn fixture(sessions: usize) -> Fixture {
+    fixture_with_noise(sessions, 7, 0, 0)
+}
+
+fn fixture_with_noise(
+    sessions: usize,
+    sha_length: usize,
+    noise_records: usize,
+    noise_padding: usize,
+) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     let root = temp.path().join("memex");
@@ -59,7 +68,16 @@ fn fixture(sessions: usize) -> Fixture {
                 "tool_use",
                 json!({"cmd":"git commit -m initial", "workdir":repo}).to_string(),
             ),
-            (2, "tool_result", format!("[main {}] initial", &sha[..7])),
+            (
+                2,
+                "tool_result",
+                format!(
+                    "{}\n{}\n[main {}] initial",
+                    &sha[..sha_length],
+                    "diagnostic output\n".repeat(if sha_length == 4 { 4500 } else { 40 }),
+                    &sha[..sha_length]
+                ),
+            ),
         ] {
             let record = Record {
                 source: SourceKind::Codex,
@@ -82,6 +100,42 @@ fn fixture(sessions: usize) -> Fixture {
             };
             index.add_record(&mut writer, &record).unwrap();
         }
+    }
+    for n in 0..noise_records {
+        let text = format!(
+            "ordinary mention of {}{}",
+            &sha[..4],
+            if noise_padding > 0 {
+                " noise".repeat(noise_padding)
+            } else if n == 0 {
+                " noise".repeat(150)
+            } else {
+                String::new()
+            }
+        );
+        index
+            .add_record(
+                &mut writer,
+                &Record {
+                    source: SourceKind::Codex,
+                    doc_id: (sessions * 3 + n + 1) as u64,
+                    ts: 10,
+                    project: "unrelated".into(),
+                    session_id: format!("noise-{n}"),
+                    turn_id: 0,
+                    role: "tool_result".into(),
+                    text: text.clone(),
+                    tool_name: Some("exec_command".into()),
+                    tool_input: None,
+                    tool_output: Some(text),
+                    links: RecordLinks {
+                        parent_tool_use_id: Some("noise-call".into()),
+                        ..Default::default()
+                    },
+                    source_path: root.join(format!("noise-{n}.jsonl")).display().to_string(),
+                },
+            )
+            .unwrap();
     }
     writer.commit().unwrap();
     writer.wait_merging_threads().unwrap();
@@ -135,6 +189,39 @@ fn commit_query_returns_linked_records_and_real_prompt() {
                 .starts_with("rid1_")
         );
     }
+}
+
+#[test]
+fn short_headers_survive_common_prefix_noise_and_exact_candidate_limit() {
+    let fixture = fixture_with_noise(1, 4, 300, 0);
+    let result = report(&fixture, &["--commit", &fixture.sha, "--limit", "1"]);
+    assert_eq!(result["complete"], true);
+    assert_eq!(result["warnings"], json!([]));
+    assert_eq!(result["commits"][0]["status"], "matched");
+    assert_eq!(
+        result["commits"][0]["links"][0]["recorded_sha"],
+        fixture.sha[..4]
+    );
+    let missing = fixture_with_noise(0, 4, 300, 0);
+    let result = report(&missing, &["--commit", &missing.sha, "--limit", "1"]);
+    assert_eq!(result["complete"], true);
+    assert_eq!(result["commits"][0]["status"], "unmatched");
+}
+
+#[test]
+fn exhausted_content_budget_is_incomplete_with_one_warning() {
+    let fixture = fixture_with_noise(0, 4, 100, 150);
+    let result = report(&fixture, &["--commit", &fixture.sha]);
+    assert_eq!(result["complete"], false);
+    assert_eq!(result["commits"][0]["status"], "incomplete");
+    let warnings = result["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0]
+            .as_str()
+            .unwrap()
+            .contains("candidate content read budget reached")
+    );
 }
 
 #[test]

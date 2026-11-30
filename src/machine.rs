@@ -76,7 +76,7 @@ pub struct SearchSpec {
     pub recency_half_life_days: f32,
     pub min_score: Option<f32>,
     pub project_grouping: Option<ProjectGrouping>,
-    /// Cap on the characters of `text`, `tool_input`, and `tool_output` returned per record.
+    /// Cap on the characters of each content field, including `links.source_content`.
     /// Callers that render excerpts avoid shipping whole tool transcripts; the kept window
     /// starts at the first query term when that lies beyond the cap.
     #[serde(default)]
@@ -100,6 +100,9 @@ impl SearchSpec {
             }
             if let Some(output) = record.tool_output.as_mut() {
                 abbreviate_field(output, limit, &matchers);
+            }
+            if let Some(content) = record.links.source_content.as_mut() {
+                abbreviate_field(content, limit, &matchers);
             }
         }
     }
@@ -4416,6 +4419,30 @@ mod tests {
             text_limit: None,
             tags: Vec::new(),
         }
+    }
+
+    #[test]
+    fn search_preview_bounds_source_content_but_preserves_unlimited_reads() {
+        let mut record = test_record(1, "session", "session.jsonl", 0);
+        record.links.source_content = Some("content".repeat(1000));
+        let mut records = vec![(1.0, record)];
+        let mut spec = search_spec(SearchMode::Lexical);
+        spec.abbreviate(&mut records);
+        assert_eq!(
+            records[0].1.links.source_content.as_ref().unwrap().len(),
+            7000
+        );
+        spec.text_limit = Some(64);
+        spec.abbreviate(&mut records);
+        let preview = records[0].1.links.source_content.as_ref().unwrap();
+        assert!(preview.chars().count() <= 66);
+        assert!(preview.ends_with('…'));
+        records[0].1.links.source_content = Some("short original".into());
+        spec.abbreviate(&mut records);
+        assert_eq!(
+            records[0].1.links.source_content.as_deref(),
+            Some("short original")
+        );
     }
 
     fn test_record(doc_id: u64, session_id: &str, source_path: &str, turn_id: u32) -> Record {
