@@ -48,6 +48,7 @@ use std::time::Duration;
 use std::time::Instant;
 use toml_edit::{DocumentMut, Item as TomlItem, value};
 
+mod browser_history;
 mod daemon_upgrade;
 mod dream;
 mod evaluation;
@@ -70,7 +71,7 @@ static TRACE_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[command(
     name = "memex",
     version,
-    help_template = "{about-with-newline}\nUsage: {usage}\n\nFind and read:\n  search       Search history and memories\n  sessions     List sessions\n  projects     List project counts and activity\n  activity     Chart conversation and token activity\n  machines     List configured machines\n  session      Read a session or batch of pages\n  show         Read a record or memory\n  context      Read surrounding records\n  why          Find recorded commit commands and prompts\n  dream        Consolidate history into cited dreams\n\nBrowse and reuse:\n  tui          Browse interactively (also the default)\n  web          Serve or open the browser\n  share        Share a session\n  transfer     Transfer a session to another agent\n\nIndex and operate:\n  index        Index history and memories; rebuild, gc, embed, stats\n  daemon       Run indexing, web, and MCP together\n  usage        Report token usage and cost\n\nIntegrate and maintain:\n  mcp          Run the MCP server\n  skill        Manage the bundled search skill\n  rex          Install the Rex module\n  update       Update Memex and installed skills\n  debug        Retrieval evaluation\n  help         Show command help\n\nOptions:\n{options}\n{after-help}",
+    help_template = "{about-with-newline}\nUsage: {usage}\n\nFind and read:\n  search       Search history and memories\n  sessions     List sessions\n  projects     List project counts and activity\n  activity     Chart conversation and token activity\n  machines     List configured machines\n  session      Read a session or batch of pages\n  show         Read a record or memory\n  context      Read surrounding records\n  why          Find recorded commit commands and prompts\n  dream        Consolidate history into cited dreams\n\nBrowse and reuse:\n  tui          Browse interactively (also the default)\n  web          Serve or open the browser\n  share        Share a session\n  transfer     Transfer a session to another agent\n\nIndex and operate:\n  index        Index history and memories; rebuild, gc, embed, stats\n  daemon       Run indexing, web, and MCP together\n  usage        Report token usage and cost\n\nIntegrate and maintain:\n  browser-history  Sync ChatGPT and Claude.ai through Chrome\n  mcp          Run the MCP server\n  skill        Manage the bundled search skill\n  rex          Install the Rex module\n  update       Update Memex and installed skills\n  debug        Retrieval evaluation\n  help         Show command help\n\nOptions:\n{options}\n{after-help}",
     about = "Search, browse, and reuse local agent history and memory",
     after_help = "\
 QUICK START:
@@ -302,6 +303,11 @@ struct SessionsArgs {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
+    /// Opt-in history sync through the existing signed-in Google Chrome profile
+    BrowserHistory {
+        #[command(subcommand)]
+        command: browser_history::BrowserHistoryCommand,
+    },
     /// Find recorded commit commands and preceding prompts for a commit or file lines
     Why(why::WhyArgs),
     /// Index local agent history, or maintain the index
@@ -1503,6 +1509,7 @@ pub fn run() -> Result<()> {
         warn_if_skill_outdated();
     }
     match command {
+        Commands::BrowserHistory { command } => browser_history::run(command)?,
         Commands::Why(args) => why::run(args)?,
         Commands::Index {
             action: _,
@@ -2983,6 +2990,8 @@ fn build_ingest_options(index: &IndexArgs, config: &UserConfig) -> Result<Ingest
         include_kilocode: index.source_enabled(IndexSource::Kilocode),
         include_kimi: index.source_enabled(IndexSource::Kimi),
         include_goose: index.source_enabled(IndexSource::Goose),
+        include_chatgpt: index.source_enabled(IndexSource::Chatgpt),
+        include_claude_ai: index.source_enabled(IndexSource::ClaudeAi),
         include_kiro: index.source_enabled(IndexSource::Kiro),
         exclude_patterns: excludes,
         embeddings,
@@ -6729,14 +6738,6 @@ fn cleanup_legacy_skill_paths(paths: &[PathBuf], dry_run: bool) -> Result<()> {
 }
 
 fn run_share(session_id: String, title: Option<String>, root: Option<PathBuf>) -> Result<()> {
-    // Check if agentexport is installed
-    let agentexport_path = find_in_path("agentexport");
-    if agentexport_path.is_none() {
-        return Err(anyhow!(
-            "agentexport not found in PATH. Install it with: brew install nicosuave/tap/agentexport"
-        ));
-    }
-
     // Open index and find session
     let paths = Paths::new(root)?;
     let index = SearchIndex::open_or_create(&paths.index)?;
@@ -6768,6 +6769,11 @@ fn run_share(session_id: String, title: Option<String>, root: Option<PathBuf>) -
         crate::types::SourceKind::Kilocode => "kilocode",
         crate::types::SourceKind::Kimi => "kimi",
         crate::types::SourceKind::Goose => "goose",
+        crate::types::SourceKind::Chatgpt | crate::types::SourceKind::ClaudeAi => {
+            return Err(anyhow!(
+                "sharing browser-history snapshots through agentexport is not supported"
+            ));
+        }
     };
     let source_path = &record.source_path;
     if record.source == crate::types::SourceKind::Bob {
@@ -6792,7 +6798,12 @@ fn run_share(session_id: String, title: Option<String>, root: Option<PathBuf>) -
     }
 
     // Build agentexport command
-    let mut cmd = std::process::Command::new("agentexport");
+    let publisher = find_in_path("agentexport").ok_or_else(|| {
+        anyhow!(
+            "agentexport not found in PATH. Install it with: brew install nicosuave/tap/agentexport"
+        )
+    })?;
+    let mut cmd = std::process::Command::new(publisher);
     cmd.args(["publish", "--tool", tool, "--transcript", source_path]);
     if let Some(t) = &title {
         cmd.args(["--title", t]);
@@ -8668,7 +8679,8 @@ const REPO: &str = "nicosuave/memex";
 fn command_reports_updates(command: &Commands) -> bool {
     !matches!(
         command,
-        Commands::Tui { .. }
+        Commands::BrowserHistory { .. }
+            | Commands::Tui { .. }
             | Commands::Update { .. }
             | Commands::Skill { .. }
             | Commands::Rpc { .. }

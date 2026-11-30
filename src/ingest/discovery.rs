@@ -14,6 +14,7 @@ pub(super) struct TranscriptDiscovery {
 }
 
 pub(super) fn discover_transcripts(
+    paths: &Paths,
     options: &IngestOptions,
     excluder: &PathExcluder,
     state: &mut CheckpointSession,
@@ -23,6 +24,14 @@ pub(super) fn discover_transcripts(
 ) -> Result<TranscriptDiscovery> {
     let full_scan = selected.is_none();
     let mut files = selected.unwrap_or_default().to_vec();
+    // Browser acquisition is explicit; normal indexing only reads durable snapshots.
+    if full_scan {
+        files.extend(crate::browser_history::discover(
+            paths,
+            options.include_chatgpt,
+            options.include_claude_ai,
+        )?);
+    }
     for root in options.claude_sources.iter().filter(|_| full_scan) {
         if root.exists() {
             files.extend(crate::sources::claude::discover(
@@ -2115,6 +2124,7 @@ pub(super) fn prepare_refresh(
         None
     };
     let transcripts = discovery::discover_transcripts(
+        paths,
         options,
         &excluder,
         &mut state,

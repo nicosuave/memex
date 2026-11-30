@@ -634,6 +634,8 @@ mod tests {
             include_kilocode: false,
             include_kimi: false,
             include_goose: false,
+            include_chatgpt: false,
+            include_claude_ai: false,
             include_kiro: false,
             exclude_patterns: Vec::new(),
             embeddings: false,

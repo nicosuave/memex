@@ -354,6 +354,8 @@ fn progress_label(source: SourceKind) -> &'static str {
         SourceKind::Zcode => "zcode",
         SourceKind::Kilocode => "kilocode",
         SourceKind::Goose => "goose",
+        SourceKind::Chatgpt => "chatgpt",
+        SourceKind::ClaudeAi => "claude-ai",
         SourceKind::Kiro => "kiro",
         SourceKind::Kimi => "kimi",
     }

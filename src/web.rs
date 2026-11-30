@@ -1449,6 +1449,8 @@ fn parse_source(value: &str) -> Result<SourceFilter> {
         "kilocode" => Ok(SourceFilter::Kilocode),
         "kimi" => Ok(SourceFilter::Kimi),
         "goose" => Ok(SourceFilter::Goose),
+        "chatgpt" => Ok(SourceFilter::Chatgpt),
+        "claude-ai" => Ok(SourceFilter::ClaudeAi),
         "kiro" => Ok(SourceFilter::Kiro),
         _ => Err(anyhow!("unknown source: {value}")),
     }

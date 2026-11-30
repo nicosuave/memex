@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Memex History Sync",
+  "version": "1.0.0",
+  "minimum_chrome_version": "105",
+  "description": "Sync your ChatGPT and Claude.ai conversations to local Memex history.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAplAqeFylKZPwlVMMiC747uCcf2PGwitKvD0e8rDR4xLH5oC25ImBeoYc5S57tMgptzv/fXtQPc2j+27HXu83Pb3QpzmU70LZ80dlMD7xWJdtSRicFne0YlZu3YEh+GrrQhWQXTMpXAwoJN3HIGZhQMeo5qA8kJMmiYQb76OrLRvfGFphHMMqVLWUZnL3Dd1kzALVEbIe2KX2wFCfRjY58RJqTxR4nVjUp/Q4YoDo8lF+EAjQ5VQ8DucrNAEDLNXrsTf4GH550fspmCPJY6SgwKodSClqjnZOmZi/eCw4CJiYfK3b3CDZlzg3MOxxEv51k4ZQ3tizp/rW281MMlnE0wIDAQAB",
+  "permissions": ["scripting", "nativeMessaging", "storage"],
+  "host_permissions": ["https://chatgpt.com/*", "https://claude.ai/*"],
+  "background": {"service_worker": "worker.js", "type": "module"},
+  "action": {"default_popup": "popup.html", "default_title": "Memex History Sync"}
+}
