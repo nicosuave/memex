@@ -2818,6 +2818,13 @@ impl App {
             return Ok(());
         };
 
+        if matches!(session.source, SourceKind::Chatgpt | SourceKind::ClaudeAi) {
+            self.set_status(
+                "sharing browser-history snapshots through agentexport is not supported",
+            );
+            return Ok(());
+        }
+
         // Check if agentexport is installed
         if session.machine == LOCAL_MACHINE_ID && find_in_path("agentexport").is_none() {
             self.set_status("agentexport not found (brew install nicosuave/tap/agentexport)");
@@ -8836,6 +8843,41 @@ cat '{peers}'/"$host.response"
         let antigravity = render(&antigravity_session);
 
         assert_eq!(codex.find("BenchBox"), antigravity.find("BenchBox"));
+    }
+
+    #[test]
+    fn browser_snapshot_sharing_is_rejected_before_local_or_remote_launch() {
+        let (_tmp, mut app) = test_app();
+        app.results.push(SessionSummary {
+            best_record_id: None,
+            matched_in: None,
+            best_record_source: None,
+            machine: LOCAL_MACHINE_ID.to_string(),
+            session_id: "session".to_string(),
+            project: "project".to_string(),
+            source: SourceKind::Claude,
+            last_ts: 1,
+            hit_count: 1,
+            top_score: 0.0,
+            title: String::new(),
+            snippet: String::new(),
+            source_path: "source.jsonl".to_string(),
+            source_dir: String::new(),
+            label: None,
+            conversation_kind: None,
+        });
+        app.selected.select(Some(0));
+        for source in [SourceKind::Chatgpt, SourceKind::ClaudeAi] {
+            for machine in [LOCAL_MACHINE_ID, "unknown-remote"] {
+                app.results[0].source = source;
+                app.results[0].machine = machine.to_string();
+                app.share_selected().unwrap();
+                assert_eq!(
+                    app.status,
+                    "sharing browser-history snapshots through agentexport is not supported"
+                );
+            }
+        }
     }
 
     #[test]

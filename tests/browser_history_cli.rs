@@ -344,3 +344,67 @@ fn native_claude_organization_identity_and_branch_freshness() {
         "{sessions}"
     );
 }
+
+#[test]
+fn browser_tool_roles_arguments_and_untitled_sessions_are_searchable() {
+    let root = setup();
+    let root = root.path();
+    let mut chat = chatgpt("toolonlytoken", "a", 1793400002);
+    chat["title"] = json!("");
+    chat["mapping"]["a"]["message"]["author"] = json!({"role":"tool","name":"lookup"});
+    assert_eq!(import(root, "chatgpt", &chat)["ok"], true);
+    let hits = stdout(
+        root,
+        &[
+            "search",
+            "toolonlytoken",
+            "--role",
+            "tool_result",
+            "--mode",
+            "lexical",
+            "--machine",
+            "local",
+        ],
+    );
+    assert!(hits.contains("chatgpt:shared-id"), "{hits}");
+    let sessions = stdout(
+        root,
+        &["sessions", "--format", "json", "--machine", "local"],
+    );
+    assert!(sessions.contains("Visit the heliosphere"), "{sessions}");
+
+    for parent in [
+        "00000000-0000-4000-8000-000000000000",
+        "00000000-0000-0000-0000-000000000000",
+    ] {
+        for input in [
+            json!({"query":"argumentonlytoken"}),
+            json!("argumentonlytoken"),
+        ] {
+            let mut chat = claude();
+            chat["name"] = json!("   ");
+            chat["chat_messages"][0]["parent_message_uuid"] = json!(parent);
+            chat["chat_messages"][1]["content"][2]["input"] = input;
+            assert_eq!(import(root, "claude-ai", &chat)["ok"], true);
+            let hits = stdout(
+                root,
+                &[
+                    "search",
+                    "argumentonlytoken",
+                    "--role",
+                    "tool_use",
+                    "--mode",
+                    "lexical",
+                    "--machine",
+                    "local",
+                ],
+            );
+            assert!(hits.contains("claude-ai:shared-id"), "{hits}");
+            let sessions = stdout(
+                root,
+                &["sessions", "--format", "json", "--machine", "local"],
+            );
+            assert!(sessions.contains("Chart a nebula"), "{sessions}");
+        }
+    }
+}

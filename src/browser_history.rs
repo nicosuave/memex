@@ -22,6 +22,11 @@ const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(unix)]
 const HOST_NAME: &str = "io.memex.history";
 const CLAUDE_ROOT: &str = "00000000-0000-4000-8000-000000000000";
+const CLAUDE_NIL: &str = "00000000-0000-0000-0000-000000000000";
+
+fn is_claude_root(id: &str) -> bool {
+    matches!(id, CLAUDE_ROOT | CLAUDE_NIL)
+}
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -129,7 +134,10 @@ fn read_snapshot(path: &Path) -> Result<Snapshot> {
 }
 
 pub fn session_title(path: &Path) -> Option<String> {
-    read_snapshot(path).ok().map(|s| s.title)
+    read_snapshot(path)
+        .ok()
+        .map(|s| s.title)
+        .filter(|title| !title.trim().is_empty())
 }
 
 pub(crate) fn parse_index_records(
@@ -413,6 +421,8 @@ fn normalize_chatgpt(snapshot: &mut Snapshot, value: &Value) -> Result<()> {
         };
         let role = if matches!(kind, "thoughts" | "reasoning_recap") {
             "thinking"
+        } else if role == "tool" {
+            "tool_result"
         } else {
             role
         };
@@ -425,7 +435,7 @@ fn normalize_chatgpt(snapshot: &mut Snapshot, value: &Value) -> Result<()> {
         {
             record.links.source_content = Some(json!({"model":model}).to_string());
         }
-        if role == "tool" {
+        if role == "tool_result" {
             record.tool_name = message
                 .pointer("/author/name")
                 .and_then(Value::as_str)
@@ -453,7 +463,7 @@ fn normalize_claude(snapshot: &mut Snapshot, value: &Value) -> Result<()> {
         string(value, "current_leaf_message_uuid").context("expected Claude.ai visible leaf")?;
     let mut seen = HashSet::new();
     let mut chain = Vec::new();
-    while id != CLAUDE_ROOT {
+    while !is_claude_root(&id) {
         ensure!(seen.insert(id.clone()), "cycle in Claude.ai visible branch");
         let message = by_id
             .get(&id)
@@ -469,7 +479,7 @@ fn normalize_claude(snapshot: &mut Snapshot, value: &Value) -> Result<()> {
         };
         let ts = timestamp(&message["created_at"]);
         let event = string(message, "uuid");
-        let parent = string(message, "parent_message_uuid").filter(|s| s != CLAUDE_ROOT);
+        let parent = string(message, "parent_message_uuid").filter(|s| !is_claude_root(s));
         let blocks = message["content"].as_array();
         let mut emitted = false;
         if let Some(blocks) = blocks {
@@ -501,7 +511,15 @@ fn normalize_claude(snapshot: &mut Snapshot, value: &Value) -> Result<()> {
                 record.links.source_record_type = Some(kind.into());
                 if kind == "tool_use" {
                     record.tool_name = string(block, "name");
-                    record.tool_input = block.get("input").map(Value::to_string);
+                    // Match Claude Code: string arguments remain verbatim and
+                    // structured inputs remain JSON in the searchable record text.
+                    record.tool_input = block.get("input").map(|input| {
+                        input
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| input.to_string())
+                    });
+                    record.text = record.tool_input.clone().unwrap_or_default();
                     record.links.source_tool_use_id = string(block, "id");
                 } else if kind == "tool_result" {
                     record.tool_output = Some(record.text.clone());

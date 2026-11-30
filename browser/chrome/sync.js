@@ -94,7 +94,8 @@ export async function syncHistory(provider, read, request, progress, signal, wai
         if (seen.has(key)) continue;
         seen.add(key);
         const leaf = item.current_leaf_message_uuid ?? null;
-        if (!chatgpt && (!leaf || leaf === "00000000-0000-0000-0000-000000000000")) continue;
+        if (!chatgpt && (!leaf || leaf === "00000000-0000-0000-0000-000000000000" ||
+            leaf === "00000000-0000-4000-8000-000000000000")) continue;
         const timestamp = chatgpt ? item.update_time : item.updated_at;
         const marker = { provider, id, organization_id: scope.org ?? null, leaf,
           updated_at: timestamp == null ? null : String(timestamp) };

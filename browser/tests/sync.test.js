@@ -49,6 +49,8 @@ test("Claude.ai checks the organization and visible leaf and skips empty convers
     ];
     if (op === "list") return { has_more: false, data: [
       { uuid: "empty", current_leaf_message_uuid: null },
+      { uuid: "nil", current_leaf_message_uuid: "00000000-0000-0000-0000-000000000000" },
+      { uuid: "root", current_leaf_message_uuid: "00000000-0000-4000-8000-000000000000" },
       { uuid: "chat", updated_at: "today", current_leaf_message_uuid: "new-leaf" },
     ] };
     return { uuid: "chat", current_leaf_message_uuid: "new-leaf", chat_messages: [] };
