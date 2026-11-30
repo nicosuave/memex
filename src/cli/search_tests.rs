@@ -299,3 +299,62 @@ fn search_scopes_by_user_tags_and_assigned_projects() {
     assert_eq!(sessions(Some("museum"), &[]), ["repo", "scratch"]);
     assert!(sessions(Some("tmp"), &[]).is_empty());
 }
+
+#[test]
+fn alternate_wordings_rank_nearby_distinct_terms_before_truncation() {
+    let _lock = crate::test_support::env_lock();
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::new(Some(root.path().to_path_buf())).unwrap();
+    paths.ensure_dirs().unwrap();
+    std::fs::write(
+        paths.root.join("config.toml"),
+        "auto_index_on_search = false\n",
+    )
+    .unwrap();
+    let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+    let mut writer = index.writer().unwrap();
+    for id in 1..=125 {
+        // Equal term counts and lengths. The close pair is in reverse query order
+        // and would miss the candidate pool if proximity were only a page rerank.
+        let text = if id < 124 {
+            "bronze stately quiet quartz"
+        } else {
+            "quartz bronze stately quiet"
+        };
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "source":"codex", "doc_id":id, "ts":1000-id, "project":if id==124 {"other"} else {"museum"},
+            "session_id":format!("s-{id}"), "turn_id":1, "role":"assistant", "text":text,
+            "source_path":format!("/fixture/{id}.jsonl"), "conversation_kind":"main",
+        })).unwrap();
+        index.add_record(&mut writer, &record).unwrap();
+    }
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+    index.publish_generation().unwrap();
+    let run = |query, alternates: &[&str]| {
+        let mut req = request(&paths, query, SessionOrigin::Regular, 3);
+        req.additional_queries = alternates.iter().map(|s| s.to_string()).collect();
+        collect_search_with_auto_index(req, false).unwrap().results
+    };
+    let query = "bronze quartz";
+    let single = run(query, &[]);
+    assert_eq!(single[0].record.doc_id, 1);
+    assert_eq!(
+        signatures(&single),
+        signatures(&run(query, &[" ", " bronze quartz "]))
+    );
+    let multiple = run(query, &["unfindabletoken"]);
+    assert_eq!(multiple[0].record.doc_id, 125);
+    assert_eq!(multiple[1].record.doc_id, 1);
+    assert!(run("\"bronze quartz\"", &["unfindabletoken"]).is_empty());
+    let mcp = mcp_search(
+        Some(paths.root.clone()),
+        serde_json::from_value(serde_json::json!({
+            "query":query, "additional_queries":["unfindabletoken"], "project":"museum",
+            "source":"codex", "limit":3, "machines":["local"], "mode":"lexical",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(json_signatures(&mcp["results"]), signatures(&multiple));
+}

@@ -1,0 +1,65 @@
+case,words,views,limit,method,depth_returned,blind_item_ids,grades,first_useful,page_useful
+call-mcp-00,2,2,5,served,5,1 7 3 4 8,0 1 1 1 1,0,0
+call-mcp-00,2,2,5,bm25,5,5 9 6 0 2,0 1 0 0 0,0,0
+call-mcp-00,2,2,5,minimum-distance,5,5 9 10 0 2,0 1 1 0 0,0,0
+call-mcp-00,2,2,5,bm25f,5,5 9 6 0 2,0 1 0 0 0,0,0
+call-mcp-01,4,2,5,served,5,4 6 3 10 2,1 2 1 1 2,0,1
+call-mcp-01,4,2,5,bm25,5,8 5 0 7 9,2 3 2 3 3,1,1
+call-mcp-01,4,2,5,minimum-distance,5,8 5 0 7 9,2 3 2 3 3,1,1
+call-mcp-01,4,2,5,bm25f,5,8 5 7 1 0,2 3 3 3 2,1,1
+call-mcp-02,2,3,12,served,5,9 1 2 10 5,2 3 0 0 1,1,1
+call-mcp-02,2,3,12,bm25,5,0 1 4 3 6,2 3 1 1 1,1,1
+call-mcp-02,2,3,12,minimum-distance,5,0 1 3 11 8,2 3 1 2 2,1,1
+call-mcp-02,2,3,12,bm25f,5,8 0 11 4 7,2 2 2 1 1,1,1
+call-mcp-03,1,2,8,served,5,6 4 12 11 0,1 1 2 0 0,0,1
+call-mcp-03,1,2,8,bm25,5,8 3 5 9 2,1 1 0 0 1,0,0
+call-mcp-03,1,2,8,minimum-distance,5,8 7 3 10 1,1 1 1 1 1,0,0
+call-mcp-03,1,2,8,bm25f,5,8 3 9 5 2,1 1 0 0 1,0,0
+call-mcp-04,2,2,5,served,5,10 4 1 8 0,3 1 0 1 1,1,1
+call-mcp-04,2,2,5,bm25,5,3 5 2 6 9,2 1 2 3 1,1,1
+call-mcp-04,2,2,5,minimum-distance,5,10 5 2 6 9,3 1 2 3 1,1,1
+call-mcp-04,2,2,5,bm25f,5,7 5 2 6 9,2 1 2 3 1,1,1
+call-mcp-05,2,3,5,served,5,1 9 8 6 0,3 0 0 2 2,1,1
+call-mcp-05,2,3,5,bm25,5,4 2 5 3 7,2 1 3 3 1,1,1
+call-mcp-05,2,3,5,minimum-distance,5,10 4 11 5 7,3 2 2 3 1,1,1
+call-mcp-05,2,3,5,bm25f,5,2 4 5 3 7,1 2 3 3 1,0,1
+call-mcp-06,2,3,6,served,5,2 1 6 0 7,1 1 2 2 3,0,1
+call-mcp-06,2,3,6,bm25,5,4 6 2 5 3,1 2 1 2 2,0,1
+call-mcp-06,2,3,6,minimum-distance,5,6 4 2 5 3,2 1 1 2 2,1,1
+call-mcp-06,2,3,6,bm25f,5,4 6 2 5 3,1 2 1 2 2,0,1
+call-mcp-07,6,2,4,served,4,4 0 2 7,1 3 0 1,0,1
+call-mcp-07,6,2,4,bm25,4,0 1 5 3,3 3 0 1,1,1
+call-mcp-07,6,2,4,minimum-distance,4,0 1 5 3,3 3 0 1,1,1
+call-mcp-07,6,2,4,bm25f,4,0 1 5 6,3 3 0 1,1,1
+call-mcp-08,1,3,3,served,3,0 3 2,3 2 1,1,1
+call-mcp-08,1,3,3,bm25,3,0 3 1,3 2 2,1,1
+call-mcp-08,1,3,3,minimum-distance,3,0 3 2,3 2 1,1,1
+call-mcp-08,1,3,3,bm25f,3,0 3 1,3 2 2,1,1
+call-mcp-09,2,2,8,served,5,5 8 1 7 0,2 3 1 1 1,1,1
+call-mcp-09,2,2,8,bm25,5,3 2 4 6 9,2 3 2 2 1,1,1
+call-mcp-09,2,2,8,minimum-distance,5,3 2 4 6 9,2 3 2 2 1,1,1
+call-mcp-09,2,2,8,bm25f,5,3 2 4 6 9,2 3 2 2 1,1,1
+call-mcp-10,2,2,6,served,5,9 3 7 7 5,2 0 0 0 0,1,1
+call-mcp-10,2,2,6,bm25,5,1 8 4 0 6,0 3 1 3 1,0,1
+call-mcp-10,2,2,6,minimum-distance,5,1 8 6 0 2,0 3 1 3 0,0,1
+call-mcp-10,2,2,6,bm25f,5,1 8 4 0 6,0 3 1 3 1,0,1
+call-mcp-11,2,2,3,served,3,2 3 1,1 1 1,0,0
+call-mcp-11,2,2,3,bm25,3,4 3 0,3 1 1,1,1
+call-mcp-11,2,2,3,minimum-distance,3,4 3 0,3 1 1,1,1
+call-mcp-11,2,2,3,bm25f,3,4 3 0,3 1 1,1,1
+call-mcp-12,1,2,10,served,5,7 5 6 10 11,0 0 0 2 1,0,1
+call-mcp-12,1,2,10,bm25,5,4 3 0 1 10,1 1 1 1 2,0,1
+call-mcp-12,1,2,10,minimum-distance,5,10 4 8 9 0,2 1 0 0 1,1,1
+call-mcp-12,1,2,10,bm25f,5,4 0 1 10 2,1 1 1 2 0,0,1
+call-mcp-13,1,2,6,served,5,2 0 7 4 10,3 3 3 3 2,1,1
+call-mcp-13,1,2,6,bm25,5,6 11 8 1 5,1 2 2 1 2,0,1
+call-mcp-13,1,2,6,minimum-distance,5,9 1 5 3 10,2 1 2 1 2,1,1
+call-mcp-13,1,2,6,bm25f,5,6 11 8 1 5,1 2 2 1 2,0,1
+call-mcp-14,2,2,3,served,3,5 2 1,2 0 1,1,1
+call-mcp-14,2,2,3,bm25,3,3 4 0,3 1 0,1,1
+call-mcp-14,2,2,3,minimum-distance,3,3 4 0,3 1 0,1,1
+call-mcp-14,2,2,3,bm25f,3,3 4 0,3 1 0,1,1
+call-mcp-15,2,2,6,served,5,9 2 1 7 8,0 0 1 3 3,0,1
+call-mcp-15,2,2,6,bm25,5,0 5 4 6 6,0 2 0 0 0,0,1
+call-mcp-15,2,2,6,minimum-distance,5,0 5 4 6 3,0 2 0 0 2,0,1
+call-mcp-15,2,2,6,bm25f,5,0 5 4 6 6,0 2 0 0 0,0,1

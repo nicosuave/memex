@@ -69,6 +69,9 @@ pub struct SearchSpec {
     pub until: Option<u64>,
     pub limit: usize,
     pub mode: SearchMode,
+    /// Select the lexical scorer for one wording of a fused conversation search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_query_origin: Option<crate::analytics::SessionKindFilter>,
     pub recency_weight: f32,
     pub recency_half_life_days: f32,
     pub min_score: Option<f32>,
@@ -765,7 +768,11 @@ fn merge_machine_results(
                 }),
         );
     }
-    items.sort_by(crate::search::compare_records);
+    if spec.multi_query_origin.is_some() && spec.mode == SearchMode::Lexical {
+        items.sort_by(crate::search::compare_proximity_hits);
+    } else {
+        items.sort_by(crate::search::compare_records);
+    }
     items.truncate(spec.limit);
     items
 }
@@ -2976,7 +2983,7 @@ fn search_local(
     }
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
     let mut results = match spec.mode {
-        SearchMode::Lexical => index.search(&options)?,
+        SearchMode::Lexical => index.search_ranked(&options, spec.multi_query_origin)?,
         // A blank query has no meaning to embed.
         SearchMode::Semantic | SearchMode::Hybrid if spec.query.trim().is_empty() => {
             return lexical_results(&index, &options, spec, now_ms);
@@ -4400,6 +4407,7 @@ mod tests {
             since: None,
             until: None,
             limit: 10,
+            multi_query_origin: None,
             mode,
             recency_weight: 0.0,
             recency_half_life_days: 30.0,

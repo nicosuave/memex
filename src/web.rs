@@ -1610,6 +1610,7 @@ fn search_payload(paths: &Paths, params: &SearchRequest) -> Result<SearchPayload
                     .since_ms(Utc::now().timestamp_millis().max(0) as u64),
                 until: None,
                 limit: target,
+                multi_query_origin: None,
                 mode: crate::machine::SearchMode::Lexical,
                 recency_weight: crate::search::DEFAULT_RECENCY_WEIGHT,
                 recency_half_life_days: 30.0,

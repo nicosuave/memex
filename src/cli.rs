@@ -4267,6 +4267,7 @@ fn collect_search_with_auto_index(
             since: options.since,
             until: options.until,
             limit,
+            multi_query_origin: None,
             mode,
             recency_weight,
             recency_half_life_days,
