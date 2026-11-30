@@ -14,3 +14,4 @@
 {"timestamp":"2026-10-01T10:00:07.001Z","ordinal":13,"type":"realtime_item","payload":{"id":"01a14000-0000-7000-8000-000000000000","realtime_session_id":"rs_1","type":"session_started"}}
 {"timestamp":"2026-10-01T10:00:08.000Z","ordinal":14,"type":"response_item","payload":{"type":"agent_message","id":"amsg_answer","author":"/root/word_reply","recipient":"/root","content":[{"type":"input_text","text":"Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/word_reply\nPayload:\nSUBMARINE"}]}}
 {"timestamp":"2026-10-01T10:00:09.000Z","ordinal":15,"type":"compacted","payload":{"message":"","replacement_history":[{"type":"compaction","encrypted_content":"Y29tcGFjdA=="}]}}
+{"timestamp":"2026-10-01T10:00:10.000Z","ordinal":16,"type":"event_msg","payload":{"type":"agent_reasoning","text":"Check the parser output for this sample."}}
