@@ -2632,6 +2632,10 @@ fn extract_session_label(
                 first_user_text?.to_string()
             }
         }
+        SourceKind::Chatgpt | SourceKind::ClaudeAi => {
+            crate::browser_history::session_title(Path::new(source_path))
+                .or_else(|| first_user_text.map(str::to_string))?
+        }
         SourceKind::Goose => {
             if let Some(title) =
                 crate::sources::goose::session_title(Path::new(source_path), session_id)

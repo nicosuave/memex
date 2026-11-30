@@ -3483,6 +3483,8 @@ fn local_ingest_options(config: &UserConfig) -> Result<IngestOptions> {
         include_kilocode: true,
         include_kimi: true,
         include_goose: true,
+        include_chatgpt: true,
+        include_claude_ai: true,
         include_kiro: true,
         exclude_patterns: config.exclude_path_patterns(),
         embeddings: config.embeddings_default(),

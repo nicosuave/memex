@@ -132,6 +132,8 @@ const sourceOptions = [
   { value: "kilocode", label: "KiloCode" },
   { value: "kimi", label: "Kimi Code" },
   { value: "goose", label: "goose" },
+  { value: "chatgpt", label: "ChatGPT" },
+  { value: "claude-ai", label: "Claude.ai" },
 ]
 
 function ResultSnippet({ result }: { result: SearchResult }) {

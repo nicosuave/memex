@@ -884,6 +884,8 @@ mod tests {
             include_zcode: true,
             include_kilocode: true,
             include_goose: true,
+            include_chatgpt: true,
+            include_claude_ai: true,
             include_kimi: true,
             include_kiro: true,
             exclude_patterns: Vec::new(),

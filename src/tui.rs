@@ -424,6 +424,8 @@ enum SourceChoice {
     Kilocode,
     Kimi,
     Goose,
+    Chatgpt,
+    ClaudeAi,
 }
 
 impl SourceChoice {
@@ -448,7 +450,9 @@ impl SourceChoice {
             SourceChoice::Kiro => SourceChoice::Kilocode,
             SourceChoice::Kilocode => SourceChoice::Kimi,
             SourceChoice::Kimi => SourceChoice::Goose,
-            SourceChoice::Goose => SourceChoice::All,
+            SourceChoice::Goose => SourceChoice::Chatgpt,
+            SourceChoice::Chatgpt => SourceChoice::ClaudeAi,
+            SourceChoice::ClaudeAi => SourceChoice::All,
         }
     }
 
@@ -474,6 +478,8 @@ impl SourceChoice {
             SourceChoice::Kilocode => Some(SourceFilter::Kilocode),
             SourceChoice::Kimi => Some(SourceFilter::Kimi),
             SourceChoice::Goose => Some(SourceFilter::Goose),
+            SourceChoice::Chatgpt => Some(SourceFilter::Chatgpt),
+            SourceChoice::ClaudeAi => Some(SourceFilter::ClaudeAi),
         }
     }
 
@@ -499,6 +505,8 @@ impl SourceChoice {
             SourceChoice::Kilocode => "kilocode",
             SourceChoice::Kimi => "kimi",
             SourceChoice::Goose => "goose",
+            SourceChoice::Chatgpt => "chatgpt",
+            SourceChoice::ClaudeAi => "claude-ai",
         }
     }
 
@@ -523,6 +531,8 @@ impl SourceChoice {
             SourceKind::Kilocode => SourceChoice::Kilocode,
             SourceKind::Kimi => SourceChoice::Kimi,
             SourceKind::Goose => SourceChoice::Goose,
+            SourceKind::Chatgpt => SourceChoice::Chatgpt,
+            SourceKind::ClaudeAi => SourceChoice::ClaudeAi,
         }
     }
 }
@@ -1222,6 +1232,8 @@ impl App {
                     include_kilocode: true,
                     include_kimi: true,
                     include_goose: true,
+                    include_chatgpt: true,
+                    include_claude_ai: true,
                     include_kiro: true,
                     exclude_patterns: config.exclude_path_patterns(),
                     embeddings: embeddings_default,
@@ -2806,6 +2818,13 @@ impl App {
             return Ok(());
         };
 
+        if matches!(session.source, SourceKind::Chatgpt | SourceKind::ClaudeAi) {
+            self.set_status(
+                "sharing browser-history snapshots through agentexport is not supported",
+            );
+            return Ok(());
+        }
+
         // Check if agentexport is installed
         if session.machine == LOCAL_MACHINE_ID && find_in_path("agentexport").is_none() {
             self.set_status("agentexport not found (brew install nicosuave/tap/agentexport)");
@@ -2832,6 +2851,8 @@ impl App {
             SourceKind::Kiro => "kiro",
             SourceKind::Kimi => "kimi",
             SourceKind::Goose => "goose",
+            SourceKind::Chatgpt => "chatgpt",
+            SourceKind::ClaudeAi => "claude-ai",
         };
         let source_path = session.source_path.clone();
 
@@ -4312,6 +4333,8 @@ fn source_choice_matches_storage_label(choice: SourceChoice, label: &str) -> boo
         SourceChoice::Kilocode => label == "kilocode",
         SourceChoice::Kimi => label == "kimi",
         SourceChoice::Goose => label == "goose",
+        SourceChoice::Chatgpt => label == "chatgpt",
+        SourceChoice::ClaudeAi => label == "claude-ai",
         SourceChoice::Kiro => label == "kiro",
         SourceChoice::All => false,
     }
@@ -4337,6 +4360,8 @@ fn source_color(source: SourceKind) -> Color {
         SourceKind::Kilocode => Color::Rgb(255, 122, 189),
         SourceKind::Kimi => Color::Rgb(86, 170, 255),
         SourceKind::Goose => Color::Rgb(255, 173, 66),
+        SourceKind::Chatgpt => Color::Rgb(116, 170, 156),
+        SourceKind::ClaudeAi => Color::Rgb(204, 120, 92),
         SourceKind::Kiro => Color::Rgb(180, 130, 240),
     }
 }
@@ -8818,6 +8843,41 @@ cat '{peers}'/"$host.response"
         let antigravity = render(&antigravity_session);
 
         assert_eq!(codex.find("BenchBox"), antigravity.find("BenchBox"));
+    }
+
+    #[test]
+    fn browser_snapshot_sharing_is_rejected_before_local_or_remote_launch() {
+        let (_tmp, mut app) = test_app();
+        app.results.push(SessionSummary {
+            best_record_id: None,
+            matched_in: None,
+            best_record_source: None,
+            machine: LOCAL_MACHINE_ID.to_string(),
+            session_id: "session".to_string(),
+            project: "project".to_string(),
+            source: SourceKind::Claude,
+            last_ts: 1,
+            hit_count: 1,
+            top_score: 0.0,
+            title: String::new(),
+            snippet: String::new(),
+            source_path: "source.jsonl".to_string(),
+            source_dir: String::new(),
+            label: None,
+            conversation_kind: None,
+        });
+        app.selected.select(Some(0));
+        for source in [SourceKind::Chatgpt, SourceKind::ClaudeAi] {
+            for machine in [LOCAL_MACHINE_ID, "unknown-remote"] {
+                app.results[0].source = source;
+                app.results[0].machine = machine.to_string();
+                app.share_selected().unwrap();
+                assert_eq!(
+                    app.status,
+                    "sharing browser-history snapshots through agentexport is not supported"
+                );
+            }
+        }
     }
 
     #[test]

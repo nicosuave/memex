@@ -317,6 +317,7 @@ destination can reproduce the original session's behavior.
 | --- | --- |
 | [Installation and updates](docs/installation.md) | Package managers, source builds, Nix, skill updates, daemon upgrade migration |
 | [Indexing, search, and reading](docs/search.md) | Sources, memories, filters, formats, record budgets, pagination |
+| [Browser history](docs/browser-history.md) | Opt-in ChatGPT and Claude.ai sync through an existing Chrome session |
 | [Commit provenance](docs/why.md) | Recorded commit commands, preceding prompts, line blame, and unmatched evidence |
 | [Dreaming](docs/dreaming.md) | Cited dreams from history, executors, citations, lint, scheduling |
 | [Configuration and embeddings](docs/configuration.md) | Config file, models, execution providers, exclusions, resume templates |

@@ -1106,6 +1106,25 @@ impl ParserContext<'_> {
                     self.next_id,
                     self.progress,
                 ),
+                SourceKind::Chatgpt | SourceKind::ClaudeAi => {
+                    let parsed = crate::browser_history::parse_index_records(
+                        &task.path,
+                        self.options.include_reasoning,
+                        self.next_id,
+                        |record| {
+                            self.progress.add_produced(task.source, 1);
+                            self.records.send(record)
+                        },
+                    )?;
+                    finish_source_parse(
+                        task,
+                        self.updates,
+                        self.progress,
+                        task.source,
+                        task.path.to_string_lossy().into_owned(),
+                        parsed,
+                    )
+                }
                 SourceKind::Goose => parse_goose_file(
                     task,
                     self.options.include_reasoning,

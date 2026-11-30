@@ -80,6 +80,8 @@ pub struct IngestOptions {
     pub include_kiro: bool,
     pub include_kimi: bool,
     pub include_goose: bool,
+    pub include_chatgpt: bool,
+    pub include_claude_ai: bool,
     pub exclude_patterns: Vec<String>,
     pub embeddings: bool,
     pub backfill_embeddings: bool,

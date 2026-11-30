@@ -311,6 +311,8 @@ pub(super) enum IndexSource {
     Kilocode,
     Kimi,
     Goose,
+    Chatgpt,
+    ClaudeAi,
 }
 
 impl IndexArgs {
@@ -335,6 +337,7 @@ impl IndexArgs {
             IndexSource::Kilocode => self.kilocode && !self.no_kilocode,
             IndexSource::Kimi => self.kimi && !self.no_kimi,
             IndexSource::Goose => self.goose && !self.no_goose,
+            IndexSource::Chatgpt | IndexSource::ClaudeAi => true,
         };
         legacy_enabled
             && (self.only_source.is_empty() || self.only_source.contains(&source))
@@ -593,6 +596,10 @@ mod tests {
             "--no-kilocode",
             "--no-kimi",
             "--no-goose",
+            "--exclude-source",
+            "chatgpt",
+            "--exclude-source",
+            "claude-ai",
         ]);
         assert_eq!(
             selected.source,

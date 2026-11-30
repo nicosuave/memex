@@ -408,7 +408,7 @@ fn record_semantics(source: SourceKind, value: &Value, top_level: &str, audit: &
         // KiloCode sessions are SQLite rows, not per-line JSON documents.
         SourceKind::Kilocode => {}
         // goose sessions are SQLite rows, not per-line JSON documents.
-        SourceKind::Goose => {}
+        SourceKind::Goose | SourceKind::Chatgpt | SourceKind::ClaudeAi => {}
     }
 }
 

@@ -148,6 +148,10 @@ pub(crate) fn source_spec(filter: SourceFilter) -> SourceSpec {
             parser_version: crate::sources::kimi::VERSIONS.usage,
             volatile_reuse_ms: no_volatile_reuse,
         },
+        SourceFilter::Chatgpt | SourceFilter::ClaudeAi => SourceSpec {
+            parser_version: crate::browser_history::VERSIONS.usage,
+            volatile_reuse_ms: no_volatile_reuse,
+        },
         SourceFilter::Goose => SourceSpec {
             parser_version: crate::sources::goose::VERSIONS.usage,
             volatile_reuse_ms: no_volatile_reuse,
@@ -199,6 +203,7 @@ pub(crate) fn source_files(filter: SourceFilter, claude_sources: &[PathBuf]) -> 
         SourceFilter::Kilocode => crate::sources::kilocode::usage_files(),
         SourceFilter::Kimi => crate::sources::kimi::usage_files(),
         SourceFilter::Goose => crate::sources::goose::usage_files(),
+        SourceFilter::Chatgpt | SourceFilter::ClaudeAi => Vec::new(),
     }
 }
 
@@ -519,6 +524,7 @@ pub(crate) fn parse_source_file(
         SourceFilter::Zcode => crate::sources::zcode::parse_usage_file(path),
         SourceFilter::Kilocode => crate::sources::kilocode::parse_usage_file(path),
         SourceFilter::Goose => crate::sources::goose::parse_usage_file(path),
+        SourceFilter::Chatgpt | SourceFilter::ClaudeAi => Ok(FileParse::cacheable(Vec::new())),
         SourceFilter::Kimi => {
             crate::sources::kimi::parse_usage_file(path).map(FileParse::cacheable)
         }
@@ -985,12 +991,22 @@ fn scan_kiro(
     Ok(())
 }
 
+// Browser conversation APIs do not provide billable token-usage records.
+fn scan_browser_usage(
+    _: &mut Vec<UsageEvent>,
+    _: &mut Vec<String>,
+    _: Option<&mut UsageCache>,
+    _: &[PathBuf],
+) -> Result<()> {
+    Ok(())
+}
+
 pub(crate) type SourceScanner =
     fn(&mut Vec<UsageEvent>, &mut Vec<String>, Option<&mut UsageCache>, &[PathBuf]) -> Result<()>;
 
 /// Scanner ordinals double as merge tiebreaks: partitions are laid out and merged in
 /// this order, reproducing the combined assembly's stable sort exactly.
-pub(crate) const SCANNERS: [(SourceFilter, SourceScanner); 19] = [
+pub(crate) const SCANNERS: [(SourceFilter, SourceScanner); 21] = [
     (SourceFilter::Claude, scan_claude),
     (SourceFilter::Codex, scan_codex),
     (SourceFilter::Opencode, scan_opencode),
@@ -1010,6 +1026,8 @@ pub(crate) const SCANNERS: [(SourceFilter, SourceScanner); 19] = [
     (SourceFilter::Kilocode, scan_kilocode),
     (SourceFilter::Kimi, scan_kimi),
     (SourceFilter::Goose, scan_goose),
+    (SourceFilter::Chatgpt, scan_browser_usage),
+    (SourceFilter::ClaudeAi, scan_browser_usage),
 ];
 
 /// Scan and reconcile one source partition. Shared by combined assembly and

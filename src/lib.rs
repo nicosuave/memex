@@ -1,4 +1,5 @@
 pub mod analytics;
+pub mod browser_history;
 pub mod cli;
 pub mod config;
 pub mod daemon_runtime;

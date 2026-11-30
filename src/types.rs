@@ -24,10 +24,12 @@ pub enum SourceKind {
     Kilocode,
     Kimi,
     Goose,
+    Chatgpt,
+    ClaudeAi,
 }
 
 impl SourceKind {
-    pub const ALL: [SourceKind; 19] = [
+    pub const ALL: [SourceKind; 21] = [
         SourceKind::Claude,
         SourceKind::Codex,
         SourceKind::Opencode,
@@ -47,6 +49,8 @@ impl SourceKind {
         SourceKind::Kilocode,
         SourceKind::Kimi,
         SourceKind::Goose,
+        SourceKind::Chatgpt,
+        SourceKind::ClaudeAi,
     ];
     pub const COUNT: usize = Self::ALL.len();
 
@@ -71,6 +75,8 @@ impl SourceKind {
             SourceKind::Kilocode => 16,
             SourceKind::Kimi => 17,
             SourceKind::Goose => 18,
+            SourceKind::Chatgpt => 19,
+            SourceKind::ClaudeAi => 20,
         }
     }
 
@@ -95,6 +101,8 @@ impl SourceKind {
             16 => Some(SourceKind::Kilocode),
             17 => Some(SourceKind::Kimi),
             18 => Some(SourceKind::Goose),
+            19 => Some(SourceKind::Chatgpt),
+            20 => Some(SourceKind::ClaudeAi),
             _ => None,
         }
     }
@@ -120,6 +128,8 @@ impl SourceKind {
             SourceKind::Kilocode => "kilocode",
             SourceKind::Kimi => "kimi",
             SourceKind::Goose => "goose",
+            SourceKind::Chatgpt => "chatgpt",
+            SourceKind::ClaudeAi => "claude-ai",
         }
     }
 
@@ -144,6 +154,8 @@ impl SourceKind {
             SourceKind::Kilocode => "kilocode",
             SourceKind::Kimi => "kimi",
             SourceKind::Goose => "goose",
+            SourceKind::Chatgpt => "chatgpt",
+            SourceKind::ClaudeAi => "claude-ai",
         }
     }
 
@@ -172,6 +184,8 @@ impl SourceKind {
             "kilocode" => Some(SourceKind::Kilocode),
             "kimi" => Some(SourceKind::Kimi),
             "goose" => Some(SourceKind::Goose),
+            "chatgpt" => Some(SourceKind::Chatgpt),
+            "claude-ai" => Some(SourceKind::ClaudeAi),
             _ => None,
         }
     }
@@ -201,6 +215,8 @@ pub enum SourceFilter {
     Kilocode,
     Kimi,
     Goose,
+    Chatgpt,
+    ClaudeAi,
 }
 
 impl SourceFilter {
@@ -225,6 +241,8 @@ impl SourceFilter {
             SourceFilter::Kilocode => source == SourceKind::Kilocode,
             SourceFilter::Kimi => source == SourceKind::Kimi,
             SourceFilter::Goose => source == SourceKind::Goose,
+            SourceFilter::Chatgpt => source == SourceKind::Chatgpt,
+            SourceFilter::ClaudeAi => source == SourceKind::ClaudeAi,
         }
     }
 
@@ -249,6 +267,8 @@ impl SourceFilter {
             SourceFilter::Kilocode => &["kilocode"],
             SourceFilter::Kimi => &["kimi"],
             SourceFilter::Goose => &["goose"],
+            SourceFilter::Chatgpt => &["chatgpt"],
+            SourceFilter::ClaudeAi => &["claude-ai"],
         }
     }
 
@@ -273,6 +293,8 @@ impl SourceFilter {
             SourceFilter::Kilocode => "kilocode",
             SourceFilter::Kimi => "kimi",
             SourceFilter::Goose => "goose",
+            SourceFilter::Chatgpt => "chatgpt",
+            SourceFilter::ClaudeAi => "claude-ai",
         }
     }
 }

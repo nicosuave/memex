@@ -73,6 +73,8 @@ pub(super) fn classify_file(
             | SourceKind::Zcode
             | SourceKind::Kilocode
             | SourceKind::Goose
+            | SourceKind::Chatgpt
+            | SourceKind::ClaudeAi
     ) {
         FileChange::Replaced
     } else {

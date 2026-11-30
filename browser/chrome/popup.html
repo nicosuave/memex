@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Memex History Sync</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+    body { width: 260px; padding: 6px 10px; }
+    h1 { font-size: 16px; }
+    button { display: block; width: 100%; margin: 6px 0; padding: 6px 10px; }
+    [hidden], p:empty { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Sync to Memex</h1>
+  <button data-provider="chatgpt">Sync ChatGPT</button>
+  <button data-provider="claude-ai">Sync Claude.ai</button>
+  <button id="stop" hidden>Stop sync</button>
+  <p id="status" role="status"></p>
+  <script src="popup.js"></script>
+</body>
+</html>

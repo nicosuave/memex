@@ -314,6 +314,7 @@ pub fn versions(source: SourceKind) -> ParserVersions {
         SourceKind::Kilocode => kilocode::VERSIONS,
         SourceKind::Kimi => kimi::VERSIONS,
         SourceKind::Goose => goose::VERSIONS,
+        SourceKind::Chatgpt | SourceKind::ClaudeAi => crate::browser_history::VERSIONS,
     }
 }
 
@@ -411,6 +412,8 @@ pub fn index_state_version_for(source: SourceKind, include_reasoning: bool) -> u
                 | SourceKind::Kilocode
                 | SourceKind::Kimi
                 | SourceKind::Goose
+                | SourceKind::Chatgpt
+                | SourceKind::ClaudeAi
         );
     (versions.identity.saturating_mul(10_000) + versions.index)
         .saturating_mul(2)
@@ -420,7 +423,9 @@ pub fn index_state_version_for(source: SourceKind, include_reasoning: bool) -> u
 /// Compatibility classification for persisted records that only carry a source path.
 /// Individual path rules stay beside the source discovery code that defines them.
 pub fn classify_path(path: &str) -> SourceKind {
-    if bob::matches_path(path) {
+    if let Some(source) = crate::browser_history::classify_path(path) {
+        source
+    } else if bob::matches_path(path) {
         SourceKind::Bob
     } else if zcode::matches_path(path) {
         SourceKind::Zcode
