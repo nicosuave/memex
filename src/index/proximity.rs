@@ -21,8 +21,8 @@ pub(super) struct Wording {
     constraint: Option<Box<dyn Query>>,
 }
 
-/// Use quoted phrases as matching constraints. Field, boolean and range
-/// expressions keep their existing query/parser semantics and scoring.
+/// Use a single quoted phrase as a matching constraint. Mixed phrase clauses,
+/// field, boolean and range expressions keep their existing parser scoring.
 pub(super) fn analyze(index: &Index, field: Field, text: &str) -> Result<Option<Wording>> {
     let Ok(ast) = tantivy::query_grammar::parse_query(text) else {
         return Ok(None);
@@ -31,6 +31,7 @@ pub(super) fn analyze(index: &Index, field: Field, text: &str) -> Result<Option<
         UserInputAst::Clause(clauses) => clauses,
         leaf => vec![(None, leaf)],
     };
+    let clause_count = clauses.len();
     let mut analyzer = index.tokenizer_for_field(field)?;
     let mut terms = Vec::new();
     let mut needs_phrase_match = false;
@@ -50,6 +51,11 @@ pub(super) fn analyze(index: &Index, field: Field, text: &str) -> Result<Option<
             terms.push(Term::from_field_text(field, &token.text));
         }
         needs_phrase_match |= literal.delimiter != Delimiter::None && terms.len() - start > 1;
+    }
+    // Optional phrase clauses must score as phrases: a match on another clause
+    // does not authorize BM25 or proximity credit for an unmatched phrase's words.
+    if needs_phrase_match && clause_count > 1 {
+        return Ok(None);
     }
     let constraint = if needs_phrase_match {
         Some(QueryParser::for_index(index, vec![field]).parse_query(text)?)

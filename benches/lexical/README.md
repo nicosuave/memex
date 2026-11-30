@@ -12,8 +12,25 @@ Raw transcripts, search terms, prompts, full candidate lists and model weights a
 
 The commands below assume the repository root as the working directory and `set -e`. Set `scratch` to a new private scratch directory, `frozen` to the frozen Memex root, and `cases` to the case bundle containing `pool/`, `queries.jsonl` and `mined_agent.json`. The full investigation used about 44 GiB including the source archive and model files. The four-method comparison needs neither model weights nor a running inference service.
 
+The native research control included the tool-result passage patch but preceded alternate-query proximity routing. The parent revision `0082cba4` lacks that passage patch, while this branch's binary enables the treatment. Neither is the research control. The original scratch binary is no longer retained. Reconstruct the control from pinned source by keeping the passage-enabled index implementation at `3b2076e6` and disabling the collector's `multi_query` treatment flag. This restores the original candidate budget, scorer routing and tie ordering. It is a source reconstruction, not a byte-identical copy of the historical binary; rebuilding the frozen index can also change results.
+
+Build that control in a disposable source directory, without changing the current checkout. The retained executable goes in the supplied scratch directory. Run these commands from the repository root before the replay:
+
 ```sh
-mbx build --release --bin memex --example lexical_eval_postings
+control_source=$(mktemp -d "${TMPDIR:-/tmp}/memex-native-control.XXXXXX")
+trap 'rm -rf "$control_source"' EXIT
+git archive 3b2076e6c6eb63d723f10fbcaa51a68e8c66bb72 | tar -x -C "$control_source"
+git show 3b2076e6c6eb63d723f10fbcaa51a68e8c66bb72:src/search.rs |
+    sed 's/let multi_query = queries.len() > 1 && spec.mode == crate::machine::SearchMode::Lexical;/let multi_query = false;/' > "$control_source/src/search.rs"
+mkdir -p "$scratch"
+(cd "$control_source" && mbx build --release --bin memex)
+cp "$control_source/target/release/memex" "$scratch/memex-native-control"
+rm -rf "$control_source"
+trap - EXIT
+```
+
+```sh
+mbx build --release --example lexical_eval_postings
 mkdir -p "$scratch/initial" "$scratch/repeat"
 ln -s "$frozen" "$scratch/initial/db"
 ln -s "$frozen" "$scratch/repeat/db"
@@ -28,7 +45,7 @@ uv run "$scripts/select_cases.py" "$cases" "$run" --replicate "$scratch/initial/
 for export_kind in postings pairs lengths fields; do
     "$exporter" "$index" "$run" "$export_kind"
 done
-uv run "$scripts/native.py" "$run" target/release/memex
+uv run "$scripts/native.py" "$run" "$scratch/memex-native-control"
 uv run "$scripts/dependence.py" "$run" --include-baseline
 uv run "$scripts/fields.py" "$run"
 uv run "$scripts/gather.py" "$run" --replicate

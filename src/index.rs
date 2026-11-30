@@ -4993,6 +4993,64 @@ mod tests {
     }
 
     #[test]
+    fn mixed_phrase_wordings_keep_native_clause_scores() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = SearchIndex::open_or_create(temp.path()).unwrap();
+        let mut writer = index.writer().unwrap();
+        for (id, text) in [
+            (1, "gamma alpha filler beta"),
+            (2, "gamma delta filler epsilon"),
+            (3, "alpha beta"),
+            (4, "delta epsilon"),
+            (5, "alpha filler beta"),
+        ] {
+            index
+                .add_record(&mut writer, &test_record(id, text))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        for query in ["\"alpha beta\" gamma", "\"alpha beta\" \"delta epsilon\""] {
+            let options = QueryOptions {
+                query: query.into(),
+                project: None,
+                role: None,
+                tool: None,
+                session_id: None,
+                session_scope: None,
+                source: None,
+                since: None,
+                until: None,
+                limit: 10,
+            };
+            let signatures = |hits: Vec<(f32, Record)>| {
+                hits.into_iter()
+                    .map(|(score, record)| (record.doc_id, score))
+                    .collect::<Vec<_>>()
+            };
+            let native = signatures(index.search(&options).unwrap());
+            let alternate = signatures(
+                index
+                    .search_ranked(&options, Some(crate::analytics::SessionKindFilter::Regular))
+                    .unwrap(),
+            );
+            assert_eq!(alternate, native, "{query}");
+            assert!(!alternate.iter().any(|(id, _)| *id == 5));
+            if query.ends_with("gamma") {
+                let score = |id| alternate.iter().find(|(doc, _)| *doc == id).unwrap().1;
+                assert_eq!(
+                    score(1),
+                    score(2),
+                    "unmatched phrase words must not contribute"
+                );
+                assert_eq!(alternate.len(), 3);
+            } else {
+                assert_eq!(alternate.len(), 2);
+            }
+        }
+    }
+
+    #[test]
     fn lexical_search_surfaces_a_dense_tool_passage_before_a_short_search_echo() {
         let tmp = tempfile::tempdir().unwrap();
         let index = SearchIndex::open_or_create(tmp.path()).unwrap();

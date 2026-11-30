@@ -111,7 +111,7 @@ fn main() -> Result<()> {
                 let mut guardian = inv_for_guardian(seg, ix.fields.conversation_kind)?;
                 for doc in 0..seg.max_doc() {
                     let excluded = seg.is_deleted(doc)
-                        || guardian.as_mut().is_some_and(|p| p.seek(doc) == doc);
+                        || guardian.as_mut().is_some_and(|p| contains_doc(p, doc));
                     let id = ids.first(doc).context("doc_id")?;
                     let ts = times.first(doc).context("timestamp")?;
                     for v in [id, ts, u64::from(norms.fieldnorm(doc)), u64::from(excluded)] {
@@ -151,6 +151,14 @@ fn inv_for_guardian(
         IndexRecordOption::Basic,
     )?)
 }
+
+fn contains_doc(postings: &mut impl DocSet, doc: u32) -> bool {
+    if postings.doc() < doc {
+        postings.seek(doc);
+    }
+    postings.doc() == doc
+}
+
 fn export_pairs(ix: &SearchIndex, out: &Path) -> Result<()> {
     let (_, queries): (Vec<String>, BTreeMap<String, Vec<Vec<String>>>) =
         serde_json::from_slice(&fs::read(out.join("terms.json"))?)?;
@@ -214,10 +222,10 @@ fn export_pairs(ix: &SearchIndex, out: &Path) -> Result<()> {
                     if next > 0 {
                         min_dist = min_dist.min(x - b_pos[next - 1]);
                     }
-                    if let Some(&y) = b_pos.get(next) {
-                        if y != x {
-                            min_dist = min_dist.min(y - x);
-                        }
+                    if let Some(&y) = b_pos.get(next)
+                        && y != x
+                    {
+                        min_dist = min_dist.min(y - x);
                     }
                     let lo = b_pos.partition_point(|&v| v < x.saturating_sub(7));
                     for &y in &b_pos[lo..] {
@@ -479,4 +487,39 @@ fn export_feedback(ix: &SearchIndex, out: &Path) -> Result<()> {
     }
     file.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tantivy::schema::{STRING, Schema};
+    use tantivy::{Index, TantivyDocument, doc};
+
+    #[test]
+    fn guardian_membership_handles_gaps_and_exhaustion() {
+        let mut schema = Schema::builder();
+        let kind = schema.add_text_field("conversation_kind", STRING);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer::<TantivyDocument>(15_000_000).unwrap();
+        for id in 0..9 {
+            let value = if [2, 5].contains(&id) {
+                "guardian_review"
+            } else {
+                "main"
+            };
+            writer.add_document(doc!(kind => value)).unwrap();
+        }
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        let mut postings = inv_for_guardian(&searcher.segment_readers()[0], kind)
+            .unwrap()
+            .unwrap();
+        for id in 0..9 {
+            assert_eq!(contains_doc(&mut postings, id), [2, 5].contains(&id));
+        }
+        assert_eq!(postings.doc(), TERMINATED);
+    }
 }
