@@ -6023,6 +6023,7 @@ fn run_search_request(
                 since: request.since,
                 until: None,
                 limit: RESULT_LIMIT,
+                multi_query_origin: None,
                 mode: SearchMode::Lexical,
                 recency_weight: crate::search::DEFAULT_RECENCY_WEIGHT,
                 recency_half_life_days: 30.0,

@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod cleanup_tests;
+mod passage;
+mod proximity;
 mod storage;
 
 use crate::state::SessionScope;
@@ -1352,6 +1354,14 @@ impl SearchIndex {
     }
 
     pub fn search(&self, options: &QueryOptions) -> Result<Vec<(f32, Record)>> {
+        self.search_ranked(options, None)
+    }
+
+    pub(crate) fn search_ranked(
+        &self,
+        options: &QueryOptions,
+        multi_query_origin: Option<crate::analytics::SessionKindFilter>,
+    ) -> Result<Vec<(f32, Record)>> {
         crate::profiling::span!("lexical.search");
         if options.limit == 0 || options.session_scope.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Vec::new());
@@ -1382,6 +1392,31 @@ impl SearchIndex {
             },
             ..options.clone()
         };
+        if let Some(origin) = multi_query_origin
+            && let Some(wording) =
+                proximity::analyze(&self.index, self.fields.text, &options.query)?
+        {
+            let (query, scorer) = wording.scoring(&self.fields, &query_options, origin);
+            let collector = TopDocs::with_limit(options.limit).tweak_score(scorer);
+            let hits = if let Some(scopes) = scope {
+                searcher.search(
+                    &query,
+                    &ScopedCollector {
+                        inner: collector,
+                        scopes,
+                    },
+                )?
+            } else {
+                searcher.search(&query, &collector)?
+            };
+            return hits
+                .into_iter()
+                .map(|((score, _), addr)| {
+                    let doc = searcher.doc::<TantivyDocument>(addr)?;
+                    Ok((score, record_from_doc(&self.fields, &doc)))
+                })
+                .collect();
+        }
         let queries =
             build_relevance_queries(&self.fields, &query_options, &self.index, &searcher)?;
         let retrieve = |query: &dyn Query, limit| {
@@ -1398,21 +1433,44 @@ impl SearchIndex {
                 searcher.search(query, &collector)
             }
         };
+        let passage_pool = if options
+            .role
+            .as_deref()
+            .is_none_or(|role| role == "tool_result")
+            && !options.query.trim().is_empty()
+        {
+            passage::CANDIDATES
+        } else {
+            0
+        };
+        let limit = options.limit.max(passage_pool);
         let mut top_docs = if let Some(phrase) = queries.phrase {
-            retrieve(phrase.as_ref(), options.limit)?
+            retrieve(phrase.as_ref(), limit)?
         } else {
             Vec::new()
         };
-        let remaining = options.limit - top_docs.len();
+        let exact = top_docs.len();
+        let remaining = limit - exact;
         // Even when phrases fill the limit, read the strongest fallback to give
         // phrase scores the same promotion regardless of the requested limit.
-        let fallback_docs = retrieve(queries.fallback.as_ref(), remaining.max(1))?;
+        let mut fallback_docs = retrieve(queries.fallback.as_ref(), remaining.max(1))?;
+        let candidates = passage_pool.saturating_sub(exact).min(fallback_docs.len());
+        if candidates > 0 {
+            passage::rerank(
+                &self.index,
+                &self.fields,
+                &searcher,
+                &options.query,
+                &mut fallback_docs[..candidates],
+            )?;
+        }
         if let Some((best_fallback, _)) = fallback_docs.first() {
             for (score, _) in &mut top_docs {
                 score.0 = (score.0 + best_fallback.0).max(best_fallback.0.next_up());
             }
         }
         top_docs.extend(fallback_docs.into_iter().take(remaining));
+        top_docs.truncate(options.limit);
         let mut results = Vec::with_capacity(top_docs.len());
         for (score, addr) in top_docs {
             let doc = searcher.doc::<TantivyDocument>(addr)?;
@@ -3163,15 +3221,21 @@ fn build_query(
     options: &QueryOptions,
     index: &Index,
 ) -> Result<Box<dyn Query>> {
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-
-    if options.query.trim().is_empty() {
-        clauses.push((Occur::Must, Box::new(AllQuery)));
+    let text_query: Box<dyn Query> = if options.query.trim().is_empty() {
+        Box::new(AllQuery)
     } else {
         let parser = tantivy::query::QueryParser::for_index(index, vec![fields.text]);
-        let text_query = parse_text_query(&parser, &options.query)?;
-        clauses.push((Occur::Must, text_query));
-    }
+        parse_text_query(&parser, &options.query)?
+    };
+    Ok(Box::new(filtered_text_query(fields, options, text_query)))
+}
+
+fn filtered_text_query(
+    fields: &IndexFields,
+    options: &QueryOptions,
+    text_query: Box<dyn Query>,
+) -> BooleanQuery {
+    let mut clauses = vec![(Occur::Must, text_query)];
 
     if let Some(project) = &options.project {
         let term = Term::from_field_text(fields.project, project);
@@ -3306,7 +3370,7 @@ fn build_query(
             0.0,
         ));
     }
-    Ok(Box::new(BooleanQuery::new(clauses)))
+    BooleanQuery::new(clauses)
 }
 
 fn record_from_doc(fields: &IndexFields, doc: &TantivyDocument) -> Record {
@@ -4926,6 +4990,112 @@ mod tests {
         assert_eq!(search_text_count(&index, "TODO: fix"), 1);
         assert_eq!(search_text_count(&index, "std::fs::read"), 1);
         assert_eq!(search_text_count(&index, "it's \"unclosed fix"), 1);
+    }
+
+    #[test]
+    fn mixed_phrase_wordings_keep_native_clause_scores() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = SearchIndex::open_or_create(temp.path()).unwrap();
+        let mut writer = index.writer().unwrap();
+        for (id, text) in [
+            (1, "gamma alpha filler beta"),
+            (2, "gamma delta filler epsilon"),
+            (3, "alpha beta"),
+            (4, "delta epsilon"),
+            (5, "alpha filler beta"),
+        ] {
+            index
+                .add_record(&mut writer, &test_record(id, text))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        for query in ["\"alpha beta\" gamma", "\"alpha beta\" \"delta epsilon\""] {
+            let options = QueryOptions {
+                query: query.into(),
+                project: None,
+                role: None,
+                tool: None,
+                session_id: None,
+                session_scope: None,
+                source: None,
+                since: None,
+                until: None,
+                limit: 10,
+            };
+            let signatures = |hits: Vec<(f32, Record)>| {
+                hits.into_iter()
+                    .map(|(score, record)| (record.doc_id, score))
+                    .collect::<Vec<_>>()
+            };
+            let native = signatures(index.search(&options).unwrap());
+            let alternate = signatures(
+                index
+                    .search_ranked(&options, Some(crate::analytics::SessionKindFilter::Regular))
+                    .unwrap(),
+            );
+            assert_eq!(alternate, native, "{query}");
+            assert!(!alternate.iter().any(|(id, _)| *id == 5));
+            if query.ends_with("gamma") {
+                let score = |id| alternate.iter().find(|(doc, _)| *doc == id).unwrap().1;
+                assert_eq!(
+                    score(1),
+                    score(2),
+                    "unmatched phrase words must not contribute"
+                );
+                assert_eq!(alternate.len(), 3);
+            } else {
+                assert_eq!(alternate.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn lexical_search_surfaces_a_dense_tool_passage_before_a_short_search_echo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = SearchIndex::open_or_create(tmp.path()).unwrap();
+        let mut writer = index.writer().unwrap();
+        let padding = "unrelated output ".repeat(120);
+        let mut useful = test_record(
+            1,
+            &format!("{padding} {} {padding}", "ssh-keygen -t ed25519 ".repeat(4)),
+        );
+        useful.role = "tool_result".into();
+        let mut scattered = test_record(
+            2,
+            &format!(
+                "{} {padding} {}",
+                "ssh-keygen ".repeat(4),
+                "ed25519 ".repeat(4)
+            ),
+        );
+        scattered.role = "tool_result".into();
+        let mut echo = test_record(3, "memex search ssh-keygen ed25519 --limit 10");
+        echo.role = "tool_use".into();
+        for record in [useful, scattered, echo] {
+            index.add_record(&mut writer, &record).unwrap();
+        }
+        writer.commit().unwrap();
+        let mut options = QueryOptions {
+            query: "ssh-keygen ed25519".into(),
+            project: None,
+            role: None,
+            tool: None,
+            session_id: None,
+            session_scope: None,
+            source: None,
+            since: None,
+            until: None,
+            limit: 1,
+        };
+        let first = index.search(&options).unwrap().remove(0);
+        assert_eq!(first.1.doc_id, 1);
+        options.limit = 10;
+        let all = index.search(&options).unwrap();
+        assert_eq!((all[0].1.doc_id, all[0].0), (1, first.0));
+        assert!(all.iter().skip(1).all(|r| r.0 < first.0));
+        options.role = Some("tool_use".into());
+        assert_eq!(index.search(&options).unwrap()[0].1.doc_id, 3);
     }
 
     #[test]

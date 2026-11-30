@@ -22,7 +22,7 @@ The main search, indexing, and maintenance commands are organized as follows:
 
 ## Search quality evaluation
 
-Conversation relevance search favors matching user/assistant text over matching
+Single-query conversation relevance search favors matching user/assistant text over matching
 tool records. Ordinary unquoted multi-word queries also reward conversational
 records that cover the whole query, before the candidate limit is applied. Covering
 the query means containing its informative words: a word found in more than 0.5% of
@@ -37,7 +37,7 @@ For plain queries with four or more terms, conversational matches containing the
 whole phrase come first, even when the phrase is inside a long message. Phrase
 matching uses the index tokenizer (including case folding and stemming), not byte
 equality. Four terms is an intent heuristic for remembered passages; shorter
-keyword searches retain BM25 ordering. Other matches keep the existing relevance
+keyword searches use BM25, including passage scores for long tool results. Other matches keep the existing relevance
 bonuses and remain eligible after phrase matches. This priority is applied before
 the result limit and preserved when local results are grouped into conversations.
 Fallback scores remain on the BM25 scale; phrase scores receive an additive
@@ -46,13 +46,34 @@ The TUI uses relevance ordering with or without configured machines. Explicit CL
 recency boosts, hybrid search, multi-query fusion and multi-machine merging
 can change the final order; they do not promise global phrase-first ordering.
 
+For keyword and exact-phrase lookups, a long tool result can rank by its best
+32-token passage if that scores higher than the whole record. This lets a command
+buried in a long log compete with a short record repeating the search terms.
+Passages overlap by 16 tokens. The scorer uses existing positional postings
+for tool results among the first 100 native lexical candidates. It applies
+to records with an indexed field length of at least 128 tokens. See the
+[ranking literature survey](search-ranking-research.md) for related retrieval methods.
+
+For lexical conversation search with two or more distinct wordings (`--query`
+in the CLI or `additional_queries` in MCP), each wording ranks records by BM25.
+A record gets a bonus of `2 / distance` for the closest pair of distinct query
+terms, in either order. The bonus uses positions from the first 12 analyzed terms.
+All terms contribute to BM25. A wording that matches only one distinct term in a
+record contributes no proximity bonus. Quoted phrases constrain which records
+match. Explicit Boolean and field expressions use their existing query scorer.
+Memex takes the first 100 candidates per wording for a typical request, combines
+their ranks using reciprocal-rank fusion with a constant of 60, and applies
+conversation grouping. It expands the pool for larger requests and when grouping
+leaves too few results. Equal multi-query scores use document ID ascending.
+See the [comparison on actual search calls](search-ranking-lexical.md).
+
 All five surfaces use the same relevance ranking and conversation selection.
 Metadata filters constrain matches without contributing relevance points; adding
-a redundant project, source, or session filter does not change scores. Conversation
+a redundant project, source, or session filter does not change scores. In single-query search, conversation
 text receives an explicit scoring preference, while strong tool evidence can still
 outrank weak conversational matches. `min_score` applies to the resulting scores.
 Recency boosting is disabled by default; `--recency-weight` remains an explicit
-option. Equal lexical scores sort by timestamp descending, then document ID
+option. Equal single-query lexical scores sort by timestamp descending, then document ID
 ascending, before truncation. Federated ties also use machine identity.
 Lexical results from several machines merge by score, so one machine's strong
 matches rank above another's weak ones; see [Multiple machines](machines.md).

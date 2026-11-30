@@ -14,9 +14,11 @@ pub(crate) const DEFAULT_RECENCY_WEIGHT: f32 = 0.0;
 #[derive(Clone, Copy)]
 pub(crate) enum Sort {
     Score,
+    ScoreThenDocId,
     Timestamp,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Selection {
     pub sort: Sort,
     pub top_n_per_session: Option<usize>,
@@ -56,6 +58,17 @@ pub(crate) fn compare_records(left: &LocatedRecord, right: &LocatedRecord) -> st
         .then_with(|| left.record.source_path.cmp(&right.record.source_path))
 }
 
+pub(crate) fn compare_proximity_hits(
+    left: &LocatedRecord,
+    right: &LocatedRecord,
+) -> std::cmp::Ordering {
+    right
+        .score
+        .total_cmp(&left.score)
+        .then_with(|| left.record.doc_id.cmp(&right.record.doc_id))
+        .then_with(|| compare_records(left, right))
+}
+
 pub(crate) fn collect(
     paths: &Paths,
     config: &UserConfig,
@@ -65,7 +78,20 @@ pub(crate) fn collect(
     selection: &Selection,
     auto_index_local: bool,
 ) -> Result<SearchResults> {
-    let mut candidate_limit = selection.limit.saturating_mul(5).max(100);
+    let multi_query = queries.len() > 1 && spec.mode == crate::machine::SearchMode::Lexical;
+    let mut candidate_limit = if multi_query {
+        selection.limit.max(100)
+    } else {
+        selection.limit.saturating_mul(5).max(100)
+    };
+    let selection = Selection {
+        sort: if multi_query && matches!(selection.sort, Sort::Score) {
+            Sort::ScoreThenDocId
+        } else {
+            selection.sort
+        },
+        ..*selection
+    };
     let mut failures = Vec::new();
     let mut seen_failures = HashSet::new();
     // A peer that failed is not asked again by later query views or rounds, so an
@@ -82,6 +108,7 @@ pub(crate) fn collect(
         let mut capped = false;
         for (query_index, query) in queries.iter().enumerate() {
             let request = SearchSpec {
+                multi_query_origin: multi_query.then_some(selection.kind_filter),
                 query: query.clone(),
                 limit: candidate_limit,
                 ..spec.clone()
@@ -117,7 +144,7 @@ pub(crate) fn collect(
         } else {
             fuse_ranked_queries(ranked, crate::retrieval_eval::DEFAULT_RRF_K)
         };
-        let items = select_results(fused, selection, store.as_ref());
+        let items = select_results(fused, &selection, store.as_ref());
         if items.len() >= selection.limit || !capped || candidate_limit == usize::MAX {
             return Ok(SearchResults {
                 items,
@@ -413,6 +440,7 @@ fn select_results(
         Sort::Score => {
             results.sort_by(compare_records);
         }
+        Sort::ScoreThenDocId => results.sort_by(compare_proximity_hits),
         Sort::Timestamp => {
             results.sort_by(|left, right| {
                 right

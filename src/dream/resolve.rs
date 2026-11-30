@@ -267,6 +267,7 @@ impl EvidenceSource for LiveEvidence<'_> {
             since: None,
             until: None,
             limit: EXCERPT_SEARCH_LIMIT,
+            multi_query_origin: None,
             mode: SearchMode::Lexical,
             recency_weight: 0.0,
             recency_half_life_days: 30.0,
