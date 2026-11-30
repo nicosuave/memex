@@ -312,6 +312,22 @@
           "thread_source": "subagent",
           "conversation_kind": "subagent",
           "source_path": "/-work-memex/codex.jsonl"
+        },
+        {
+          "source": "codex",
+          "doc_id": 10,
+          "ts": 1790848810000,
+          "project": "memex",
+          "session_id": "01a0d14f-ec4f-7ec1-abae-b9c7d4951878",
+          "turn_id": 9,
+          "role": "reasoning",
+          "text": "Check the parser output for this sample.",
+          "legacy_turn_id": 4,
+          "source_record_type": "event_msg/agent_reasoning",
+          "parent_session_id": "01a0d14f-eb8f-7433-9ed4-80fd3b6921fa",
+          "thread_source": "subagent",
+          "conversation_kind": "subagent",
+          "source_path": "/-work-memex/codex.jsonl"
         }
       ]
     }

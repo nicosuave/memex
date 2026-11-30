@@ -678,6 +678,21 @@
           "parent_event_id": "u21",
           "conversation_kind": "main",
           "source_path": "/-work-memex/claude.jsonl"
+        },
+        {
+          "source": "claude",
+          "doc_id": 23,
+          "ts": 1790848822000,
+          "project": "memex",
+          "session_id": "claude",
+          "turn_id": 22,
+          "role": "reasoning",
+          "text": "Check the parser output for this sample.",
+          "legacy_turn_id": 14,
+          "event_id": "a23:reasoning:0",
+          "parent_event_id": "u22",
+          "conversation_kind": "main",
+          "source_path": "/-work-memex/claude.jsonl"
         }
       ]
     }

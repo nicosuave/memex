@@ -45,6 +45,16 @@ fn snapshot(source: SourceKind, name: &str) -> serde_json::Value {
                 })
                 .collect();
             assert!(!records.is_empty(), "{name} fixture must emit records");
+            let sample_roles: Vec<_> = records
+                .iter()
+                .filter(|record| record.text == "Check the parser output for this sample.")
+                .map(|record| record.role.as_str())
+                .collect();
+            assert_eq!(
+                sample_roles,
+                include_reasoning.then_some("reasoning").as_slice(),
+                "{name} reasoning record with include_reasoning={include_reasoning}"
+            );
             serde_json::json!({ "include_reasoning": include_reasoning, "records": records })
         })
         .collect();
