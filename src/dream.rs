@@ -302,6 +302,51 @@ fn active_count(dreams: &[model::Dream]) -> usize {
         .count()
 }
 
+/// Publish a human decision under the same writer lock as a model run. Repeating it leaves
+/// the current generation in place, and the next run reads from the previous watermark.
+pub fn dismiss_dream(paths: &Paths, wanted: &str) -> Result<(String, String)> {
+    let store = DreamStore::new(paths);
+    let lock = store.lock()?;
+    let mut generation = store.current()?.ok_or_else(|| anyhow!("no dreams yet"))?;
+    let position = generation.dream_position(wanted)?;
+    let dream = &mut generation.dreams[position];
+    let id = dream.id.clone();
+    if dream.status == DreamStatus::Dismissed {
+        return Ok((id, generation.id));
+    }
+    anyhow::ensure!(
+        dream.status == DreamStatus::Active,
+        "dream {id} is already {}",
+        dream.status.label()
+    );
+    let now = now_ms();
+    let generation_id = new_generation_id(now);
+    dream.status = DreamStatus::Dismissed;
+    dream.updated_at_ms = now;
+    dream.updated_generation = generation_id.clone();
+    generation.parent = Some(generation.id);
+    generation.id = generation_id;
+    generation.created_at_ms = now;
+    generation.kind = GenerationKind::Dismiss;
+    generation.run = RunMeta {
+        started_at_ms: now,
+        finished_at_ms: now,
+        memex_version: env!("CARGO_PKG_VERSION").to_string(),
+        rid_version: CANONICAL_RECORD_ID_VERSION.to_string(),
+        ..RunMeta::default()
+    };
+    publish(
+        &store,
+        &lock,
+        &generation,
+        &[Change::Dismissed {
+            dream_id: id.clone(),
+        }],
+        None,
+    )?;
+    Ok((id, generation.id))
+}
+
 fn publish(
     store: &DreamStore,
     lock: &store::DreamLock,
@@ -388,6 +433,7 @@ pub fn run_lint(paths: &Paths, config: &UserConfig, dry_run: bool) -> Result<Lin
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct DreamTotals {
     pub active: usize,
+    pub dismissed: usize,
     pub superseded: usize,
     pub retracted: usize,
     /// Active dreams by how much of their evidence still resolves.
@@ -438,6 +484,7 @@ pub fn dream_status(paths: &Paths, config: &UserConfig) -> Result<StoreStatus> {
     let mut totals = DreamTotals::default();
     for dream in current.iter().flat_map(|generation| &generation.dreams) {
         match dream.status {
+            DreamStatus::Dismissed => totals.dismissed += 1,
             DreamStatus::Superseded => totals.superseded += 1,
             DreamStatus::Retracted => totals.retracted += 1,
             DreamStatus::Active => {

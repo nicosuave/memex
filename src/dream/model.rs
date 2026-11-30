@@ -71,6 +71,8 @@ pub enum DreamStatus {
     Superseded,
     /// Withdrawn on cited evidence; kept so the withdrawal stays auditable.
     Retracted,
+    /// Explicitly dismissed by the user; carried forward across executor runs.
+    Dismissed,
 }
 
 impl DreamStatus {
@@ -79,6 +81,7 @@ impl DreamStatus {
             DreamStatus::Active => "active",
             DreamStatus::Superseded => "superseded",
             DreamStatus::Retracted => "retracted",
+            DreamStatus::Dismissed => "dismissed",
         }
     }
 }
@@ -288,6 +291,8 @@ pub enum GenerationKind {
     Run,
     /// Produced by re-resolving citations; no dream text changed.
     Lint,
+    /// A user dismissed a dream without advancing the transcript watermark.
+    Dismiss,
 }
 
 /// An operation the executor proposed that memex refused to apply.
@@ -362,6 +367,23 @@ pub struct Generation {
 impl Generation {
     pub fn dream(&self, id: &str) -> Option<&Dream> {
         self.dreams.iter().find(|dream| dream.id == id)
+    }
+
+    pub fn dream_position(&self, wanted: &str) -> anyhow::Result<usize> {
+        anyhow::ensure!(!wanted.trim().is_empty(), "dream ID must not be empty");
+        if let Some(index) = self.dreams.iter().position(|dream| dream.id == wanted) {
+            return Ok(index);
+        }
+        let mut matches = self
+            .dreams
+            .iter()
+            .enumerate()
+            .filter(|(_, dream)| dream.id.starts_with(wanted));
+        match (matches.next(), matches.next()) {
+            (Some((index, _)), None) => Ok(index),
+            (Some(_), Some(_)) => anyhow::bail!("dream prefix {wanted:?} is ambiguous"),
+            _ => anyhow::bail!("dream {wanted:?} not found in generation {}", self.id),
+        }
     }
 
     pub fn active(&self) -> impl Iterator<Item = &Dream> {

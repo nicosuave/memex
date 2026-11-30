@@ -136,6 +136,10 @@ pub fn render_diff(generation: &Generation, changes: &[Change]) -> String {
     };
     for change in changes {
         match change {
+            Change::Dismissed { dream_id } => out.push_str(&format!(
+                "\n- dismissed by user `{dream_id}`: {}\n",
+                text(dream_id)
+            )),
             Change::Added { dream_id } => {
                 out.push_str(&format!("\n+ added `{dream_id}`: {}\n", text(dream_id)));
                 if let Some(dream) = generation.dream(dream_id) {

@@ -191,6 +191,70 @@ const ANSWER: &str = r#"Here is the consolidation.
 ```"#;
 
 #[test]
+fn a_human_dismissal_survives_later_runs_and_preserves_the_evidence() {
+    let fixture = Fixture::new();
+    fixture.answer(ANSWER);
+    fixture.stdout(&["dream"]);
+    let before = fixture.json(&["dream", "show", "--format", "json"]);
+    let original = &before["dreams"][0];
+    let id = original["id"].as_str().unwrap();
+    assert!(!fixture.run(&["dream", "dismiss", "drm_"]).status.success());
+    let dismissed = fixture.json(&["dream", "dismiss", id, "--format", "json"]);
+    assert_eq!(
+        dismissed,
+        fixture.json(&["dream", "dismiss", id, "--format", "json"])
+    );
+    let after = fixture.json(&["dream", "show", "--format", "json"]);
+    assert_eq!(after["parent"], before["id"]);
+    assert_eq!(after["watermark_ms"], before["watermark_ms"]);
+    assert_eq!(after["dreams"][0]["citations"], original["citations"]);
+    assert_eq!(after["dreams"][0]["status"], "dismissed");
+    assert!(
+        fixture
+            .stdout(&["dream", "diff"])
+            .contains("dismissed by user")
+    );
+    assert_eq!(
+        fixture.json(&[
+            "dream",
+            "show",
+            id,
+            "--generation",
+            before["id"].as_str().unwrap()
+        ])["status"],
+        "active"
+    );
+
+    // The only remaining active dream is d1. Try to bring back the dismissed statement
+    // both as a new dream and as a revision of d1. Both should leave d1 untouched.
+    fixture.answer(r#"{"ops":[
+      {"op":"add","kind":"lesson","project":"shop","text":"USE BUN, NEVER NPM, IN THE SHOP REPOSITORY","evidence":["r1"]},
+      {"op":"revise","dream":"d1","text":"Use bun, never npm, in the shop repository.","evidence":["r1"]}
+    ]}"#);
+    let next = fixture.json(&["dream", "--since", "2020-01-01", "--format", "json"]);
+    assert_eq!(next["counts"]["rejected"], 2);
+    assert_eq!(next["active_dreams"], 1);
+    for rejected in next["rejected"].as_array().unwrap() {
+        assert!(
+            rejected["reason"]
+                .as_str()
+                .unwrap()
+                .contains("user dismissed")
+        );
+    }
+    assert_eq!(fixture.json(&["dream", "show", id])["status"], "dismissed");
+    assert!(
+        fixture
+            .stdout(&["search", "bun", "--content", "dreams"])
+            .trim()
+            .is_empty()
+    );
+    let mixed = fixture.stdout(&["search", "bun", "--content", "all"]);
+    assert!(mixed.contains("conversation"));
+    assert!(!mixed.contains(id));
+}
+
+#[test]
 fn a_dream_publishes_cited_dreams_that_search_and_lint_can_follow() {
     let fixture = Fixture::new();
     fixture.answer(ANSWER);

@@ -2,10 +2,11 @@
 use super::{OutputArgs, OutputFormat, SearchMode, parse_ts_millis, print_json};
 use crate::config::{Paths, UserConfig};
 use crate::dream::gather::format_day;
-use crate::dream::model::{Dream, Generation};
 use crate::dream::search::{DreamSearchHit, DreamSearchOptions, search_dreams};
 use crate::dream::store::{DIFF_FILE, DreamStore, MARKDOWN_FILE};
-use crate::dream::{DreamOptions, DreamReport, LintOutcome, dream_status, run_dream, run_lint};
+use crate::dream::{
+    DreamOptions, DreamReport, LintOutcome, dismiss_dream, dream_status, run_dream, run_lint,
+};
 use crate::machine::LOCAL_MACHINE_ID;
 use crate::types::{SourceFilter, SourceKind};
 use anyhow::{Result, anyhow, bail};
@@ -76,6 +77,15 @@ pub(super) enum DreamCommand {
         #[arg(long)]
         root: Option<PathBuf>,
     },
+    /// Dismiss a dream from retrieval and preserve its evidence and history
+    Dismiss {
+        /// Dream ID or unique prefix
+        dream_id: String,
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
     /// Re-resolve every citation; rewrite moved ones and mark lost evidence
     Lint {
         /// Report without publishing a generation
@@ -105,6 +115,20 @@ pub(super) fn run_dream_command(action: Option<DreamCommand>, run: DreamRunArgs)
             root,
             output,
         }) => dream_show(dream_id, generation, root, output),
+        Some(DreamCommand::Dismiss {
+            dream_id,
+            root,
+            output,
+        }) => {
+            let output = output.resolve(OutputFormat::Text, None, false)?;
+            let (id, generation) = dismiss_dream(&Paths::new(root)?, &dream_id)?;
+            if output.format == OutputFormat::Text {
+                println!("Dream {id} is dismissed (generation {generation}).");
+                Ok(())
+            } else {
+                output.print_value(&serde_json::json!({"dream_id": id, "generation": generation, "status": "dismissed"}))
+            }
+        }
         Some(DreamCommand::Diff { generation, root }) => {
             let store = DreamStore::new(&Paths::new(root)?);
             let id = selected_generation(&store, generation)?;
@@ -264,21 +288,6 @@ fn selected_generation(store: &DreamStore, requested: Option<String>) -> Result<
     }
 }
 
-fn find_dream<'a>(generation: &'a Generation, wanted: &str) -> Result<&'a Dream> {
-    if let Some(dream) = generation.dream(wanted) {
-        return Ok(dream);
-    }
-    let mut matches = generation
-        .dreams
-        .iter()
-        .filter(|dream| dream.id.starts_with(wanted));
-    match (matches.next(), matches.next()) {
-        (Some(dream), None) => Ok(dream),
-        (Some(_), Some(_)) => bail!("dream prefix {wanted:?} is ambiguous"),
-        _ => bail!("dream {wanted:?} not found in generation {}", generation.id),
-    }
-}
-
 fn dream_show(
     dream_id: Option<String>,
     generation: Option<String>,
@@ -299,7 +308,7 @@ fn dream_show(
         return print_json(&serde_json::to_value(store.load(&id)?)?, output.pretty);
     };
     let generation = store.load(&id)?;
-    let dream = find_dream(&generation, &dream_id)?;
+    let dream = &generation.dreams[generation.dream_position(&dream_id)?];
     let mut value = serde_json::to_value(dream)?;
     value["generation"] = Value::from(generation.id.clone());
     value["evidence"] = Value::from(dream.evidence_health().label());

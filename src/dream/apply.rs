@@ -66,6 +66,9 @@ pub enum Change {
     Added {
         dream_id: String,
     },
+    Dismissed {
+        dream_id: String,
+    },
     Reinforced {
         dream_id: String,
         citations: usize,
@@ -179,6 +182,7 @@ fn apply_op(
             let (kind, text) = dream_body(op)?;
             require_evidence(&citations, kind)?;
             let project = clean_project(op.project.as_deref());
+            check_dismissed(&outcome.dreams, &text, project.as_deref())?;
             if let Some(existing) = find_duplicate(&outcome.dreams, &text, project.as_deref()) {
                 // The same statement again is more evidence for it, not a second dream.
                 return reinforce(outcome, existing, citations, context);
@@ -217,6 +221,11 @@ fn apply_op(
                 ..op.clone()
             })?;
             require_evidence(&citations, kind)?;
+            let project = match op.project.as_deref() {
+                Some(project) => clean_project(Some(project)),
+                None => old.project.clone(),
+            };
+            check_dismissed(&outcome.dreams, &text, project.as_deref())?;
             if normalize_key(&text) == normalize_key(&old.text) {
                 return reinforce(outcome, target, citations, context);
             }
@@ -229,10 +238,7 @@ fn apply_op(
                 id: id.clone(),
                 kind,
                 text,
-                project: match op.project.as_deref() {
-                    Some(project) => clean_project(Some(project)),
-                    None => old.project.clone(),
-                },
+                project,
                 status: DreamStatus::Active,
                 created_generation: context.generation_id.to_string(),
                 created_at_ms: context.now_ms,
@@ -386,6 +392,18 @@ fn find_duplicate(dreams: &[Dream], text: &str, project: Option<&str>) -> Option
             && dream.project.as_deref() == project
             && normalize_key(&dream.text) == key
     })
+}
+
+fn check_dismissed(dreams: &[Dream], text: &str, project: Option<&str>) -> Result<(), String> {
+    let key = normalize_key(text);
+    if let Some(dream) = dreams.iter().find(|dream| {
+        dream.status == DreamStatus::Dismissed
+            && dream.project.as_deref() == project
+            && normalize_key(&dream.text) == key
+    }) {
+        return Err(format!("user dismissed this statement ({})", dream.id));
+    }
+    Ok(())
 }
 
 fn normalize_key(text: &str) -> String {

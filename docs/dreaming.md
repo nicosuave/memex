@@ -107,6 +107,12 @@ Operations are `add`, `reinforce`, `revise`, and `retract`. A dream's kind is on
 `correction`, `repeated_mistake`, `contradiction`, `preference`, `project_fact`, and
 `lesson`.
 
+If a dream draws the wrong conclusion, run `memex dream dismiss <id>`. Its citations
+remain available through `memex dream show <id>`, and the dismissal appears in the
+generation diff. Search skips dismissed dreams. Later runs cannot reactivate that ID
+or publish the same normalized statement in the same project. A differently worded
+conclusion can still be proposed.
+
 Memex never writes Claude or Codex memory files. Both agents consolidate their own memories,
 and a second writer would fight them.
 
