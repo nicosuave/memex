@@ -35,6 +35,9 @@ use crate::vector::VectorIndex;
 use std::fs;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "parser_version_tests.rs"]
+mod parser_version_tests;
+
 fn ingest_options(embeddings: bool, model: ModelChoice) -> IngestOptions {
     IngestOptions {
         claude_sources: vec![PathBuf::from("/does/not/exist")],
