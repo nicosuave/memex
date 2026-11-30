@@ -511,15 +511,17 @@ fn normalize_claude(snapshot: &mut Snapshot, value: &Value) -> Result<()> {
                 record.links.source_record_type = Some(kind.into());
                 if kind == "tool_use" {
                     record.tool_name = string(block, "name");
-                    // Match Claude Code: string arguments remain verbatim and
-                    // structured inputs remain JSON in the searchable record text.
+                    // Preserve argument payloads separately, as Claude Code does.
                     record.tool_input = block.get("input").map(|input| {
                         input
                             .as_str()
                             .map(str::to_owned)
                             .unwrap_or_else(|| input.to_string())
                     });
-                    record.text = record.tool_input.clone().unwrap_or_default();
+                    // Include the name even for argument-free calls. Keep this as
+                    // JSON so the TUI can pretty-print the searchable tool payload.
+                    record.text =
+                        json!({"name": record.tool_name, "input": block.get("input")}).to_string();
                     record.links.source_tool_use_id = string(block, "id");
                 } else if kind == "tool_result" {
                     record.tool_output = Some(record.text.clone());

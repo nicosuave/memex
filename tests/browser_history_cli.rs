@@ -378,28 +378,51 @@ fn browser_tool_roles_arguments_and_untitled_sessions_are_searchable() {
         "00000000-0000-0000-0000-000000000000",
     ] {
         for input in [
-            json!({"query":"argumentonlytoken"}),
-            json!("argumentonlytoken"),
+            Some(json!({"query":"argumentonlytoken"})),
+            Some(json!("argumentonlytoken")),
+            Some(json!({})),
+            Some(json!("")),
+            None,
         ] {
             let mut chat = claude();
             chat["name"] = json!("   ");
             chat["chat_messages"][0]["parent_message_uuid"] = json!(parent);
-            chat["chat_messages"][1]["content"][2]["input"] = input;
+            let tool = chat["chat_messages"][1]["content"][2]
+                .as_object_mut()
+                .unwrap();
+            tool.insert("name".into(), json!("toolnametoken"));
+            let has_argument = input
+                .as_ref()
+                .is_some_and(|value| value.to_string().contains("argumentonlytoken"));
+            match input {
+                Some(input) => {
+                    tool.insert("input".into(), input);
+                }
+                None => {
+                    tool.remove("input");
+                }
+            }
             assert_eq!(import(root, "claude-ai", &chat)["ok"], true);
-            let hits = stdout(
-                root,
-                &[
-                    "search",
-                    "argumentonlytoken",
-                    "--role",
-                    "tool_use",
-                    "--mode",
-                    "lexical",
-                    "--machine",
-                    "local",
-                ],
-            );
-            assert!(hits.contains("claude-ai:shared-id"), "{hits}");
+            let mut queries = vec!["toolnametoken"];
+            if has_argument {
+                queries.push("argumentonlytoken");
+            }
+            for query in queries {
+                let hits = stdout(
+                    root,
+                    &[
+                        "search",
+                        query,
+                        "--role",
+                        "tool_use",
+                        "--mode",
+                        "lexical",
+                        "--machine",
+                        "local",
+                    ],
+                );
+                assert!(hits.contains("claude-ai:shared-id"), "{hits}");
+            }
             let sessions = stdout(
                 root,
                 &["sessions", "--format", "json", "--machine", "local"],
