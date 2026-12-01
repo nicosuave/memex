@@ -14,8 +14,8 @@ use std::time::Duration;
 
 mod title_cache;
 
-// Backfill parent session IDs so assignments can be inherited.
-const SCHEMA_VERSION: i64 = 8;
+// File Claude sessions without a recorded cwd by their encoded project directory.
+const SCHEMA_VERSION: i64 = 9;
 const MAX_LABEL_CHARS: usize = 150;
 pub const UNFILED_PROJECT: &str = "Unfiled";
 // Read-write opens re-apply the DDL below only when its fingerprint, stored in `meta`,
@@ -326,6 +326,7 @@ pub struct AnalyticsWriter {
     repositories: Arc<RepositoryResolver>,
     cwd_overrides: HashMap<SessionKey, String>,
     codex_checkpoints: HashMap<String, (u64, Vec<u64>)>,
+    encoded_project_dirs: HashMap<String, Option<crate::sources::claude::ProjectDirMatch>>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -1389,6 +1390,7 @@ impl AnalyticsWriter {
             metadata_cache: HashMap::new(),
             repositories,
             cwd_overrides: HashMap::new(),
+            encoded_project_dirs: HashMap::new(),
             codex_checkpoints: HashMap::new(),
         })
     }
@@ -1561,6 +1563,12 @@ impl AnalyticsWriter {
                 resolve_session_cwd_from_parts(key.source, &key.source_path, &key.session_id)
             }
         });
+        let mut prefix_only = false;
+        let cwd = cwd.or_else(|| {
+            let found = self.claude_project_dir_cwd(key)?;
+            prefix_only = !found.exact;
+            Some(found.path.to_string_lossy().into_owned())
+        });
         let Some(cwd) = cwd else {
             return SessionMetadata {
                 resolution_status: "no-cwd".to_string(),
@@ -1585,6 +1593,15 @@ impl AnalyticsWriter {
                 git.status = "path-fallback".to_string();
             }
         }
+        if prefix_only {
+            if git.repo_project.is_none() {
+                return SessionMetadata {
+                    resolution_status: "no-cwd".to_string(),
+                    ..SessionMetadata::default()
+                };
+            }
+            git.status = "project-dir-prefix".to_string();
+        }
         SessionMetadata {
             cwd: Some(cwd),
             git_root: git.git_root,
@@ -1592,6 +1609,24 @@ impl AnalyticsWriter {
             repo_project: git.repo_project,
             resolution_status: git.status,
         }
+    }
+}
+
+impl AnalyticsWriter {
+    /// The directory a Claude transcript's encoded project directory names, for a
+    /// transcript without a recorded cwd, such as one Claude Code has since deleted.
+    fn claude_project_dir_cwd(
+        &mut self,
+        key: &SessionKey,
+    ) -> Option<crate::sources::claude::ProjectDirMatch> {
+        if key.source != SourceKind::Claude {
+            return None;
+        }
+        let encoded = crate::sources::claude::encoded_project_dir(Path::new(&key.source_path))?;
+        self.encoded_project_dirs
+            .entry(encoded.to_string())
+            .or_insert_with(|| crate::sources::claude::directory_for_encoded_project(encoded))
+            .clone()
     }
 }
 
@@ -3661,6 +3696,51 @@ mod tests {
             plan.contains("sessions_repository_project_last_at_idx"),
             "{plan}"
         );
+    }
+
+    #[test]
+    fn claude_transcript_without_cwd_is_filed_by_its_project_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("work").join("sira");
+        fs::create_dir_all(repo.join("crates/core")).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let standalone = tmp.path().join("work").join("notes");
+        fs::create_dir_all(&standalone).unwrap();
+        let projects = tmp.path().join("claude").join("projects");
+        let encoded =
+            |cwd: &Path| crate::sources::claude::claude_project_dir(&cwd.to_string_lossy());
+        let mut records = Vec::new();
+        for (id, cwd) in [
+            ("exact", repo.join("crates/core")),
+            ("removed-worktree", repo.join(".worktrees/feat-gone")),
+            ("non-git", standalone.join("gone")),
+        ] {
+            let transcript = projects.join(encoded(&cwd)).join(format!("{id}.jsonl"));
+            let mut row = record("raw", id, &transcript, 10);
+            row.source = SourceKind::Claude;
+            records.push(row);
+        }
+        let db = tmp.path().join("analytics.sqlite");
+        rebuild_from_records(&db, records).unwrap();
+        let rows = AnalyticsStore::open(&db)
+            .unwrap()
+            .query_sessions(None, None, None, ProjectGrouping::Repository, None)
+            .unwrap();
+        let row = |id: &str| rows.iter().find(|row| row.session_id == id).unwrap();
+        assert_eq!(row("exact").display_project, "sira");
+        assert_eq!(
+            row("exact").cwd.as_deref(),
+            Some(repo.join("crates/core").to_string_lossy().as_ref())
+        );
+        assert_eq!(row("removed-worktree").display_project, "sira");
+        assert_eq!(row("non-git").display_project, UNFILED_PROJECT);
     }
 
     #[test]

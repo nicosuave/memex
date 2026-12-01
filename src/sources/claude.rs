@@ -652,6 +652,67 @@ pub(crate) fn project_relative_path(path: &Path) -> Option<PathBuf> {
     (relative.components().count() >= 2).then_some(relative)
 }
 
+/// The encoded cwd directory a transcript sits in below its `projects` directory.
+pub(crate) fn encoded_project_dir(path: &Path) -> Option<&str> {
+    let projects = projects_component(path)?;
+    path.components().nth(projects + 1)?.as_os_str().to_str()
+}
+
+/// A directory recovered from an encoded cwd name, for a transcript that no longer
+/// records its cwd.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectDirMatch {
+    pub path: PathBuf,
+    /// The directory's own name is the whole encoded name, not a prefix of it.
+    pub exact: bool,
+}
+
+/// The existing directory whose [`claude_project_dir`] is `encoded`, else the deepest
+/// existing directory whose name `encoded` continues. The encoding maps `/`, `.`, and `-`
+/// alike to `-`, so the walk tries every child whose name can continue it.
+pub(crate) fn directory_for_encoded_project(encoded: &str) -> Option<ProjectDirMatch> {
+    if !encoded.starts_with('-') {
+        return None;
+    }
+    let mut deepest = None;
+    if let Some(path) = walk_encoded_project(Path::new("/"), encoded, &mut deepest) {
+        return Some(ProjectDirMatch { path, exact: true });
+    }
+    deepest.map(|path| ProjectDirMatch { path, exact: false })
+}
+
+fn walk_encoded_project(
+    dir: &Path,
+    encoded: &str,
+    deepest: &mut Option<PathBuf>,
+) -> Option<PathBuf> {
+    if claude_project_dir(dir.to_str()?) == encoded {
+        return Some(dir.to_path_buf());
+    }
+    if deepest
+        .as_ref()
+        .is_none_or(|known| known.components().count() < dir.components().count())
+    {
+        *deepest = Some(dir.to_path_buf());
+    }
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let child = entry.path();
+        let Some(name) = child.to_str().map(claude_project_dir) else {
+            continue;
+        };
+        let continues = encoded
+            .strip_prefix(name.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+        if continues
+            && child.is_dir()
+            && let Some(found) = walk_encoded_project(&child, encoded, deepest)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// Name of the Claude config directory a transcript was read from, such as `work` for
 /// `~/.claude-profiles/work/projects/...` or `.claude` for `~/.claude/projects/...`.
 pub fn profile_from_path(path: &Path) -> Option<String> {
