@@ -16,7 +16,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const VERSIONS: ParserVersions = ParserVersions {
-    identity: 2,
+    // Name an agent transcript's project from its session's directory, not `subagents`.
+    identity: 3,
     // Index harness-injected user text as system context, keep queued prompts, recaps,
     // compaction summaries and API errors, and skip history a `/branch` fork copied.
     index: 9,
@@ -525,7 +526,12 @@ pub fn session_id_from_path(path: &Path) -> String {
 }
 
 pub fn project_from_path(path: &Path) -> String {
-    path.parent()
+    let project_dir = path
+        .ancestors()
+        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "subagents"))
+        .and_then(|subagents| subagents.parent()?.parent())
+        .or_else(|| path.parent());
+    project_dir
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         .map(decode_project_name)
@@ -1874,6 +1880,19 @@ mod tests {
             files[0].path.file_name().and_then(|name| name.to_str()),
             Some("agent-child.jsonl")
         );
+    }
+
+    #[test]
+    fn agent_transcripts_take_the_project_of_their_session() {
+        let project = Path::new("/home/nico/.claude/projects/-Users-nico-Code-memex");
+        let session = project.join("2f0c6d4e-session");
+        for path in [
+            project.join("2f0c6d4e-session.jsonl"),
+            session.join("subagents/agent-a1.jsonl"),
+            session.join("subagents/workflows/wf_97e5a14c-46f/agent-b2.jsonl"),
+        ] {
+            assert_eq!(project_from_path(&path), "memex", "{}", path.display());
+        }
     }
 
     #[test]
