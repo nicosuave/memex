@@ -665,6 +665,10 @@ pub(crate) struct ProjectDirMatch {
     pub path: PathBuf,
     /// The directory's own name is the whole encoded name, not a prefix of it.
     pub exact: bool,
+    /// The encoded name past the directory's own encoding: empty for an exact match, else
+    /// `-` and the rest, which can name a child (`/x`, `/.x`) or a sibling that extends the
+    /// directory's name (`-x`, `.x`).
+    pub remainder: String,
 }
 
 /// The existing directory whose [`claude_project_dir`] is `encoded`, else the existing
@@ -679,9 +683,17 @@ pub(crate) fn directory_for_encoded_project(encoded: &str) -> Option<ProjectDirM
     }
     let mut longest = None;
     if let Some(path) = walk_encoded_project(Path::new("/"), encoded, &mut longest) {
-        return Some(ProjectDirMatch { path, exact: true });
+        return Some(ProjectDirMatch {
+            path,
+            exact: true,
+            remainder: String::new(),
+        });
     }
-    longest.map(|(path, _)| ProjectDirMatch { path, exact: false })
+    longest.map(|(path, consumed)| ProjectDirMatch {
+        path,
+        exact: false,
+        remainder: encoded[consumed..].to_string(),
+    })
 }
 
 /// Depth-first search from `dir`, through children whose encodings `encoded` continues,
