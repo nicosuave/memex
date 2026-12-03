@@ -1,14 +1,13 @@
 # SQL over local transcripts
 
 `memex sql` runs one DuckDB SELECT or EXPLAIN statement against a committed
-local index. The optional `memex-sql-*` CLI archives include DuckDB 2.0.1. Keep
-the extracted executable and its sibling `lib` directory together. Memex loads
-the bundled library on demand when running SQL.
+local index. It loads a DuckDB 2.0.1 or 2.0.0 shared library on demand. With
+Homebrew, Memex uses the library from the `duckdb` formula. Run
+`brew install duckdb` if it is missing.
 
-The standard CLI can reuse a DuckDB 2.0.1 or 2.0.0 shared library from a system
-install, including Homebrew on macOS. Use `--library /path/to/libduckdb.dylib` or
-`MEMEX_DUCKDB_LIBRARY` to select a specific copy. The shared library is available
-in the [DuckDB release assets](https://github.com/duckdb/duckdb/releases/tag/v2.0.1).
+Use `--library /path/to/libduckdb.dylib` or `MEMEX_DUCKDB_LIBRARY` to select
+a specific copy. The shared library is available in the
+[DuckDB release assets](https://github.com/duckdb/duckdb/releases/tag/v2.0.1).
 
 ```sh
 memex sql "select project, count(*) as events from memex.events group by project order by events desc limit 10"

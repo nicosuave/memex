@@ -188,9 +188,8 @@ jobs:
         timeout-minutes: 10
         run: mbx bench --bench index --profile dev -- --test
 
-  # homebrew/core autobumps memex from release tags. Build this checkout with the
-  # live core formula so a change that breaks its recipe (system ONNX Runtime and
-  # SQLite, no network during the build) fails here instead of in the bump PR.
+  # Build this checkout with the live core formula and the DuckDB dependency
+  # change prepared for the next Homebrew release update.
   homebrew-core:
     strategy:
       fail-fast: false
@@ -225,7 +224,13 @@ jobs:
 
           brew tap-new --no-git local/memex
           formula="$(brew --repo local/memex)/Formula/memex.rb"
-          curl -fsSL https://raw.githubusercontent.com/Homebrew/homebrew-core/HEAD/Formula/m/memex.rb -o "$formula"
+          formula_stage=$(mktemp -d "$RUNNER_TEMP/memex-formula.XXXXXX")
+          formula_patch="$GITHUB_WORKSPACE/packaging/homebrew/memex-duckdb.patch"
+          curl -fsSL https://raw.githubusercontent.com/Homebrew/homebrew-core/HEAD/Formula/m/memex.rb -o "$formula_stage/memex.rb"
+          if ! git -C "$formula_stage" apply -p3 --reverse --check "$formula_patch" 2>/dev/null; then
+            git -C "$formula_stage" apply -p3 "$formula_patch"
+          fi
+          cp "$formula_stage/memex.rb" "$formula"
           # Swap the release tarball for this checkout and drop the bottles so
           # everything else in the recipe runs exactly as core defines it.
           SOURCE_ARCHIVE="$source_archive" VERSION="$version" SHA="$sha" perl -0pi -e '
