@@ -14,8 +14,8 @@ use std::time::Duration;
 
 mod title_cache;
 
-// Backfill parent session IDs so assignments can be inherited.
-const SCHEMA_VERSION: i64 = 8;
+// File Claude sessions without a recorded cwd by their encoded project directory.
+const SCHEMA_VERSION: i64 = 9;
 const MAX_LABEL_CHARS: usize = 150;
 pub const UNFILED_PROJECT: &str = "Unfiled";
 // Read-write opens re-apply the DDL below only when its fingerprint, stored in `meta`,
@@ -326,6 +326,7 @@ pub struct AnalyticsWriter {
     repositories: Arc<RepositoryResolver>,
     cwd_overrides: HashMap<SessionKey, String>,
     codex_checkpoints: HashMap<String, (u64, Vec<u64>)>,
+    encoded_project_dirs: HashMap<String, Option<crate::sources::claude::ProjectDirMatch>>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -1389,6 +1390,7 @@ impl AnalyticsWriter {
             metadata_cache: HashMap::new(),
             repositories,
             cwd_overrides: HashMap::new(),
+            encoded_project_dirs: HashMap::new(),
             codex_checkpoints: HashMap::new(),
         })
     }
@@ -1561,6 +1563,14 @@ impl AnalyticsWriter {
                 resolve_session_cwd_from_parts(key.source, &key.source_path, &key.session_id)
             }
         });
+        let mut unmatched = None;
+        let cwd = cwd.or_else(|| {
+            let found = self.claude_project_dir_cwd(key)?;
+            if !found.exact {
+                unmatched = Some(found.remainder);
+            }
+            Some(found.path.to_string_lossy().into_owned())
+        });
         let Some(cwd) = cwd else {
             return SessionMetadata {
                 resolution_status: "no-cwd".to_string(),
@@ -1585,6 +1595,22 @@ impl AnalyticsWriter {
                 git.status = "path-fallback".to_string();
             }
         }
+        if let Some(remainder) = unmatched {
+            if git.repo_project.is_none()
+                || !prefix_stays_in_repository(
+                    &self.repositories,
+                    Path::new(&cwd),
+                    &remainder,
+                    &git,
+                )
+            {
+                return SessionMetadata {
+                    resolution_status: "no-cwd".to_string(),
+                    ..SessionMetadata::default()
+                };
+            }
+            git.status = "project-dir-prefix".to_string();
+        }
         SessionMetadata {
             cwd: Some(cwd),
             git_root: git.git_root,
@@ -1593,6 +1619,66 @@ impl AnalyticsWriter {
             resolution_status: git.status,
         }
     }
+}
+
+impl AnalyticsWriter {
+    /// The directory a Claude transcript's encoded project directory names, or its longest
+    /// existing prefix, for a transcript without a recorded cwd, such as one Claude Code
+    /// has since deleted. A prefix is filed only as [`prefix_stays_in_repository`] allows.
+    fn claude_project_dir_cwd(
+        &mut self,
+        key: &SessionKey,
+    ) -> Option<crate::sources::claude::ProjectDirMatch> {
+        if key.source != SourceKind::Claude {
+            return None;
+        }
+        let encoded = crate::sources::claude::encoded_project_dir(Path::new(&key.source_path))?;
+        self.encoded_project_dirs
+            .entry(encoded.to_string())
+            .or_insert_with(|| crate::sources::claude::directory_for_encoded_project(encoded))
+            .clone()
+    }
+}
+
+/// Whether every directory the unmatched `remainder` of a Claude project directory name
+/// could name, as a child of `matched` or a sibling extending its name, lies in the
+/// repository `matched` resolved to, so its session cannot belong to another repository:
+///
+/// - `matched`'s parent resolves to the same repository (the same common directory): the
+///   siblings `sub-x` and `sub.x` sit in that parent, so they lie in the repository as the
+///   children `sub/x` do. This holds strictly below a worktree root, and at the root of a
+///   linked worktree stored inside its repository, such as `.worktrees/feat` or
+///   `.claude/worktrees/x`;
+/// - `matched` is a worktree root whose parent is no repository or another one, such as a
+///   main repository root or a linked worktree stored outside its repository, and
+///   `remainder` starts with `--`, naming a dot-directory child such as `.worktrees/feat`:
+///   a sibling would have to be named like `foo-.worktrees`.
+///
+/// Common directories and `git_root` are stored canonicalized, and `matched` is compared
+/// canonicalized. A bare repository has no worktree to contain the remainder. Outside a
+/// repository a project can only come from a `.claude` or `.codex` worktree path hint,
+/// which is accepted as is.
+fn prefix_stays_in_repository(
+    repositories: &RepositoryResolver,
+    matched: &Path,
+    remainder: &str,
+    git: &GitMetadata,
+) -> bool {
+    let Some(common_dir) = git.git_common_dir.as_deref().map(Path::new) else {
+        return true;
+    };
+    let Some(root) = git.git_root.as_deref().map(Path::new) else {
+        return false;
+    };
+    let parent_in_same_repository = matched.parent().is_some_and(|parent| {
+        matches!(
+            repositories.resolve(parent),
+            RepositoryResolution::Found(facts) if facts.common_dir == common_dir
+        )
+    });
+    let dot_child_of_root =
+        remainder.starts_with("--") && matched.canonicalize().is_ok_and(|matched| matched == root);
+    parent_in_same_repository || dot_child_of_root
 }
 
 fn delete_path(conn: &Connection, source_path: &str) -> Result<()> {
@@ -3661,6 +3747,146 @@ mod tests {
             plan.contains("sessions_repository_project_last_at_idx"),
             "{plan}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_transcript_without_cwd_is_filed_by_its_project_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("work").join("sira");
+        fs::create_dir_all(repo.join("crates/core")).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let standalone = tmp.path().join("work").join("notes");
+        fs::create_dir_all(&standalone).unwrap();
+        let projects = tmp.path().join("claude").join("projects");
+        let encoded =
+            |cwd: &Path| crate::sources::claude::claude_project_dir(&cwd.to_string_lossy());
+        let mut records = Vec::new();
+        for (id, cwd) in [
+            ("exact", repo.join("crates/core")),
+            ("removed-worktree", repo.join(".worktrees/feat-gone")),
+            ("non-git", standalone.join("gone")),
+        ] {
+            let transcript = projects.join(encoded(&cwd)).join(format!("{id}.jsonl"));
+            let mut row = record("raw", id, &transcript, 10);
+            row.source = SourceKind::Claude;
+            records.push(row);
+        }
+        let db = tmp.path().join("analytics.sqlite");
+        rebuild_from_records(&db, records).unwrap();
+        let rows = AnalyticsStore::open(&db)
+            .unwrap()
+            .query_sessions(None, None, None, ProjectGrouping::Repository, None)
+            .unwrap();
+        let row = |id: &str| rows.iter().find(|row| row.session_id == id).unwrap();
+        assert_eq!(row("exact").display_project, "sira");
+        assert_eq!(
+            row("exact").cwd.as_deref(),
+            Some(repo.join("crates/core").to_string_lossy().as_ref())
+        );
+        assert_eq!(row("removed-worktree").display_project, "sira");
+        assert_eq!(row("non-git").display_project, UNFILED_PROJECT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_project_dir_prefix_is_filed_only_when_its_rest_stays_in_the_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let work = tmp.path().join("work");
+        let foo = work.join("foo");
+        let sira = work.join("sira");
+        let web = work.join("web");
+        fs::create_dir_all(&foo).unwrap();
+        fs::create_dir_all(sira.join("crates")).unwrap();
+        fs::create_dir_all(&web).unwrap();
+        for repo in [&foo, &sira, &web] {
+            git(repo, &["init", "-q"]);
+        }
+        git(
+            &web,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "initial",
+            ],
+        );
+        git(&web, &["worktree", "add", "-qb", "feat", ".worktrees/feat"]);
+        git(&web, &["worktree", "add", "-qb", "feat2", "../trees/feat2"]);
+        let projects = tmp.path().join("claude").join("projects");
+        let encoded =
+            |cwd: &Path| crate::sources::claude::claude_project_dir(&cwd.to_string_lossy());
+        let cases = [
+            // The removed sibling `foo-bar` only shares a name prefix with repository `foo`.
+            ("sibling", work.join("foo-bar"), UNFILED_PROJECT),
+            ("sibling-child", work.join("foo-bar/src"), UNFILED_PROJECT),
+            // `sira/gone` reads as `sira-gone` too, a sibling of the repository.
+            ("root-child", sira.join("gone"), UNFILED_PROJECT),
+            ("subdirectory", sira.join("crates/gone"), "sira"),
+            ("removed-worktree", sira.join(".worktrees/feat"), "sira"),
+            // A linked worktree stored inside its repository has siblings inside it too.
+            ("worktree-sibling", web.join(".worktrees/feat-gone"), "web"),
+            (
+                "worktree-dot-child",
+                web.join(".worktrees/feat/.claude/worktrees/x"),
+                "web",
+            ),
+            // One stored outside it has siblings that can belong to any repository.
+            (
+                "outside-worktree-sibling",
+                work.join("trees/feat2-gone"),
+                UNFILED_PROJECT,
+            ),
+        ];
+        let mut records = Vec::new();
+        for (id, cwd, _) in &cases {
+            let transcript = projects.join(encoded(cwd)).join(format!("{id}.jsonl"));
+            let mut row = record("raw", id, &transcript, 10);
+            row.source = SourceKind::Claude;
+            records.push(row);
+        }
+        let db = tmp.path().join("analytics.sqlite");
+        rebuild_from_records(&db, records).unwrap();
+        let rows = AnalyticsStore::open(&db)
+            .unwrap()
+            .query_sessions(None, None, None, ProjectGrouping::Repository, None)
+            .unwrap();
+        let filed: Vec<_> = cases
+            .iter()
+            .map(|(id, _, _)| {
+                let row = rows.iter().find(|row| row.session_id == *id).unwrap();
+                (*id, row.display_project.as_str())
+            })
+            .collect();
+        let expected: Vec<_> = cases
+            .iter()
+            .map(|(id, _, project)| (*id, *project))
+            .collect();
+        assert_eq!(filed, expected);
     }
 
     #[test]
