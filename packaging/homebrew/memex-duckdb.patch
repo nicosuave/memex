@@ -1,0 +1,25 @@
+--- a/Formula/m/memex.rb
++++ b/Formula/m/memex.rb
+@@ -18,3 +18,4 @@
+   depends_on "pkgconf" => :build
+   depends_on "rust" => :build
++  depends_on "duckdb"
+   depends_on "onnxruntime"
+@@ -34,4 +35,5 @@
+   def install
++    ENV["MEMEX_DUCKDB_DYLIB_PATH"] = formula_opt_lib("duckdb")/shared_library("libduckdb")
+     ENV["MEMEX_ORT_DYLIB_PATH"] = formula_opt_lib("onnxruntime")/shared_library("libonnxruntime")
+     ENV["LIBSQLITE3_SYS_USE_PKG_CONFIG"] = "1"
+     system "cargo", "install", *std_cargo_args(features: "ort-load-dynamic"), "--no-default-features"
+@@ -64,5 +66,11 @@
+     results.each do |result|
+       assert_match "homebrewneedle", result.fetch("text")
+     end
++
++    system bin/"memex", "index", "trigrams", "--root", root
++    query = "select count(*) as events, " \
++            "count(*) filter (where contains(lower(text), 'conversation was found')) as hits from memex.events"
++    assert_equal({ "events" => 2, "hits" => 1 },
++                 JSON.parse(shell_output("#{bin}/memex sql --root #{root} #{query.shellescape}")))
+   end
+ end

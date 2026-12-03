@@ -227,15 +227,10 @@ pub(super) fn initialize(path: Option<&std::path::Path>) -> Result<&'static Api>
         let candidates = ["libduckdb.so", "libduckdb.so.2.0", "libduckdb.so.2"].as_slice();
 
         let mut errors = Vec::new();
-        if let Ok(executable) = std::env::current_exe().and_then(std::fs::canonicalize)
-            && let Some(directory) = executable.parent()
-        {
-            let bundled = directory.join("lib").join(candidates[0]);
-            if bundled.is_file() {
-                match Api::load(bundled.as_os_str()) {
-                    Ok(api) => return Ok(api),
-                    Err(error) => errors.push(format!("{error:#}")),
-                }
+        if let Some(path) = option_env!("MEMEX_DUCKDB_DYLIB_PATH") {
+            match Api::load(OsStr::new(path)) {
+                Ok(api) => return Ok(api),
+                Err(error) => errors.push(format!("{error:#}")),
             }
         }
         for candidate in candidates {
