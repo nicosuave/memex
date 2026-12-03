@@ -526,10 +526,10 @@ pub fn session_id_from_path(path: &Path) -> String {
 }
 
 pub fn project_from_path(path: &Path) -> String {
-    let project_dir = path
-        .ancestors()
-        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "subagents"))
-        .and_then(|subagents| subagents.parent()?.parent())
+    let agent = agent_copy_key(path);
+    let project_dir = agent
+        .as_ref()
+        .and_then(|(subagents, _)| subagents.parent()?.parent())
         .or_else(|| path.parent());
     project_dir
         .and_then(Path::file_name)
@@ -1893,6 +1893,18 @@ mod tests {
         ] {
             assert_eq!(project_from_path(&path), "memex", "{}", path.display());
         }
+    }
+
+    #[test]
+    fn a_subagents_directory_outside_the_agent_layout_keeps_the_parent_project() {
+        let paths = [
+            "/home/nico/.claude/projects/-Users-nico-Code-memex/2f0c.jsonl",
+            "/srv/subagents/archive/.claude/projects/-Users-nico-Code-memex/2f0c.jsonl",
+            "/srv/subagents/archive/.claude/projects/-Users-nico-Code-memex/agent-legacy.jsonl",
+            "/home/subagents/.claude/projects/-home-subagents-Code-memex/2f0c.jsonl",
+        ];
+        let projects = paths.map(|path| project_from_path(Path::new(path)));
+        assert_eq!(projects, ["memex"; 4], "{paths:#?}");
     }
 
     #[test]
