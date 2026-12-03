@@ -16,9 +16,7 @@ use tantivy::schema::{Field, IndexRecordOption, Value};
 use tantivy::store::StoreReader;
 use tantivy::{DocId, DocSet, Searcher, TERMINATED, TantivyDocument, Term};
 
-mod rewrite;
 mod trigram;
-pub use rewrite::push_substring_counts;
 pub use trigram::{build as build_trigrams, literal_like, substring_grams};
 
 const CANDIDATES_PER_JOB: usize = 256;
