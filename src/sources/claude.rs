@@ -667,50 +667,58 @@ pub(crate) struct ProjectDirMatch {
     pub exact: bool,
 }
 
-/// The existing directory whose [`claude_project_dir`] is `encoded`, else the deepest
-/// existing directory whose name `encoded` continues. The encoding maps `/`, `.`, and `-`
-/// alike to `-`, so the walk tries every child whose name can continue it.
+/// The existing directory whose [`claude_project_dir`] is `encoded`, else the existing
+/// directory whose own encoding consumes the most of `encoded`: so for a removed
+/// `/work/foo-data/gone`, `/work/foo-data` rather than `/work/foo`. The encoding maps `/`,
+/// `.`, and `-` alike to `-`, so the walk tries every child whose name can continue it,
+/// in name order: of directories that encode alike, such as `foo/bar` and `foo-bar`, the
+/// first reached in that order wins, whatever order the file system lists them in.
 pub(crate) fn directory_for_encoded_project(encoded: &str) -> Option<ProjectDirMatch> {
     if !encoded.starts_with('-') {
         return None;
     }
-    let mut deepest = None;
-    if let Some(path) = walk_encoded_project(Path::new("/"), encoded, &mut deepest) {
+    let mut longest = None;
+    if let Some(path) = walk_encoded_project(Path::new("/"), encoded, &mut longest) {
         return Some(ProjectDirMatch { path, exact: true });
     }
-    deepest.map(|path| ProjectDirMatch { path, exact: false })
+    longest.map(|(path, _)| ProjectDirMatch { path, exact: false })
 }
 
+/// Depth-first search from `dir`, through children whose encodings `encoded` continues,
+/// for the directory encoded as `encoded`. Records in `longest` the first visited
+/// directory with the longest encoding, and that encoding's length.
 fn walk_encoded_project(
     dir: &Path,
     encoded: &str,
-    deepest: &mut Option<PathBuf>,
+    longest: &mut Option<(PathBuf, usize)>,
 ) -> Option<PathBuf> {
-    if claude_project_dir(dir.to_str()?) == encoded {
+    let own = claude_project_dir(dir.to_str()?);
+    if own == encoded {
         return Some(dir.to_path_buf());
     }
-    if deepest
+    if longest
         .as_ref()
-        .is_none_or(|known| known.components().count() < dir.components().count())
+        .is_none_or(|(_, consumed)| *consumed < own.len())
     {
-        *deepest = Some(dir.to_path_buf());
+        *longest = Some((dir.to_path_buf(), own.len()));
     }
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let child = entry.path();
-        let Some(name) = child.to_str().map(claude_project_dir) else {
-            continue;
-        };
-        let continues = encoded
-            .strip_prefix(name.as_str())
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
-        if continues
-            && child.is_dir()
-            && let Some(found) = walk_encoded_project(&child, encoded, deepest)
-        {
-            return Some(found);
-        }
-    }
-    None
+    let mut children: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|child| {
+            child.to_str().map(claude_project_dir).is_some_and(|name| {
+                encoded
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+            })
+        })
+        .collect();
+    children.sort();
+    children
+        .into_iter()
+        .filter(|child| child.is_dir())
+        .find_map(|child| walk_encoded_project(&child, encoded, longest))
 }
 
 /// Name of the Claude config directory a transcript was read from, such as `work` for
@@ -1908,6 +1916,75 @@ mod tests {
         ];
         for (cwd, expected) in cases {
             assert_eq!(claude_project_dir(&cwd), expected, "{cwd:?}");
+        }
+    }
+
+    /// Names that sibling directories such as `foo-data` extend. A walk that depends on
+    /// listing order picks either directory of one pair, so the tests use several pairs.
+    #[cfg(unix)]
+    const SIBLING_STEMS: [&str; 8] = [
+        "foo",
+        "api",
+        "memex",
+        "web",
+        "core",
+        "zz",
+        "a1",
+        "sidequery",
+    ];
+
+    #[cfg(unix)]
+    #[test]
+    fn removed_directory_resolves_to_the_existing_directory_that_consumes_most_of_its_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for stem in SIBLING_STEMS {
+            fs::create_dir(root.join(stem)).unwrap();
+            fs::create_dir(root.join(format!("{stem}-data"))).unwrap();
+        }
+        let misresolved: Vec<_> = SIBLING_STEMS
+            .iter()
+            .filter_map(|stem| {
+                let data = root.join(format!("{stem}-data"));
+                let encoded = claude_project_dir(&data.join("gone").to_string_lossy());
+                let found =
+                    directory_for_encoded_project(&encoded).map(|found| (found.path, found.exact));
+                (found != Some((data, false))).then_some((stem, found))
+            })
+            .collect();
+        assert!(misresolved.is_empty(), "{misresolved:?}");
+    }
+
+    /// `foo-bar`, `foo/bar`, and `foo.bar` share one encoding. The walk tries children in
+    /// name order, so `foo` is entered first and `foo/bar` wins, as the exact match and as
+    /// the prefix of a removed `foo-bar/gone`.
+    #[cfg(unix)]
+    #[test]
+    fn identically_encoded_directories_resolve_in_name_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for stem in SIBLING_STEMS {
+            for spelling in [
+                format!("{stem}-bar"),
+                format!("{stem}/bar"),
+                format!("{stem}.bar"),
+            ] {
+                fs::create_dir_all(root.join(spelling)).unwrap();
+            }
+        }
+        for stem in SIBLING_STEMS {
+            let nested = root.join(stem).join("bar");
+            let literal = root.join(format!("{stem}-bar"));
+            let resolve = |path: &Path| {
+                directory_for_encoded_project(&claude_project_dir(&path.to_string_lossy()))
+                    .map(|found| (found.path, found.exact))
+            };
+            assert_eq!(resolve(&literal), Some((nested.clone(), true)), "{stem}");
+            assert_eq!(
+                resolve(&literal.join("gone")),
+                Some((nested, false)),
+                "{stem}"
+            );
         }
     }
 

@@ -3698,6 +3698,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn claude_transcript_without_cwd_is_filed_by_its_project_directory() {
         let tmp = tempfile::tempdir().unwrap();
