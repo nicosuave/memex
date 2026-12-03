@@ -59,7 +59,8 @@ pub struct SearchSpec {
     /// Roles a record may carry to match; empty matches every role.
     #[serde(default)]
     pub roles: Vec<String>,
-    /// A single role, as clients before `roles` sent one. Merged into `roles`.
+    /// A single role, the only role field peers older than `roles` read. Merged into `roles`.
+    /// Federated search sends a lone requested role here so those peers still filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     pub tool: Option<String>,
@@ -101,6 +102,22 @@ impl SearchSpec {
             roles.push(role.clone());
         }
         roles
+    }
+
+    /// The spec as a peer receives it. One distinct role travels in the legacy `role` field,
+    /// which peers older than `roles` filter by and newer peers merge back into the set.
+    /// Several roles travel only in `roles`: a lone `role` beside them would narrow an older
+    /// peer to that one role, so those peers answer unfiltered and the client re-filters.
+    fn for_peer(&self) -> SearchSpec {
+        let mut roles = self.requested_roles();
+        let mut seen = HashSet::new();
+        roles.retain(|role| seen.insert(role.clone()));
+        let role = if roles.len() == 1 { roles.pop() } else { None };
+        SearchSpec {
+            roles,
+            role,
+            ..self.clone()
+        }
     }
 
     fn abbreviate(&self, records: &mut [(f32, Record)]) {
@@ -701,6 +718,7 @@ pub fn federated_search(
                     .find(|machine| machine.id == *id)
                     .expect("selected machines were validated")
                     .clone();
+                let spec = spec.for_peer();
                 scope.spawn(move || {
                     let result = rpc_records(
                         paths,
@@ -733,6 +751,8 @@ pub fn federated_search(
         bail!("all machine searches failed: {message}");
     }
 
+    // Count each page as the machine returned it, before the merge applies `min_score` and
+    // re-filters roles, so deepening follows how much each machine had.
     let candidate_count = successes.iter().map(|(_, records)| records.len()).sum();
     let capped = successes
         .iter()
@@ -758,10 +778,18 @@ fn merge_machine_results(
     spec: &SearchSpec,
 ) -> Vec<LocatedRecord> {
     let use_rrf = successes.len() > 1 && spec.mode != SearchMode::Lexical;
+    let roles = spec.requested_roles();
     let mut items = Vec::new();
     for (machine, mut records) in successes {
         if let Some(min_score) = spec.min_score {
             records.retain(|(score, _)| *score >= min_score);
+        }
+        // A peer older than role sets ignores `roles` and answers every role, so drop the
+        // roles not asked for. The caller took `capped` from the unfiltered page, so a full
+        // page still deepens, but such a peer's kept page can be shorter than requested when
+        // several roles were asked for. That shortfall is accepted.
+        if !roles.is_empty() {
+            records.retain(|(_, record)| roles.contains(&record.role));
         }
         records.sort_by(|left, right| {
             right
@@ -4591,6 +4619,35 @@ mod tests {
             let scores: Vec<f32> = merged.iter().map(|result| result.score).collect();
             assert_eq!(scores, vec![0.9, 0.8], "{mode:?}");
         }
+    }
+
+    #[test]
+    fn merging_drops_records_a_peer_returned_outside_the_requested_roles() {
+        // A peer older than role sets ignores `roles` and answers with every role.
+        let peer_page = || {
+            let (machine, mut records) = machine_hits("peer", &[(4.0, 1), (3.0, 2), (2.0, 3)]);
+            for ((_, record), role) in records.iter_mut().zip(["user", "assistant", "tool_use"]) {
+                record.role = role.to_string();
+            }
+            vec![(machine, records)]
+        };
+        let merged_roles = |spec: &SearchSpec| {
+            merge_machine_results(peer_page(), spec)
+                .into_iter()
+                .map(|result| result.record.role)
+                .collect::<Vec<_>>()
+        };
+
+        let mut spec = search_spec(SearchMode::Lexical);
+        spec.roles = vec!["user".to_string(), "tool_use".to_string()];
+        assert_eq!(merged_roles(&spec), ["user", "tool_use"]);
+
+        spec.roles = Vec::new();
+        spec.role = Some("assistant".to_string());
+        assert_eq!(merged_roles(&spec), ["assistant"]);
+
+        spec.role = None;
+        assert_eq!(merged_roles(&spec), ["user", "assistant", "tool_use"]);
     }
 
     fn write_test_index(paths: &Paths, records: &[Record]) {
