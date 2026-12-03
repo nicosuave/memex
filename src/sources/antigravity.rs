@@ -1,8 +1,12 @@
 //! Antigravity conversation discovery and indexing.
 //!
-//! Antigravity keeps two human-readable projections alongside the encrypted
-//! `.pb` trajectories, neither of which needs decryption:
+//! Antigravity keeps human-readable projections alongside the encrypted `.pb`
+//! trajectories, none of which needs decryption:
 //!
+//! * `brain/*/.system_generated/logs/transcript_full.jsonl` and
+//!   `transcript.jsonl` — structured JSONL transcripts written by Antigravity
+//!   CLI and ACP profiles (standalone `~/.gemini/antigravity-{cli,acp}` and
+//!   T3 Code-hosted `~/.t3/userdata/providers/antigravity/*/antigravity-acp`).
 //! * `conversations/<uuid>.db` — per-conversation SQLite stores (default
 //!   `~/.gemini/antigravity-ide`). The `steps` table orders the plaintext
 //!   twin of the encrypted trajectory by `idx`; each `step_payload` is a
@@ -43,39 +47,254 @@ pub const VERSIONS: ParserVersions = ParserVersions {
 /// The tool-bearing `step_type` values observed in real stores.
 const TOOL_STEP_TYPES: &[u64] = &[5, 7, 8, 9, 17, 21, 101, 132];
 
-/// Profiles searched for `conversations/` stores and `brain/` overview/transcript logs.
-const PROFILES: &[&str] = &["antigravity-cli", "antigravity-ide", "antigravity"];
+/// Profiles searched for `conversations/` stores and `brain/` overview/transcript logs
+/// inside a container root (such as `~/.gemini` or an `ANTIGRAVITY_HOME` directory).
+const PROFILES: &[&str] = &[
+    "antigravity-cli",
+    "antigravity-ide",
+    "antigravity",
+    "antigravity-acp",
+];
+
+/// Relative path under `$HOME` where T3 Code stores Antigravity provider userdata:
+/// `~/.t3/userdata/providers/antigravity/<provider-hash>/antigravity-acp`.
+const T3_PROVIDERS_REL: &str = ".t3/userdata/providers/antigravity";
+
+/// Profile subdirectory name used by Antigravity ACP stores.
+const ACP_PROFILE: &str = "antigravity-acp";
+
+/// Directory layout expected under a watched or configured Antigravity root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RootLayout {
+    /// Container holding `antigravity-{cli,ide,acp}` or `antigravity` subdirectories (`~/.gemini`).
+    Container,
+    /// T3 Code provider container holding `<provider-hash>/antigravity-acp` subdirectories.
+    T3Providers,
+    /// Explicit `ANTIGRAVITY_HOME` entry: a direct profile root (`brain/` or `conversations/`)
+    /// and/or a container holding named profile subdirectories.
+    Configured,
+}
 
 fn is_wal_or_shm(name: &str) -> bool {
     name.ends_with("-wal.db") || name.ends_with("-shm.db") || name.ends_with(".tmp")
 }
 
-pub fn matches_path(path: &str) -> bool {
-    let normalized = path.replace('\\', "/");
-    let in_gemini = normalized.contains(".gemini/") || normalized.contains("antigravity");
-    if !in_gemini {
-        return false;
-    }
-    if normalized.ends_with(".db") || normalized.ends_with(".pb") {
-        return normalized.contains("conversations/") && !is_wal_or_shm(&normalized);
-    }
-    (normalized.ends_with("overview.txt")
-        || normalized.ends_with("transcript.jsonl")
-        || normalized.ends_with("transcript_full.jsonl"))
-        && normalized.contains(".system_generated/logs/")
+fn is_store_name(name: &str, allow_pb: bool) -> bool {
+    !is_wal_or_shm(name) && (name.ends_with(".db") || (allow_pb && name.ends_with(".pb")))
 }
 
-/// Root of all Antigravity profiles: `~/.gemini` by default.
+fn is_brain_log_file_name(name: &str) -> bool {
+    matches!(
+        name,
+        "overview.txt" | "transcript.jsonl" | "transcript_full.jsonl"
+    )
+}
+
+fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
+    if raw == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+/// Top-level Antigravity discovery and watch roots paired with their expected layout.
+pub(crate) fn watch_roots_with_layout() -> Vec<(PathBuf, RootLayout)> {
+    let home = super::common::home();
+    match std::env::var_os("ANTIGRAVITY_HOME") {
+        Some(raw) => {
+            let mut roots = Vec::new();
+            for entry in raw.to_string_lossy().split(',').map(str::trim) {
+                if entry.is_empty() {
+                    continue;
+                }
+                let path = expand_tilde(entry, &home);
+                if !roots.iter().any(|(existing, _)| existing == &path) {
+                    roots.push((path, RootLayout::Configured));
+                }
+            }
+            roots
+        }
+        None => vec![
+            (home.join(".gemini"), RootLayout::Container),
+            (home.join(T3_PROVIDERS_REL), RootLayout::T3Providers),
+        ],
+    }
+}
+
+/// Top-level Antigravity roots: `$ANTIGRAVITY_HOME` (comma-separated, replacing defaults)
+/// or `~/.gemini` plus `~/.t3/userdata/providers/antigravity`.
+pub fn roots() -> Vec<PathBuf> {
+    watch_roots_with_layout()
+        .into_iter()
+        .map(|(root, _)| root)
+        .collect()
+}
+
+/// Primary Antigravity root: the first `$ANTIGRAVITY_HOME` entry, or `~/.gemini` by default.
 pub fn sessions_root() -> PathBuf {
-    std::env::var_os("ANTIGRAVITY_HOME")
-        .map(PathBuf::from)
+    roots()
+        .into_iter()
+        .next()
         .unwrap_or_else(|| super::common::home().join(".gemini"))
 }
 
-/// Profile roots under [`sessions_root`] (for example `~/.gemini/antigravity-cli`).
+fn t3_profile_roots(base: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut profiles = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.path().join(ACP_PROFILE))
+        .collect::<Vec<_>>();
+    profiles.sort();
+    profiles
+}
+
+/// Concrete profile roots searched for `conversations/` stores and `brain/` logs
+/// (for example `~/.gemini/antigravity-cli` and `~/.t3/userdata/providers/antigravity/*/antigravity-acp`).
 pub(crate) fn profile_roots() -> Vec<PathBuf> {
-    let base = sessions_root();
-    PROFILES.iter().map(|profile| base.join(profile)).collect()
+    let mut profiles = Vec::new();
+    for (base, layout) in watch_roots_with_layout() {
+        match layout {
+            RootLayout::Container => {
+                for profile in PROFILES {
+                    push_unique(&mut profiles, base.join(profile));
+                }
+            }
+            RootLayout::T3Providers => {
+                for profile in t3_profile_roots(&base) {
+                    push_unique(&mut profiles, profile);
+                }
+            }
+            RootLayout::Configured => {
+                push_unique(&mut profiles, base.clone());
+                for profile in PROFILES {
+                    push_unique(&mut profiles, base.join(profile));
+                }
+            }
+        }
+    }
+    profiles
+}
+
+/// Directories owned by Antigravity that must never be selected as a resume cwd.
+pub(crate) fn state_store_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for (base, layout) in watch_roots_with_layout() {
+        match layout {
+            RootLayout::Container => {
+                for profile in PROFILES {
+                    push_unique(&mut roots, base.join(profile));
+                }
+            }
+            RootLayout::T3Providers => push_unique(&mut roots, base),
+            RootLayout::Configured => {
+                push_unique(&mut roots, base.join("brain"));
+                push_unique(&mut roots, base.join("conversations"));
+                for profile in PROFILES {
+                    push_unique(&mut roots, base.join(profile));
+                }
+            }
+        }
+    }
+    roots
+}
+
+fn is_profile_relative_path(parts: &[&std::ffi::OsStr], allow_pb: bool) -> bool {
+    if parts.len() == 2 && parts[0] == "conversations" {
+        return parts[1]
+            .to_str()
+            .is_some_and(|name| is_store_name(name, allow_pb));
+    }
+    parts.len() == 5
+        && parts[0] == "brain"
+        && parts[2] == ".system_generated"
+        && parts[3] == "logs"
+        && parts[4].to_str().is_some_and(is_brain_log_file_name)
+}
+
+fn is_path_in_root(layout: RootLayout, root: &Path, path: &Path, allow_pb: bool) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let parts = relative.iter().collect::<Vec<_>>();
+    let in_named_profile = || {
+        parts
+            .first()
+            .and_then(|part| part.to_str())
+            .is_some_and(|profile| PROFILES.contains(&profile))
+            && is_profile_relative_path(&parts[1..], allow_pb)
+    };
+    match layout {
+        RootLayout::Container => in_named_profile(),
+        RootLayout::T3Providers => {
+            parts.len() >= 2
+                && parts[1] == ACP_PROFILE
+                && is_profile_relative_path(&parts[2..], allow_pb)
+        }
+        RootLayout::Configured => is_profile_relative_path(&parts, allow_pb) || in_named_profile(),
+    }
+}
+
+/// True when `path` is an indexable Antigravity conversation store or brain log under `root`.
+pub(crate) fn is_source_file_in_root(layout: RootLayout, root: &Path, path: &Path) -> bool {
+    is_path_in_root(layout, root, path, false)
+}
+
+/// True when `path` lies inside a T3 Code-hosted Antigravity ACP provider store
+/// (`~/.t3/userdata/providers/antigravity/<provider-hash>/antigravity-acp/...`).
+pub(crate) fn is_t3_hosted_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let Some(rest) = normalized
+        .split_once("/.t3/userdata/providers/antigravity/")
+        .map(|(_, rest)| rest)
+        .or_else(|| normalized.strip_prefix(".t3/userdata/providers/antigravity/"))
+    else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    parts.next().is_some_and(|hash| !hash.is_empty()) && parts.next() == Some(ACP_PROFILE)
+}
+
+pub fn matches_path(path: &str) -> bool {
+    let candidate = Path::new(path);
+    if watch_roots_with_layout().into_iter().any(|(root, layout)| {
+        is_path_in_root(layout, &root, candidate, true)
+            || root
+                .canonicalize()
+                .ok()
+                .and_then(|c| candidate.strip_prefix(c).ok().map(Path::to_path_buf))
+                .is_some_and(|rel| is_path_in_root(layout, &root, &root.join(rel), true))
+    }) {
+        return true;
+    }
+    let normalized = path.replace('\\', "/");
+    let mut rev = normalized.rsplit('/');
+    let name = rev.next().unwrap_or("");
+    let parent = rev.next();
+    let grandparent = rev.next();
+    if is_store_name(name, true) {
+        return parent == Some("conversations")
+            && grandparent.is_some_and(|profile| PROFILES.contains(&profile));
+    }
+    is_brain_log_file_name(name)
+        && parent == Some("logs")
+        && grandparent == Some(".system_generated")
+        && rev.next().is_some_and(|dir| !dir.is_empty())
+        && rev.next() == Some("brain")
+        && rev
+            .next()
+            .is_some_and(|profile| PROFILES.contains(&profile))
 }
 
 pub(crate) fn is_db_path(path: &Path) -> bool {
@@ -147,9 +366,8 @@ pub(crate) fn projection_session_id(path: &Path) -> Option<String> {
     }
 }
 
-/// All supported locations in canonical preference order, including absent files.
-pub(crate) fn projection_paths(session_id: &str) -> Vec<PathBuf> {
-    let base = sessions_root();
+/// All supported locations in canonical preference order for a fixed set of profile roots.
+pub(crate) fn projection_paths_in(profiles: &[PathBuf], session_id: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for name in [
         "transcript_full.jsonl",
@@ -157,8 +375,7 @@ pub(crate) fn projection_paths(session_id: &str) -> Vec<PathBuf> {
         "database",
         "overview.txt",
     ] {
-        for profile in PROFILES {
-            let root = base.join(profile);
+        for root in profiles {
             paths.push(if name == "database" {
                 root.join("conversations").join(format!("{session_id}.db"))
             } else {
@@ -173,10 +390,12 @@ pub(crate) fn projection_paths(session_id: &str) -> Vec<PathBuf> {
 }
 
 pub fn discover() -> Vec<SourceFile> {
-    let base = sessions_root();
+    discover_from_profiles(&profile_roots())
+}
+
+fn discover_from_profiles(profiles: &[PathBuf]) -> Vec<SourceFile> {
     let mut sessions = std::collections::HashSet::new();
-    for profile in PROFILES {
-        let root = base.join(profile);
+    for root in profiles {
         if let Ok(entries) = std::fs::read_dir(root.join("conversations")) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -202,7 +421,7 @@ pub fn discover() -> Vec<SourceFile> {
         }
     }
     let by_session = sessions.into_iter().filter_map(|key| {
-        projection_paths(&key)
+        projection_paths_in(profiles, &key)
             .into_iter()
             .find(|path| path.is_file())
             .map(|path| SourceFile {
@@ -1873,5 +2092,151 @@ mod tests {
         assert!(records.iter().any(|record| record.text == "while open"));
         drop(writer);
         assert!(!wal_without_sidecars(&temp.path().join("missing.db")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_discovery_covers_gemini_acp_and_t3_providers_deterministically() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let _guard = env_lock();
+        let _env =
+            EnvVarGuard::set_os(&[("HOME", Some(home.as_os_str())), ("ANTIGRAVITY_HOME", None)]);
+        let touch = |rel: &str| {
+            let path = home.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "{}").unwrap();
+            path
+        };
+
+        let expected = [
+            touch(
+                ".gemini/antigravity-acp/brain/s-acp/.system_generated/logs/transcript_full.jsonl",
+            ),
+            touch(
+                ".t3/userdata/providers/antigravity/hash-a/antigravity-acp/brain/s-a/.system_generated/logs/transcript.jsonl",
+            ),
+            touch(
+                ".t3/userdata/providers/antigravity/hash-b/antigravity-acp/brain/s-b/.system_generated/logs/transcript_full.jsonl",
+            ),
+            touch(
+                ".t3/userdata/providers/antigravity/hash-a/antigravity-acp/brain/s-shared/.system_generated/logs/transcript_full.jsonl",
+            ),
+            touch(
+                ".t3/userdata/providers/antigravity/hash-a/antigravity-acp/brain/s-tie/.system_generated/logs/transcript_full.jsonl",
+            ),
+        ];
+        // Lower-ranked projection, lexicographically later T3 provider tie, and non-ACP sibling.
+        let excluded = [
+            touch(".gemini/antigravity/brain/s-shared/.system_generated/logs/overview.txt"),
+            touch(
+                ".t3/userdata/providers/antigravity/hash-b/antigravity-acp/brain/s-tie/.system_generated/logs/transcript_full.jsonl",
+            ),
+            touch(
+                ".t3/userdata/providers/antigravity/hash-a/config/brain/s-ign/.system_generated/logs/transcript_full.jsonl",
+            ),
+        ];
+
+        let paths: Vec<PathBuf> = discover().into_iter().map(|f| f.path).collect();
+        assert_eq!(paths.len(), expected.len(), "paths: {paths:?}");
+        for path in &expected {
+            assert!(paths.contains(path));
+        }
+        for path in &excluded {
+            assert!(!paths.contains(path));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_home_supports_comma_separated_tilde_container_and_direct_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let container = temp.path().join("custom-container");
+        let direct = home.join("direct-acp");
+        let touch = |path: PathBuf| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "{}").unwrap();
+            path
+        };
+
+        let defaults = [
+            touch(home.join(".gemini/antigravity-cli/brain/def/.system_generated/logs/transcript.jsonl")),
+            touch(home.join(".t3/userdata/providers/antigravity/abc/antigravity-acp/brain/t3/.system_generated/logs/transcript_full.jsonl")),
+        ];
+        let expected = [
+            touch(
+                container
+                    .join("antigravity-acp/brain/c/.system_generated/logs/transcript_full.jsonl"),
+            ),
+            touch(direct.join("brain/d/.system_generated/logs/transcript.jsonl")),
+            touch(direct.join("conversations/d-db.db")),
+        ];
+
+        let _guard = env_lock();
+        let configured = format!(
+            " {} , , ~/direct-acp , {} ",
+            container.display(),
+            container.display()
+        );
+        let _env = EnvVarGuard::set(&[
+            ("HOME", Some(home.to_str().unwrap())),
+            ("ANTIGRAVITY_HOME", Some(&configured)),
+        ]);
+
+        assert_eq!(roots(), vec![container, direct]);
+        let paths: Vec<PathBuf> = discover().into_iter().map(|f| f.path).collect();
+        assert_eq!(paths.len(), expected.len(), "paths: {paths:?}");
+        for path in &expected {
+            assert!(paths.contains(path));
+        }
+        for path in &defaults {
+            assert!(!paths.contains(path));
+        }
+        for empty in ["", " , "] {
+            let _empty = EnvVarGuard::set(&[("ANTIGRAVITY_HOME", Some(empty))]);
+            assert!(discover().is_empty() && roots().is_empty());
+        }
+    }
+
+    #[test]
+    fn matches_path_and_t3_detection_cover_acp_and_custom_homes() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom = temp.path().join("custom-store");
+        fs::create_dir_all(&custom).unwrap();
+        let _guard = env_lock();
+        let _env = EnvVarGuard::set_os(&[("ANTIGRAVITY_HOME", Some(custom.as_os_str()))]);
+
+        for path in [
+            "/Users/x/.gemini/antigravity-acp/brain/id/.system_generated/logs/transcript_full.jsonl".into(),
+            "/Users/x/.t3/userdata/providers/antigravity/p/antigravity-acp/brain/id/.system_generated/logs/transcript_full.jsonl".into(),
+            r"C:\Users\x\.t3\userdata\providers\antigravity\p\antigravity-acp\conversations\id.db".into(),
+            custom.join("conversations/sess-1.db").to_string_lossy().into_owned(),
+            custom.join("brain/sess-1/.system_generated/logs/transcript_full.jsonl").to_string_lossy().into_owned(),
+        ] {
+            assert!(matches_path(&path), "should match: {path}");
+        }
+        for path in [
+            custom.join("conversations/sess-1.db-wal").to_string_lossy().into_owned(),
+            custom.join("notes/random.db").to_string_lossy().into_owned(),
+            temp.path().join("other-store/conversations/sess-1.db").to_string_lossy().into_owned(),
+            "/Users/x/antigravity-tmp/other-store/conversations/sess-1.db".into(),
+            "/Users/x/.t3/userdata/providers/antigravity/p/antigravity-acp/brain/id/.system_generated/logs/other.jsonl".into(),
+        ] {
+            assert!(!matches_path(&path), "should not match: {path}");
+        }
+
+        assert!(is_t3_hosted_path(
+            "/Users/x/.t3/userdata/providers/antigravity/p/antigravity-acp/brain/id/.system_generated/logs/transcript_full.jsonl"
+        ));
+        assert!(is_t3_hosted_path(
+            r"C:\Users\x\.t3\userdata\providers\antigravity\p\antigravity-acp\conversations\id.db"
+        ));
+        assert!(!is_t3_hosted_path(
+            "/Users/x/.gemini/antigravity-acp/brain/id/.system_generated/logs/transcript_full.jsonl"
+        ));
+        assert!(!is_t3_hosted_path(
+            "/Users/x/.t3/userdata/providers/antigravity/p/other/file.jsonl"
+        ));
     }
 }

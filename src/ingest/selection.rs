@@ -32,7 +32,7 @@ enum Shape {
     Hermes,
     Jcode,
     Muse,
-    Antigravity,
+    Antigravity(sources::antigravity::RootLayout),
     Bob,
     Zcode,
     Kiro,
@@ -140,10 +140,11 @@ fn roots(options: &IngestOptions) -> Vec<Root> {
         roots.push(Root::new(sources::muse::sessions_root(), Shape::Muse));
     }
     if options.include_antigravity {
-        roots.push(Root::new(
-            sources::antigravity::sessions_root(),
-            Shape::Antigravity,
-        ));
+        roots.extend(
+            sources::antigravity::watch_roots_with_layout()
+                .into_iter()
+                .map(|(root, layout)| Root::new(root, Shape::Antigravity(layout))),
+        );
     }
     if options.include_bob {
         roots.extend(
@@ -311,28 +312,9 @@ fn classify(root: &Root, path: &Path) -> Match {
                 Match::Ignore
             };
         }
-        Shape::Antigravity => {
-            let in_profile = parts.first().is_some_and(|part| {
-                *part == "antigravity-cli"
-                    || *part == "antigravity-ide"
-                    || *part == "antigravity"
-                    || *part == "antigravity-backup"
-            });
-            if !in_profile {
-                None
-            } else if (name.ends_with(".db")
-                && !name.ends_with("-wal.db")
-                && !name.ends_with("-shm.db")
-                && parts.get(1).is_some_and(|part| *part == "conversations"))
-                || ((name == "overview.txt"
-                    || name == "transcript.jsonl"
-                    || name == "transcript_full.jsonl")
-                    && path.to_string_lossy().contains(".system_generated/logs/"))
-            {
-                Some(SourceKind::Antigravity)
-            } else {
-                None
-            }
+        Shape::Antigravity(layout) => {
+            sources::antigravity::is_source_file_in_root(layout, &root.lexical, path)
+                .then_some(SourceKind::Antigravity)
         }
     };
     source.map_or(Match::Ignore, Match::File)
@@ -407,7 +389,7 @@ fn resolve(
             // SQLite commits may touch only a sidecar; route the hint to the database
             // so classification and the stat below see the file that exists.
             let path = match root.shape {
-                Shape::Antigravity => path
+                Shape::Antigravity(_) => path
                     .file_name()
                     .and_then(|name| name.to_str())
                     .and_then(|name| name.strip_suffix("-wal"))
@@ -808,6 +790,7 @@ mod tests {
 
     #[test]
     fn direct_selection_matches_all_source_discovery_shapes() {
+        use sources::antigravity::RootLayout;
         let cases = [
             (Shape::Claude, "project/session.jsonl", SourceKind::Claude),
             (
@@ -861,28 +844,53 @@ mod tests {
                 SourceKind::Kimi,
             ),
             (
-                Shape::Antigravity,
+                Shape::Antigravity(RootLayout::Container),
                 "antigravity-ide/conversations/abc.db",
                 SourceKind::Antigravity,
             ),
             (
-                Shape::Antigravity,
+                Shape::Antigravity(RootLayout::Container),
                 "antigravity-cli/conversations/abc.db",
                 SourceKind::Antigravity,
             ),
             (
-                Shape::Antigravity,
+                Shape::Antigravity(RootLayout::Container),
+                "antigravity-acp/brain/comp/.system_generated/logs/transcript_full.jsonl",
+                SourceKind::Antigravity,
+            ),
+            (
+                Shape::Antigravity(RootLayout::Container),
                 "antigravity-ide/brain/comp/.system_generated/logs/overview.txt",
                 SourceKind::Antigravity,
             ),
             (
-                Shape::Antigravity,
+                Shape::Antigravity(RootLayout::Container),
                 "antigravity-cli/brain/comp/.system_generated/logs/transcript.jsonl",
                 SourceKind::Antigravity,
             ),
             (
-                Shape::Antigravity,
+                Shape::Antigravity(RootLayout::Container),
                 "antigravity-cli/brain/comp/.system_generated/logs/transcript_full.jsonl",
+                SourceKind::Antigravity,
+            ),
+            (
+                Shape::Antigravity(RootLayout::T3Providers),
+                "provider-hash/antigravity-acp/brain/comp/.system_generated/logs/transcript_full.jsonl",
+                SourceKind::Antigravity,
+            ),
+            (
+                Shape::Antigravity(RootLayout::T3Providers),
+                "provider-hash/antigravity-acp/conversations/abc.db",
+                SourceKind::Antigravity,
+            ),
+            (
+                Shape::Antigravity(RootLayout::Configured),
+                "brain/comp/.system_generated/logs/transcript_full.jsonl",
+                SourceKind::Antigravity,
+            ),
+            (
+                Shape::Antigravity(RootLayout::Configured),
+                "conversations/abc.db",
                 SourceKind::Antigravity,
             ),
         ];
@@ -925,6 +933,7 @@ mod tests {
 
     #[test]
     fn selection_ignores_files_outside_discovery_shapes() {
+        use sources::antigravity::RootLayout;
         let cases = [
             (Shape::Claude, "project/deep/session.jsonl"),
             (Shape::Claude, "project/id/subagents/workflow.jsonl"),
@@ -951,6 +960,18 @@ mod tests {
             (Shape::Opencode, "other.db-wal"),
             (Shape::CodexHome, "settings.json"),
             (Shape::PiSettings, "other.json"),
+            (
+                Shape::Antigravity(RootLayout::Container),
+                "brain/comp/.system_generated/logs/transcript_full.jsonl",
+            ),
+            (
+                Shape::Antigravity(RootLayout::T3Providers),
+                "provider-hash/other/brain/comp/.system_generated/logs/transcript_full.jsonl",
+            ),
+            (
+                Shape::Antigravity(RootLayout::Configured),
+                "notes/random.db",
+            ),
         ];
         for (shape, relative) in cases {
             let temp = tempfile::tempdir().unwrap();
@@ -1251,5 +1272,57 @@ mod tests {
         ));
         assert!(state.loaded.is_empty());
         assert!(state.file_keys().unwrap().contains(&nested_key));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_dirty_hints_select_t3_and_direct_configured_roots() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let t3_log = home.join(
+            ".t3/userdata/providers/antigravity/hash-1/antigravity-acp/brain/sess-1/.system_generated/logs/transcript_full.jsonl",
+        );
+        let t3_db = home.join(
+            ".t3/userdata/providers/antigravity/hash-1/antigravity-acp/conversations/sess-2.db",
+        );
+        write(&t3_log);
+        write(&t3_db);
+
+        let _env =
+            EnvVarGuard::set_os(&[("HOME", Some(home.as_os_str())), ("ANTIGRAVITY_HOME", None)]);
+        let mut opts = options();
+        opts.include_antigravity = true;
+        let state = checkpoint(&temp, &IngestState::default());
+        let DirtySelection::Paths { files, databases } = resolve_dirty(
+            &opts,
+            &HashSet::from([t3_log.clone(), t3_db.with_file_name("sess-2.db-wal")]),
+            &state,
+        )
+        .unwrap() else {
+            panic!("expected targeted T3 Antigravity files");
+        };
+        assert!(databases.is_empty());
+        assert_eq!(
+            files.into_iter().map(|f| f.path).collect::<Vec<_>>(),
+            vec![t3_log, t3_db.clone()]
+        );
+
+        let container = temp.path().join("custom");
+        let direct = container.join("antigravity-acp");
+        let db = direct.join("conversations/custom.db");
+        write(&db);
+        let configured = format!("{}/, {}, ~/absent", container.display(), direct.display());
+        let _override = EnvVarGuard::set(&[("ANTIGRAVITY_HOME", Some(&configured))]);
+        let wal = db.canonicalize().unwrap().with_file_name("custom.db-wal");
+        let DirtySelection::Paths { files, .. } =
+            resolve_dirty(&opts, &HashSet::from([wal, t3_db]), &state).unwrap()
+        else {
+            panic!("expected targeted refresh for configured roots");
+        };
+        assert_eq!(
+            files.into_iter().map(|f| f.path).collect::<Vec<_>>(),
+            vec![db]
+        );
     }
 }

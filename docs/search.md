@@ -303,12 +303,21 @@ Plaintext reasoning is excluded by default because it is usually low-value searc
 in with `memex index --include-reasoning`; reasoning records remain BM25-only. Encrypted and
 redacted payloads, along with reasoning signature fields, are always excluded.
 
-Antigravity discovers conversations under `~/.gemini/antigravity-cli`,
-`~/.gemini/antigravity-ide`, and `~/.gemini/antigravity` (override the parent with
-`ANTIGRAVITY_HOME`). It prefers full transcript logs, then transcript logs,
-conversation SQLite databases, and finally overview logs. Encrypted `.pb`
-trajectories are not decrypted. Coverage depends on which projection is available;
-token usage is not yet emitted.
+Antigravity discovers conversations in the `antigravity-cli`, `antigravity-ide`,
+`antigravity`, and `antigravity-acp` profiles under `~/.gemini`, and in the ACP profiles
+that T3 Code keeps under `~/.t3/userdata/providers/antigravity/<provider-hash>/antigravity-acp`.
+`ANTIGRAVITY_HOME` replaces both defaults. It takes a comma-separated list, and each entry
+is either a directory that holds profiles (like `~/.gemini`) or a profile directory itself,
+which holds `brain/` or `conversations/`. A leading `~` expands to the home directory.
+To keep T3 Code sessions while `ANTIGRAVITY_HOME` is set, list each
+`.../<provider-hash>/antigravity-acp` directory as an entry.
+
+For each conversation, Memex indexes one projection: the full transcript log, else the
+transcript log, else the conversation SQLite database, else the overview log. It picks
+across all profiles; an excluded file falls through to the next projection, including
+the same conversation in another profile. If a better projection appears later, Memex
+switches to it on the next refresh. Encrypted `.pb` trajectories are not decrypted, so
+coverage depends on which projection is available; token usage is not yet emitted.
 
 ## Search results
 

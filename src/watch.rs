@@ -168,7 +168,7 @@ pub(crate) fn watch_roots(options: &IngestOptions) -> Vec<PathBuf> {
         roots.push(crate::sources::muse::sessions_root());
     }
     if options.include_antigravity {
-        roots.push(crate::sources::antigravity::sessions_root());
+        roots.extend(crate::sources::antigravity::roots());
     }
     if options.include_bob {
         roots.extend(crate::sources::bob::roots());
@@ -952,6 +952,7 @@ mod tests {
             ("MUSE_HOME", Some("/tmp/memex-watch-test-muse")),
             ("KIRO_SESSIONS_DIR", None),
             ("KIMI_CODE_HOME", None),
+            ("ANTIGRAVITY_HOME", None),
             ("XDG_DATA_HOME", None),
         ]);
 
@@ -975,6 +976,8 @@ mod tests {
             "memex-watch-test-grok",
             "jcode/sessions",
             "muse/sessions",
+            ".gemini",
+            ".t3/userdata/providers/antigravity",
             ".kiro/sessions",
             ".kimi-code/sessions",
         ] {
@@ -1118,6 +1121,50 @@ mod tests {
         };
         let excluder = watch_excluder(&options).unwrap();
         assert_eq!(interesting_event_paths(&event, &excluder).0, vec![database]);
+    }
+
+    #[test]
+    fn antigravity_watch_roots_and_wal_events_cover_t3_and_custom_homes() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let options = test_options();
+        let excluder = watch_excluder(&options).unwrap();
+        let wal_event = |database: &Path| Event {
+            kind: EventKind::Modify(notify::event::ModifyKind::Any),
+            paths: vec![database.with_file_name("session.db-wal")],
+            attrs: Default::default(),
+        };
+
+        // Custom ANTIGRAVITY_HOME roots register for watching and route their WAL events.
+        let custom_a = temp.path().join("store-a");
+        let custom_b = temp.path().join("store-b");
+        std::fs::create_dir_all(&custom_a).unwrap();
+        std::fs::create_dir_all(&custom_b).unwrap();
+        let configured = format!("{}, {}", custom_a.display(), custom_b.display());
+        {
+            let _env = EnvVarGuard::set(&[("ANTIGRAVITY_HOME", Some(&configured))]);
+            let roots = watch_roots(&options);
+            assert!(roots.contains(&custom_a));
+            assert!(roots.contains(&custom_b));
+            let custom_db = custom_a.join("conversations/session.db");
+            assert_eq!(
+                interesting_event_paths(&wal_event(&custom_db), &excluder).0,
+                vec![custom_db]
+            );
+        }
+
+        // Default roots include the T3 Code provider directory and route its WAL events.
+        {
+            let _env = EnvVarGuard::set(&[("ANTIGRAVITY_HOME", None)]);
+            let roots = watch_roots(&options);
+            let t3_root = crate::sources::common::home().join(".t3/userdata/providers/antigravity");
+            assert!(roots.contains(&t3_root));
+            let t3_db = t3_root.join("hash-1/antigravity-acp/conversations/session.db");
+            assert_eq!(
+                interesting_event_paths(&wal_event(&t3_db), &excluder).0,
+                vec![t3_db]
+            );
+        }
     }
 
     #[test]

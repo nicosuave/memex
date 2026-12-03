@@ -82,6 +82,25 @@ pub fn resume_template(config: &UserConfig, source: SourceKind, remote: bool) ->
     configured.or_else(|| default_resume_template(source.label(), remote))
 }
 
+/// The configured template for a specific session, falling back to built-in defaults
+/// when the session can be resumed through a CLI. T3 Code-hosted Antigravity ACP
+/// stores live in T3's private provider directory and resume inside T3 rather than
+/// through `agy --conversation`, unless `antigravity_resume_cmd` is configured.
+pub fn resume_template_for_session(
+    config: &UserConfig,
+    source: SourceKind,
+    source_path: &str,
+    remote: bool,
+) -> Option<String> {
+    if source == SourceKind::Antigravity
+        && config.antigravity_resume_cmd.is_none()
+        && crate::sources::antigravity::is_t3_hosted_path(source_path)
+    {
+        return None;
+    }
+    resume_template(config, source, remote)
+}
+
 pub fn default_resume_template(cmd: &str, remote: bool) -> Option<String> {
     match cmd {
         "claude" if remote || find_in_path("claude").is_some() => Some(
@@ -467,6 +486,38 @@ mod tests {
         assert_eq!(
             default_resume_template("antigravity", true).as_deref(),
             Some("cd -- {cwd_shell} && agy --conversation {session_id}")
+        );
+    }
+
+    #[test]
+    fn t3_hosted_antigravity_acp_omits_default_cli_resume_unless_overridden() {
+        let t3_path = "/Users/x/.t3/userdata/providers/antigravity/provider-a/antigravity-acp/brain/id/.system_generated/logs/transcript_full.jsonl";
+        let standalone_acp = "/Users/x/.gemini/antigravity-acp/brain/id/.system_generated/logs/transcript_full.jsonl";
+
+        let default_config = UserConfig::default();
+        assert_eq!(
+            resume_template_for_session(&default_config, SourceKind::Antigravity, t3_path, true),
+            None
+        );
+        assert_eq!(
+            resume_template_for_session(
+                &default_config,
+                SourceKind::Antigravity,
+                standalone_acp,
+                true
+            )
+            .as_deref(),
+            Some("cd -- {cwd_shell} && agy --conversation {session_id}")
+        );
+
+        let custom_config = UserConfig {
+            antigravity_resume_cmd: Some("custom-agy --id {session_id}".to_string()),
+            ..UserConfig::default()
+        };
+        assert_eq!(
+            resume_template_for_session(&custom_config, SourceKind::Antigravity, t3_path, true)
+                .as_deref(),
+            Some("custom-agy --id {session_id}")
         );
     }
 }

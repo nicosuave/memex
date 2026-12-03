@@ -5881,7 +5881,8 @@ pub(crate) fn session_resume_command(
     row: &crate::analytics::SessionDetailRow,
     claude_sources: &[PathBuf],
 ) -> Option<(String, String)> {
-    let template = crate::resume::resume_template(config, row.source, false)?;
+    let template =
+        crate::resume::resume_template_for_session(config, row.source, &row.source_path, false)?;
     let source_dir = source_dir_of(&row.source_path);
     // Transcript stores are never workspaces: falling back into one makes the
     // resumed CLI ask the user to trust an agent's internal state directory.

@@ -410,24 +410,7 @@ fn search_reuses_cli_fusion_projection_and_observes_new_generations() {
     let indexed = Command::new(env!("CARGO_BIN_EXE_memex"))
         .args(["--no-update-check", "index", "--source"])
         .arg(root.path().join("source"))
-        .args([
-            "--no-codex",
-            "--no-opencode",
-            "--no-cursor",
-            "--no-pi",
-            "--no-omp",
-            "--no-openclaw",
-            "--no-copilot",
-            "--no-grok",
-            "--no-jcode",
-            "--no-muse",
-            "--no-kiro",
-            "--no-kilocode",
-            "--no-kimi",
-            "--no-goose",
-            "--no-embeddings",
-            "--root",
-        ])
+        .args(["--only-source", "claude", "--no-embeddings", "--root"])
         .arg(root.path())
         .output()
         .unwrap();
