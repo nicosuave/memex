@@ -310,6 +310,8 @@ enum Commands {
     },
     /// Find recorded commit commands and preceding prompts for a commit or file lines
     Why(why::WhyArgs),
+    /// Query a committed local transcript index with DuckDB SQL
+    Sql(crate::sql::Args),
     /// Index local agent history, or maintain the index
     #[command(
         args_conflicts_with_subcommands = true,
@@ -354,6 +356,8 @@ EXAMPLES:
         #[command(flatten)]
         index: IndexArgs,
     },
+    #[command(hide = true)]
+    IndexTrigrams { root: Option<PathBuf>, threads: u16 },
     /// Merge segments below 5% of the corpus, excluding the three largest
     #[command(hide = true)]
     IndexCompact {
@@ -1519,6 +1523,7 @@ pub fn run() -> Result<()> {
     match command {
         Commands::BrowserHistory { command } => browser_history::run(command)?,
         Commands::Why(args) => why::run(args)?,
+        Commands::Sql(args) => crate::sql::run(args)?,
         Commands::Index {
             action: _,
             index,
@@ -1551,6 +1556,11 @@ pub fn run() -> Result<()> {
         }
         Commands::Reindex { index } => {
             run_index_args(&index, true)?;
+        }
+        Commands::IndexTrigrams { root, threads } => {
+            let paths = Paths::new(root)?;
+            let (built, total) = crate::sql_index::build_trigrams(&paths, usize::from(threads))?;
+            println!("Built trigram indexes for {built} of {total} committed segments.");
         }
         Commands::IndexCompact { root } => {
             run_index_compact(root)?;
@@ -8694,6 +8704,7 @@ fn command_reports_updates(command: &Commands) -> bool {
     !matches!(
         command,
         Commands::BrowserHistory { .. }
+            | Commands::Sql(_)
             | Commands::Tui { .. }
             | Commands::Update { .. }
             | Commands::Skill { .. }

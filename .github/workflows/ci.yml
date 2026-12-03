@@ -66,6 +66,29 @@ jobs:
       - name: Test indexing, search, transcript reads, and rebuild
         run: mbx test --locked --test claude_profiles_cli core_indexes_searches_reads_and_rebuilds_from_native_paths
 
+      - name: Test SQL and trigram indexing with DuckDB
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $digests = @{
+            '2.0.0' = '2b83169128239de5f45fe21de80f99bf436e53aa4bb24020dd951a1ba8d4b95f'
+            '2.0.1' = 'd51f23831423b82418ee1d5bae324484f9fbe4a2c2424fa5b6be3392453c62ce'
+          }
+          $libraries = foreach ($version in @('2.0.0', '2.0.1')) {
+            $directory = Join-Path $env:RUNNER_TEMP "memex-duckdb-$version"
+            New-Item -ItemType Directory -Path $directory | Out-Null
+            $archive = Join-Path $directory 'shared-libs.tar.gz'
+            curl.exe --fail --silent --show-error --location --retry 3 `
+              "https://github.com/duckdb/duckdb/releases/download/v$version/duckdb-shared-libs-windows-amd64.tar.gz" `
+              --output "$archive"
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $digests[$version]) {
+              throw "DuckDB $version archive checksum mismatch"
+            }
+            tar.exe -xzf "$archive" -C "$directory"
+            Join-Path $directory 'duckdb.dll'
+          }
+          $env:MEMEX_SQL_TEST_LIBRARIES = $libraries -join [IO.Path]::PathSeparator
+          mbx test --locked --test sql_cli
+
       - name: Test daemon watches and locks
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -155,6 +178,27 @@ jobs:
       - name: Build
         run: mbx build --verbose
 
+      - name: Fetch DuckDB libraries for SQL regression tests
+        run: |
+          set -euo pipefail
+          duckdb_dir=$(mktemp -d "$RUNNER_TEMP/memex-duckdb.XXXXXX")
+          for item in \
+            '2.0.0 993ad89e7dfca66cd6da994c2cad090c2fc160ddf9f550498a098ab4bb13cfb1' \
+            '2.0.1 e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e'
+          do
+            read -r version digest <<< "$item"
+            destination="$duckdb_dir/$version"
+            mkdir "$destination"
+            archive="$destination/shared-libs.tar.gz"
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://github.com/duckdb/duckdb/releases/download/v$version/duckdb-shared-libs-linux-amd64.tar.gz" \
+              --output "$archive"
+            sha256sum --check <<< "$digest  $archive"
+            tar -xzf "$archive" -C "$destination"
+            test -f "$destination/libduckdb.so"
+          done
+          echo "MEMEX_SQL_TEST_LIBRARIES=$duckdb_dir/2.0.0/libduckdb.so:$duckdb_dir/2.0.1/libduckdb.so" >> "$GITHUB_ENV"
+
       - name: Run unit, integration, and lexical relevance regression tests
         timeout-minutes: 10
         run: mbx test --verbose -- --test-threads=1
@@ -167,9 +211,8 @@ jobs:
         timeout-minutes: 10
         run: mbx bench --bench index --profile dev -- --test
 
-  # homebrew/core autobumps memex from release tags. Build this checkout with the
-  # live core formula so a change that breaks its recipe (system ONNX Runtime and
-  # SQLite, no network during the build) fails here instead of in the bump PR.
+  # Build this checkout with the live core formula and the DuckDB dependency
+  # change prepared for the next Homebrew release update.
   homebrew-core:
     strategy:
       fail-fast: false
@@ -204,7 +247,13 @@ jobs:
 
           brew tap-new --no-git local/memex
           formula="$(brew --repo local/memex)/Formula/memex.rb"
-          curl -fsSL https://raw.githubusercontent.com/Homebrew/homebrew-core/HEAD/Formula/m/memex.rb -o "$formula"
+          formula_stage=$(mktemp -d "$RUNNER_TEMP/memex-formula.XXXXXX")
+          formula_patch="$GITHUB_WORKSPACE/packaging/homebrew/memex-duckdb.patch"
+          curl -fsSL https://raw.githubusercontent.com/Homebrew/homebrew-core/HEAD/Formula/m/memex.rb -o "$formula_stage/memex.rb"
+          if ! git -C "$formula_stage" apply -p3 --reverse --check "$formula_patch" 2>/dev/null; then
+            git -C "$formula_stage" apply -p3 "$formula_patch"
+          fi
+          cp "$formula_stage/memex.rb" "$formula"
           # Swap the release tarball for this checkout and drop the bottles so
           # everything else in the recipe runs exactly as core defines it.
           SOURCE_ARCHIVE="$source_archive" VERSION="$version" SHA="$sha" perl -0pi -e '

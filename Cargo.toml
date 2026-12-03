@@ -14,7 +14,7 @@ ort-download-binaries = ["fastembed/ort-download-binaries-native-tls"]
 # Loads ONNX Runtime on first use from ORT_DYLIB_PATH, else the build-time MEMEX_ORT_DYLIB_PATH.
 ort-load-dynamic = ["fastembed/ort-load-dynamic", "ort/load-dynamic"]
 profiling = []
-cuda = ["ort/cuda", "dep:libloading"]
+cuda = ["ort/cuda"]
 
 [dependencies]
 anyhow = "1.0"
@@ -62,7 +62,7 @@ crossterm = { version = "0.29", features = ["osc52"] }
 tui-markdown = { version = "0.3.9", default-features = false }
 tempfile = "3"
 libc = "0.2"
-libloading = { version = "0.8", optional = true }
+libloading = "0.8"
 tiny_http = "0.12"
 base64 = "0.22"
 getrandom = "0.3"

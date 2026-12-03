@@ -49,6 +49,9 @@ Search defaults to conversations and JSONL output. Embeddings, plaintext reasoni
 and token tracking are off by default. Searches refresh stale indexes automatically;
 for background indexing, run `memex daemon enable --continuous`.
 
+Use [`memex sql`](docs/sql.md) to query the committed local index with DuckDB,
+including joins, aggregations, and full-text search within SQL.
+
 ## Engine support
 
 Support varies by capability. **History** means indexing, searching, and reading

@@ -31,6 +31,9 @@ pub mod rex;
 mod search;
 pub mod session_meta;
 pub mod sources;
+mod sql;
+#[doc(hidden)]
+pub mod sql_index;
 pub mod state;
 mod text_window;
 pub mod transfer;
