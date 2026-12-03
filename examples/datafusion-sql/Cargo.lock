@@ -4063,7 +4063,6 @@ dependencies = [
  "shlex",
  "signal-hook",
  "simd-json",
- "sqlparser",
  "subtle",
  "tantivy",
  "tempfile",

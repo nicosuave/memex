@@ -185,6 +185,36 @@ fn trigram_pushdown_preserves_exact_sql_and_handles_index_changes() {
         compare(
             path,
             &runtime,
+            r#"SELECT COUNT(*) FILTER(WHERE lower(text) LIKE '%orchid%') AS "it's matched",
+                COUNT(*) FILTER(WHERE contains(text, 'doesn''t match')) AS misses
+                FROM MEMEX.EVENTS"#,
+            json!([{"it's matched":3,"misses":0}]),
+        );
+        compare(
+            path,
+            &runtime,
+            "select count(*) as events, count(*) filter (where contains(lower(text), 'orchid')) as hits
+             from memex.events where project = 'alpha'",
+            json!([{"events":2,"hits":1}]),
+        );
+        let aggregate_plan = success(
+            command(path, &runtime)
+                .arg(format!("  ExPlAiN ANALYZE {aggregate}"))
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            aggregate_plan.to_string().contains("4 rows"),
+            "{aggregate_plan}"
+        );
+        let multi = command(path, &runtime)
+            .arg(format!("{aggregate}; select 1"))
+            .output()
+            .unwrap();
+        assert!(!multi.status.success());
+        compare(
+            path,
+            &runtime,
             "select event_id from memex.events where text like '%orchid%' order by event_id",
             json!([{"event_id":"call-a"},{"event_id":"reply-a"}]),
         );

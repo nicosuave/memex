@@ -1,18 +1,14 @@
 //! Enables substring pushdown for independent scalar counts in a flat SELECT.
-use super::{literal_like, substring_grams};
-use sqlparser::ast::{
+use datafusion::sql::sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, Query, SelectItem,
     SetExpr, Statement, TableFactor, Value,
 };
-use sqlparser::dialect::{Dialect, DuckDbDialect, GenericDialect};
-use sqlparser::parser::Parser;
+use datafusion::sql::sqlparser::dialect::GenericDialect;
+use datafusion::sql::sqlparser::parser::Parser;
+use memex::sql_index::{literal_like, substring_grams};
 
-pub fn push_substring_counts(sql: &str, duckdb: bool) -> Option<String> {
-    let dialect: &dyn Dialect = if duckdb {
-        &DuckDbDialect
-    } else {
-        &GenericDialect
-    };
+pub(super) fn push_substring_counts(sql: &str) -> Option<String> {
+    let dialect = &GenericDialect;
     let mut statements = Parser::parse_sql(dialect, sql).ok()?;
     let [statement] = statements.as_mut_slice() else {
         return None;

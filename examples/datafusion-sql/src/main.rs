@@ -1,3 +1,4 @@
+mod rewrite;
 mod table;
 
 use anyhow::{Context, Result, ensure};
@@ -9,7 +10,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::TryStreamExt;
 use memex::config::Paths;
 use memex::index::SearchIndex;
-use memex::sql_index::{Snapshot, push_substring_counts};
+use memex::sql_index::Snapshot;
 use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -84,7 +85,7 @@ async fn query(
     out: impl Write,
 ) -> Result<()> {
     let rewritten = (pushdown && snapshot.has_trigrams())
-        .then(|| push_substring_counts(sql, false))
+        .then(|| rewrite::push_substring_counts(sql))
         .flatten();
     let sql = rewritten.as_deref().unwrap_or(sql);
     let context = SessionContext::new_with_config(

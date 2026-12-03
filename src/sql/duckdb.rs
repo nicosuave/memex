@@ -175,6 +175,7 @@ api! {
     fn data_chunk_get_vector(Handle, u64, *mut Handle, *mut Handle);
     fn vector_set_size(Handle, u64, *mut Handle);
     fn vector_get_value(Handle, u64, *mut Handle, *mut Handle);
+    fn value_create_varchar(Handle, *const Str, *mut Handle, *mut Handle);
     fn vector_get_data_mutable(Handle, *mut *mut c_void, *mut Handle);
     fn vector_flat_get_validity_mutable(Handle, *mut *mut u64, *mut Handle);
     fn vector_get_arena(Handle, *mut Handle, *mut Handle);

@@ -1,9 +1,10 @@
 mod duckdb;
+mod rewrite;
 mod scan;
 
 use crate::config::Paths;
 use crate::index::SearchIndex;
-use crate::sql_index::{Snapshot, push_substring_counts};
+use crate::sql_index::Snapshot;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use duckdb::{Handle, Owned, Str, api, call};
@@ -76,13 +77,10 @@ pub(crate) fn run(args: Args) -> Result<()> {
     if !args.no_pushdown {
         snapshot = snapshot.with_trigrams(&paths);
     }
-    let rewritten = snapshot
-        .has_trigrams()
-        .then(|| push_substring_counts(&sql, true))
-        .flatten();
+    let trigrams = snapshot.has_trigrams();
     let binding = scan::Binding::new(snapshot, threads);
     let connection = Connection::new(&binding, !args.no_pushdown)?;
-    let result = connection.execute(rewritten.as_deref().unwrap_or(&sql), true)?;
+    let result = connection.execute_user(&sql, trigrams)?;
     let mut out = BufWriter::new(io::stdout().lock());
     write_rows(&result, args.format, &mut out)?;
     out.flush()?;
@@ -126,12 +124,28 @@ impl Connection {
     }
 
     fn configure(&self, sql: &str) -> Result<()> {
-        let result = self.execute(sql, false)?;
+        let statement = self.parse_statement(sql)?;
+        let result = self.execute_statement(&statement, &[])?;
         let mut rows = 0;
         call!(result_drain(result.raw(), &mut rows))
     }
 
-    fn execute(&self, sql: &str, user: bool) -> Result<Owned> {
+    fn execute_user(&self, sql: &str, trigrams: bool) -> Result<Owned> {
+        let statement = self.parse_statement(sql)?;
+        let mut kind = 0;
+        call!(sql_statement_get_type(statement.raw(), &mut kind))?;
+        ensure!(
+            matches!(kind, duckdb::SELECT | duckdb::EXPLAIN),
+            "memex sql accepts SELECT and EXPLAIN statements"
+        );
+        if trigrams && let Some(rewritten) = rewrite::push_substring_counts(self, sql) {
+            let rewritten = self.parse_statement(&rewritten)?;
+            return self.execute_statement(&rewritten, &[]);
+        }
+        self.execute_statement(&statement, &[])
+    }
+
+    fn parse_statement(&self, sql: &str) -> Result<Owned> {
         let sql = CString::new(sql).context("SQL contains a NUL byte")?;
         let mut statements = Owned::new(api().statement_iterator_destroy);
         duckdb::parse(self.connection.raw(), &sql, &mut statements)?;
@@ -141,24 +155,49 @@ impl Connection {
         let mut extra = Owned::new(api().sql_statement_destroy);
         call!(statement_iterator_next(statements.raw(), extra.slot()))?;
         ensure!(extra.raw().is_null(), "pass one SQL statement");
-        if user {
-            let mut kind = 0;
-            call!(sql_statement_get_type(statement.raw(), &mut kind))?;
-            ensure!(
-                matches!(kind, duckdb::SELECT | duckdb::EXPLAIN),
-                "memex sql accepts SELECT and EXPLAIN statements"
-            );
-        }
+        Ok(statement)
+    }
+
+    fn execute_statement(&self, statement: &Owned, parameters: &[Handle]) -> Result<Owned> {
         let mut result = Owned::new(api().result_destroy);
         call!(statement_execute(
             self.connection.raw(),
             statement.raw(),
             ptr::null(),
-            ptr::null(),
-            0,
+            if parameters.is_empty() {
+                ptr::null()
+            } else {
+                parameters.as_ptr()
+            },
+            parameters.len() as u64,
             result.slot()
         ))?;
         Ok(result)
+    }
+
+    fn scalar_text(&self, sql: &str, input: &str) -> Result<String> {
+        let mut factory = ptr::null_mut();
+        call!(connection_get_factory(self.connection.raw(), &mut factory))?;
+        let mut parameter = Owned::new(api().value_destroy);
+        call!(value_create_varchar(
+            factory,
+            &Str::new(input),
+            parameter.slot()
+        ))?;
+        let statement = self.parse_statement(sql)?;
+        let result = self.execute_statement(&statement, &[parameter.raw()])?;
+        let mut chunk = Owned::new(api().data_chunk_destroy);
+        call!(result_fetch_chunk(result.raw(), chunk.slot()))?;
+        ensure!(!chunk.raw().is_null(), "missing DuckDB scalar result");
+        let mut rows = 0;
+        call!(data_chunk_get_size(chunk.raw(), &mut rows))?;
+        ensure!(rows == 1, "expected a single DuckDB scalar result");
+        let mut vector = ptr::null_mut();
+        call!(data_chunk_get_vector(chunk.raw(), 0, &mut vector))?;
+        let Value::String(text) = cell(vector, 0, duckdb::VARCHAR)? else {
+            anyhow::bail!("expected a DuckDB text result");
+        };
+        Ok(text)
     }
 }
 
