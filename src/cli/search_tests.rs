@@ -14,7 +14,7 @@ fn request(
         cwd: None,
         project: Some("museum".into()),
         tags: Vec::new(),
-        role: None,
+        roles: Vec::new(),
         tool: None,
         session: None,
         source: Some(SourceFilter::Codex),

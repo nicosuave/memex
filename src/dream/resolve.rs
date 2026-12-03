@@ -243,7 +243,7 @@ impl EvidenceSource for LiveEvidence<'_> {
                     .search(&QueryOptions {
                         query: query.to_string(),
                         project: None,
-                        role: None,
+                        roles: Vec::new(),
                         tool: None,
                         session_id: session_id.map(str::to_string),
                         session_scope: None,
@@ -258,6 +258,7 @@ impl EvidenceSource for LiveEvidence<'_> {
         let spec = SearchSpec {
             query: query.to_string(),
             project: None,
+            roles: Vec::new(),
             role: None,
             tool: None,
             session_id: session_id.map(str::to_string),

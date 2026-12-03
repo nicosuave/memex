@@ -481,7 +481,7 @@ fn activity_matching_session_scopes(
         .session_scopes_matching_query(&QueryOptions {
             query: params.query.clone(),
             project: params.project.clone(),
-            role: None,
+            roles: Vec::new(),
             tool: None,
             session_id: None,
             session_scope: None,
@@ -1601,6 +1601,7 @@ fn search_payload(paths: &Paths, params: &SearchRequest) -> Result<SearchPayload
             &crate::machine::SearchSpec {
                 query: params.query.clone(),
                 project: params.project.clone(),
+                roles: Vec::new(),
                 role: None,
                 tool: None,
                 session_id: None,
@@ -1667,7 +1668,7 @@ fn search_payload(paths: &Paths, params: &SearchRequest) -> Result<SearchPayload
     let query_options = |limit| QueryOptions {
         query: params.query.clone(),
         project: params.project.clone().filter(|_| catalog_scope.is_none()),
-        role: None,
+        roles: Vec::new(),
         tool: None,
         session_id: None,
         session_scope: catalog_scope.clone(),

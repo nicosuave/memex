@@ -1028,7 +1028,7 @@ pub(crate) mod tests {
                 .search(&QueryOptions {
                     query: sentinel.to_string(),
                     project: None,
-                    role: None,
+                    roles: Vec::new(),
                     tool: None,
                     session_id: None,
                     session_scope: None,

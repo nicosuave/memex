@@ -422,7 +422,8 @@ envelope. Its identifiers remain searchable through the `event_id` field.
 ## Common filters
 
 - `--project <name>`
-- `--role <user|assistant|tool_use|tool_result>`
+- `--role <user|assistant|tool_use|tool_result>`, repeatable or comma-separated:
+  `--role user,assistant` matches either role
 - `--tool <tool_name>`
 - `--session <session_id>`
 - `--source claude|codex|cursor|opencode|pi|omp|openclaw|copilot|grok|hermes|jcode|muse|antigravity|bob|zcode|kilocode|kimi|goose`

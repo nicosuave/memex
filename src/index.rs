@@ -234,7 +234,8 @@ pub(crate) struct IndexRevision {
 pub struct QueryOptions {
     pub query: String,
     pub project: Option<String>,
-    pub role: Option<String>,
+    /// Roles a record may carry to match; empty matches every role.
+    pub roles: Vec<String>,
     pub tool: Option<String>,
     pub session_id: Option<String>,
     /// Exact session identities allowed by an external scope such as `--cwd`.
@@ -1433,10 +1434,8 @@ impl SearchIndex {
                 searcher.search(query, &collector)
             }
         };
-        let passage_pool = if options
-            .role
-            .as_deref()
-            .is_none_or(|role| role == "tool_result")
+        let passage_pool = if (options.roles.is_empty()
+            || options.roles.iter().any(|role| role == "tool_result"))
             && !options.query.trim().is_empty()
         {
             passage::CANDIDATES
@@ -3040,7 +3039,7 @@ fn build_relevance_queries(
 ) -> Result<RelevanceQueries> {
     use tantivy::query_grammar::{Delimiter, UserInputAst, UserInputLeaf};
     let base = build_query(fields, options, index)?;
-    if options.query.trim().is_empty() || options.role.is_some() || options.tool.is_some() {
+    if options.query.trim().is_empty() || !options.roles.is_empty() || options.tool.is_some() {
         return Ok(RelevanceQueries {
             fallback: base,
             phrase: None,
@@ -3245,12 +3244,21 @@ fn filtered_text_query(
         ));
     }
 
-    if let Some(role) = &options.role {
-        let term = Term::from_field_text(fields.role, role);
-        clauses.push((
-            Occur::Must,
-            Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-        ));
+    if !options.roles.is_empty() {
+        let role_terms = options
+            .roles
+            .iter()
+            .map(|role| {
+                (
+                    Occur::Should,
+                    Box::new(TermQuery::new(
+                        Term::from_field_text(fields.role, role),
+                        IndexRecordOption::Basic,
+                    )) as Box<dyn Query>,
+                )
+            })
+            .collect::<Vec<_>>();
+        clauses.push((Occur::Must, Box::new(BooleanQuery::new(role_terms))));
     }
 
     if let Some(tool) = &options.tool {
@@ -4077,7 +4085,7 @@ mod tests {
         let options = QueryOptions {
             query: "needle".to_string(),
             project: Some("memex".to_string()),
-            role: None,
+            roles: Vec::new(),
             tool: None,
             session_id: None,
             session_scope: None,
@@ -4257,7 +4265,7 @@ mod tests {
                         .search(&QueryOptions {
                             query: query.into(),
                             project: None,
-                            role: None,
+                            roles: Vec::new(),
                             tool: None,
                             session_id: None,
                             session_scope: Some(scopes.clone()),
@@ -4287,6 +4295,62 @@ mod tests {
     }
 
     #[test]
+    fn role_filter_keeps_every_role_it_was_given() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let index = SearchIndex::open_or_create(tmp.path()).expect("index");
+        let mut writer = index.writer().expect("writer");
+        for (doc_id, role) in [
+            (1, "user"),
+            (2, "assistant"),
+            (3, "tool_use"),
+            (4, "tool_result"),
+        ] {
+            let mut record = test_record(doc_id, "shared needle");
+            record.role = role.to_string();
+            index.add_record(&mut writer, &record).expect("record");
+        }
+        writer.commit().expect("commit");
+
+        let options = QueryOptions {
+            query: "shared needle".to_string(),
+            project: None,
+            roles: vec!["user".to_string(), "assistant".to_string()],
+            tool: None,
+            session_id: None,
+            session_scope: None,
+            source: None,
+            since: None,
+            until: None,
+            limit: 10,
+        };
+        let mut roles = index
+            .search(&options)
+            .expect("search")
+            .into_iter()
+            .map(|(_, record)| record.role)
+            .collect::<Vec<_>>();
+        roles.sort();
+        assert_eq!(roles, vec!["assistant".to_string(), "user".to_string()]);
+
+        let one = index
+            .search(&QueryOptions {
+                roles: vec!["tool_result".to_string()],
+                ..options.clone()
+            })
+            .expect("one role");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].1.role, "tool_result");
+
+        let every = index
+            .search(&QueryOptions {
+                roles: Vec::new(),
+                ..options
+            })
+            .expect("every role");
+        assert_eq!(every.len(), 4);
+    }
+
+    #[test]
     fn session_scope_filters_exact_source_session_and_path() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let index = SearchIndex::open_or_create(tmp.path()).expect("index");
@@ -4304,7 +4368,7 @@ mod tests {
         let options = QueryOptions {
             query: "shared needle".to_string(),
             project: None,
-            role: None,
+            roles: Vec::new(),
             tool: None,
             session_id: None,
             session_scope: Some(vec![SessionScopeKey {
@@ -4357,7 +4421,7 @@ mod tests {
             // Semantic prefilters must ignore lexical text and the result limit.
             query: "no lexical matches".to_string(),
             project: Some("memex".to_string()),
-            role: None,
+            roles: Vec::new(),
             tool: None,
             session_id: None,
             session_scope: None,
@@ -4461,7 +4525,7 @@ mod tests {
             let options = QueryOptions {
                 query: "shared needle".to_string(),
                 project: None,
-                role: None,
+                roles: Vec::new(),
                 tool: None,
                 session_id: None,
                 session_scope: None,
@@ -5014,7 +5078,7 @@ mod tests {
             let options = QueryOptions {
                 query: query.into(),
                 project: None,
-                role: None,
+                roles: Vec::new(),
                 tool: None,
                 session_id: None,
                 session_scope: None,
@@ -5079,7 +5143,7 @@ mod tests {
         let mut options = QueryOptions {
             query: "ssh-keygen ed25519".into(),
             project: None,
-            role: None,
+            roles: Vec::new(),
             tool: None,
             session_id: None,
             session_scope: None,
@@ -5094,7 +5158,7 @@ mod tests {
         let all = index.search(&options).unwrap();
         assert_eq!((all[0].1.doc_id, all[0].0), (1, first.0));
         assert!(all.iter().skip(1).all(|r| r.0 < first.0));
-        options.role = Some("tool_use".into());
+        options.roles = vec!["tool_use".into()];
         assert_eq!(index.search(&options).unwrap()[0].1.doc_id, 3);
     }
 
@@ -5131,7 +5195,7 @@ mod tests {
         let mut options = QueryOptions {
             query: query.into(),
             project: Some("memex".into()),
-            role: None,
+            roles: Vec::new(),
             tool: None,
             session_id: None,
             session_scope: None,
@@ -5187,9 +5251,9 @@ mod tests {
             "no-phrase queries must keep BM25 scores for recency and min-score"
         );
         options.query = query.into();
-        options.role = Some("tool_result".into());
+        options.roles = vec!["tool_result".into()];
         assert_eq!(index.search(&options).unwrap()[0].1.doc_id, 4);
-        options.role = None;
+        options.roles = Vec::new();
         options.tool = Some("Bash".into());
         assert_eq!(index.search(&options).unwrap()[0].1.doc_id, 4);
         options.tool = None;
@@ -5230,7 +5294,7 @@ mod tests {
         let mut options = QueryOptions {
             query: "museum amber moth".into(),
             project: None,
-            role: None,
+            roles: Vec::new(),
             tool: None,
             session_id: None,
             session_scope: None,
@@ -5247,7 +5311,7 @@ mod tests {
         options.query = "\"amber moth\"".into();
         assert_eq!(index.search(&options).unwrap().len(), 1);
         options.query = "museum".into();
-        options.role = Some("assistant".into());
+        options.roles = vec!["assistant".into()];
         assert!(index.search(&options).unwrap().is_empty());
     }
 
@@ -5276,7 +5340,7 @@ mod tests {
         let options = QueryOptions {
             query: "did we ever figure out quillmark".into(),
             project: None,
-            role: None,
+            roles: Vec::new(),
             tool: None,
             session_id: None,
             session_scope: None,
@@ -5307,7 +5371,7 @@ mod tests {
         let mut options = QueryOptions {
             query: "beacon".into(),
             project: None,
-            role: None,
+            roles: Vec::new(),
             tool: None,
             session_id: None,
             session_scope: None,
@@ -5370,7 +5434,7 @@ mod tests {
             .search(&QueryOptions {
                 query: "beacon".into(),
                 project: None,
-                role: None,
+                roles: Vec::new(),
                 tool: None,
                 session_id: None,
                 session_scope: None,
@@ -5399,7 +5463,7 @@ mod tests {
         let mut options = QueryOptions {
             query: "AURORA17".into(),
             project: None,
-            role: None,
+            roles: Vec::new(),
             tool: None,
             session_id: None,
             session_scope: None,
@@ -5412,7 +5476,7 @@ mod tests {
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].1.doc_id, 1);
         assert!(hits[0].0 > hits[1].0);
-        options.role = Some("tool_result".into());
+        options.roles = vec!["tool_result".into()];
         let hits = index.search(&options).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].1.doc_id, 3);
@@ -5491,7 +5555,7 @@ mod tests {
             .search(&QueryOptions {
                 query: query.to_string(),
                 project: None,
-                role: None,
+                roles: Vec::new(),
                 tool: None,
                 session_id: None,
                 session_scope: None,
@@ -5585,7 +5649,7 @@ mod tests {
                     .search(&QueryOptions {
                         query: format!("unique{doc_id}"),
                         project: None,
-                        role: None,
+                        roles: Vec::new(),
                         tool: None,
                         session_id: None,
                         session_scope: None,
@@ -5624,7 +5688,7 @@ mod tests {
                 .search(&QueryOptions {
                     query: "preserved".to_string(),
                     project: None,
-                    role: None,
+                    roles: Vec::new(),
                     tool: None,
                     session_id: None,
                     session_scope: None,
@@ -5863,7 +5927,7 @@ mod tests {
             .search(&QueryOptions {
                 query: "needle".to_string(),
                 project: None,
-                role: None,
+                roles: Vec::new(),
                 tool: None,
                 session_id: None,
                 session_scope: None,

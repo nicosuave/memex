@@ -79,7 +79,7 @@ pub fn query() -> QueryOptions {
     QueryOptions {
         query: "migration".to_owned(),
         project: None,
-        role: None,
+        roles: Vec::new(),
         tool: None,
         session_id: None,
         session_scope: None,

@@ -240,7 +240,7 @@ fn search(
             cwd: case.cwd.as_ref().map(Into::into),
             project: filters.project.clone(),
             tags: Vec::new(),
-            role: filters.role.clone(),
+            roles: filters.role.clone().into_iter().collect(),
             tool: None,
             session: filters.session.clone(),
             source: filters.source,

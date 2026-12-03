@@ -201,9 +201,11 @@ exec sh -c "$remote_command --root \"$MEMEX_TEST_REMOTE_ROOT\""
     assert_eq!(control_dir.permissions().mode() & 0o777, 0o700);
 }
 
-/// Peers answered by a fake `ssh` that logs each call as `<host> <requested limit>`.
-/// `fail-host` is unreachable, `capped-host` holds 150 candidates, and every other host
-/// holds 40. Each peer's candidates belong to one conversation.
+/// Peers answered by a fake `ssh` that logs each call as `<host> <requested limit>` and
+/// each raw RPC request on its own line. `fail-host` is unreachable, `capped-host` holds
+/// 150 candidates, and every other host holds 40. Each peer's candidates belong to one
+/// conversation, and every candidate is a user record whatever role was asked for, as a
+/// peer older than role filters would answer.
 struct FakePeers {
     temp: tempfile::TempDir,
 }
@@ -242,6 +244,7 @@ ssh = "partial-c-host"
 while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
 target="$2"
 request=$(cat)
+printf '%s\n' "$request" >> "$MEMEX_TEST_SSH_REQUESTS"
 limit=$(printf '%s' "$request" | sed -n 's/.*"limit":\([0-9]*\).*/\1/p')
 printf '%s %s\n' "$target" "$limit" >> "$MEMEX_TEST_SSH_LOG"
 case "$target" in
@@ -271,6 +274,7 @@ printf ']}}'
     fn search(&self, args: &[&str]) -> (std::process::Output, Vec<String>) {
         let log = self.temp.path().join("ssh-calls");
         let _ = fs::remove_file(&log);
+        let _ = fs::remove_file(self.requests_log());
         let mut paths = vec![self.temp.path().join("bin")];
         paths.extend(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
@@ -291,6 +295,7 @@ printf ']}}'
                 std::env::join_paths(paths).expect("construct test PATH"),
             )
             .env("MEMEX_TEST_SSH_LOG", &log)
+            .env("MEMEX_TEST_SSH_REQUESTS", self.requests_log())
             .output()
             .expect("run federated search");
         let calls = fs::read_to_string(&log)
@@ -299,6 +304,21 @@ printf ']}}'
             .map(str::to_string)
             .collect();
         (output, calls)
+    }
+
+    fn requests_log(&self) -> PathBuf {
+        self.temp.path().join("ssh-requests")
+    }
+
+    /// The search specs the peers received during the last search.
+    fn search_specs(&self) -> Vec<Value> {
+        fs::read_to_string(self.requests_log())
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("JSON RPC request"))
+            .filter(|request| request["request"]["op"] == "search")
+            .map(|request| request["request"]["spec"].clone())
+            .collect()
     }
 }
 
@@ -382,4 +402,40 @@ fn deepening_follows_peers_that_filled_their_request_not_the_sum_of_candidates()
     assert_eq!(result_machines(&output), ["capped", "partial-a"]);
     assert_eq!(calls_to(&calls, "capped-host"), ["100", "200"]);
     assert_eq!(calls_to(&calls, "partial-a-host"), ["100", "200"]);
+}
+
+#[test]
+fn a_single_role_reaches_peers_in_the_field_older_peers_filter_by() {
+    let peers = FakePeers::new();
+    let (output, _) = peers.search(&["--machine", "partial-a", "--role", "user"]);
+    assert_eq!(result_machines(&output), ["partial-a"]);
+    let specs = peers.search_specs();
+    assert!(!specs.is_empty());
+    for spec in &specs {
+        assert_eq!(spec["role"], "user", "{spec}");
+        // A newer peer merges `role` into `roles`, so it filters by the same single role.
+        let roles = spec["roles"].as_array().cloned().unwrap_or_default();
+        assert!(roles.iter().all(|role| role == "user"), "{spec}");
+    }
+
+    // Several roles have no legacy form, and a lone `role` beside them would narrow an older
+    // peer to that one role.
+    let (output, _) = peers.search(&["--machine", "partial-a", "--role", "user,assistant"]);
+    assert_eq!(result_machines(&output), ["partial-a"]);
+    let specs = peers.search_specs();
+    assert!(!specs.is_empty());
+    for spec in &specs {
+        assert!(spec.get("role").is_none_or(Value::is_null), "{spec}");
+        assert_eq!(spec["roles"], serde_json::json!(["user", "assistant"]));
+    }
+}
+
+#[test]
+fn other_roles_from_a_peer_that_ignores_the_filter_are_dropped_without_ending_deepening() {
+    let peers = FakePeers::new();
+    let (output, calls) = peers.search(&["--machine", "capped", "--role", "assistant"]);
+    assert_eq!(result_machines(&output), Vec::<String>::new());
+    // The peer's first page held all 100 candidates asked for, so the search still asked
+    // for more, although none of them was an assistant record.
+    assert_eq!(calls_to(&calls, "capped-host"), ["100", "200"]);
 }

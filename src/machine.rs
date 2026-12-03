@@ -56,6 +56,12 @@ pub const SEARCH_TEXT_BUDGET: usize = 2_000;
 pub struct SearchSpec {
     pub query: String,
     pub project: Option<String>,
+    /// Roles a record may carry to match; empty matches every role.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// A single role, the only role field peers older than `roles` read. Merged into `roles`.
+    /// Federated search sends a lone requested role here so those peers still filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     pub tool: Option<String>,
     pub session_id: Option<String>,
@@ -87,6 +93,33 @@ pub struct SearchSpec {
 }
 
 impl SearchSpec {
+    /// Every role asked for, whether by `roles` or by a lone `role`.
+    fn requested_roles(&self) -> Vec<String> {
+        let mut roles = self.roles.clone();
+        if let Some(role) = &self.role
+            && !roles.contains(role)
+        {
+            roles.push(role.clone());
+        }
+        roles
+    }
+
+    /// The spec as a peer receives it. One distinct role travels in the legacy `role` field,
+    /// which peers older than `roles` filter by and newer peers merge back into the set.
+    /// Several roles travel only in `roles`: a lone `role` beside them would narrow an older
+    /// peer to that one role, so those peers answer unfiltered and the client re-filters.
+    fn for_peer(&self) -> SearchSpec {
+        let mut roles = self.requested_roles();
+        let mut seen = HashSet::new();
+        roles.retain(|role| seen.insert(role.clone()));
+        let role = if roles.len() == 1 { roles.pop() } else { None };
+        SearchSpec {
+            roles,
+            role,
+            ..self.clone()
+        }
+    }
+
     fn abbreviate(&self, records: &mut [(f32, Record)]) {
         let Some(limit) = self.text_limit else {
             return;
@@ -110,7 +143,7 @@ impl SearchSpec {
         QueryOptions {
             query: self.query.clone(),
             project: self.project.clone(),
-            role: self.role.clone(),
+            roles: self.requested_roles(),
             tool: self.tool.clone(),
             session_id: self.session_id.clone(),
             session_scope: self.session_scope.clone(),
@@ -131,7 +164,7 @@ fn search_filtered_records(
     options: &QueryOptions,
 ) -> Result<Vec<(f32, Record)>> {
     let has_filters = options.project.is_some()
-        || options.role.is_some()
+        || !options.roles.is_empty()
         || options.tool.is_some()
         || options.session_id.is_some()
         || options.session_scope.is_some()
@@ -685,6 +718,7 @@ pub fn federated_search(
                     .find(|machine| machine.id == *id)
                     .expect("selected machines were validated")
                     .clone();
+                let spec = spec.for_peer();
                 scope.spawn(move || {
                     let result = rpc_records(
                         paths,
@@ -717,6 +751,8 @@ pub fn federated_search(
         bail!("all machine searches failed: {message}");
     }
 
+    // Count each page as the machine returned it, before the merge applies `min_score` and
+    // re-filters roles, so deepening follows how much each machine had.
     let candidate_count = successes.iter().map(|(_, records)| records.len()).sum();
     let capped = successes
         .iter()
@@ -742,10 +778,18 @@ fn merge_machine_results(
     spec: &SearchSpec,
 ) -> Vec<LocatedRecord> {
     let use_rrf = successes.len() > 1 && spec.mode != SearchMode::Lexical;
+    let roles = spec.requested_roles();
     let mut items = Vec::new();
     for (machine, mut records) in successes {
         if let Some(min_score) = spec.min_score {
             records.retain(|(score, _)| *score >= min_score);
+        }
+        // A peer older than role sets ignores `roles` and answers every role, so drop the
+        // roles not asked for. The caller took `capped` from the unfiltered page, so a full
+        // page still deepens, but such a peer's kept page can be shorter than requested when
+        // several roles were asked for. That shortfall is accepted.
+        if !roles.is_empty() {
+            records.retain(|(_, record)| roles.contains(&record.role));
         }
         records.sort_by(|left, right| {
             right
@@ -3929,10 +3973,7 @@ fn matches_filters(record: &Record, options: &QueryOptions) -> bool {
         .project
         .as_ref()
         .is_none_or(|project| record.project == *project)
-        && options
-            .role
-            .as_ref()
-            .is_none_or(|role| record.role == *role)
+        && (options.roles.is_empty() || options.roles.contains(&record.role))
         && options
             .tool
             .as_ref()
@@ -4399,10 +4440,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_spec_asks_for_the_roles_it_lists_and_the_one_it_carries() {
+        let listed: SearchSpec = serde_json::from_str(
+            r#"{"query":"q","limit":5,"mode":"lexical","recency_weight":1.0,
+                "recency_half_life_days":30.0,"roles":["user","assistant"]}"#,
+        )
+        .expect("roles");
+        assert_eq!(
+            listed.requested_roles(),
+            vec!["user".to_string(), "assistant".to_string()]
+        );
+
+        let lone: SearchSpec = serde_json::from_str(
+            r#"{"query":"q","limit":5,"mode":"lexical","recency_weight":1.0,
+                "recency_half_life_days":30.0,"role":"tool_use"}"#,
+        )
+        .expect("role");
+        assert_eq!(lone.requested_roles(), vec!["tool_use".to_string()]);
+
+        let neither: SearchSpec = serde_json::from_str(
+            r#"{"query":"q","limit":5,"mode":"lexical","recency_weight":1.0,
+                "recency_half_life_days":30.0}"#,
+        )
+        .expect("neither");
+        assert!(neither.requested_roles().is_empty());
+    }
+
     fn search_spec(mode: SearchMode) -> SearchSpec {
         SearchSpec {
             query: "query readiness".to_string(),
             project: None,
+            roles: Vec::new(),
             role: None,
             tool: None,
             session_id: None,
@@ -4550,6 +4619,35 @@ mod tests {
             let scores: Vec<f32> = merged.iter().map(|result| result.score).collect();
             assert_eq!(scores, vec![0.9, 0.8], "{mode:?}");
         }
+    }
+
+    #[test]
+    fn merging_drops_records_a_peer_returned_outside_the_requested_roles() {
+        // A peer older than role sets ignores `roles` and answers with every role.
+        let peer_page = || {
+            let (machine, mut records) = machine_hits("peer", &[(4.0, 1), (3.0, 2), (2.0, 3)]);
+            for ((_, record), role) in records.iter_mut().zip(["user", "assistant", "tool_use"]) {
+                record.role = role.to_string();
+            }
+            vec![(machine, records)]
+        };
+        let merged_roles = |spec: &SearchSpec| {
+            merge_machine_results(peer_page(), spec)
+                .into_iter()
+                .map(|result| result.record.role)
+                .collect::<Vec<_>>()
+        };
+
+        let mut spec = search_spec(SearchMode::Lexical);
+        spec.roles = vec!["user".to_string(), "tool_use".to_string()];
+        assert_eq!(merged_roles(&spec), ["user", "tool_use"]);
+
+        spec.roles = Vec::new();
+        spec.role = Some("assistant".to_string());
+        assert_eq!(merged_roles(&spec), ["assistant"]);
+
+        spec.role = None;
+        assert_eq!(merged_roles(&spec), ["user", "assistant", "tool_use"]);
     }
 
     fn write_test_index(paths: &Paths, records: &[Record]) {
@@ -5163,7 +5261,7 @@ mod tests {
 
         let mut spec = search_spec(SearchMode::Semantic);
         spec.project = Some("memex".to_string());
-        spec.role = Some("assistant".to_string());
+        spec.roles = vec!["assistant".to_string()];
         spec.tool = Some("Read".to_string());
         spec.session_id = Some("session".to_string());
         spec.session_scope = Some(vec![SessionScopeKey {
