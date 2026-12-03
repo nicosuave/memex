@@ -207,20 +207,37 @@ pub(super) fn parse(connection: Handle, sql: &CStr, iterator: &mut Owned) -> Res
 
 static API: OnceCell<Api> = OnceCell::new();
 
+fn library_setup() -> String {
+    #[cfg(target_os = "macos")]
+    let install = "Run brew install duckdb, or download DuckDB's macOS shared library.";
+    #[cfg(target_os = "windows")]
+    let install = "Download DuckDB's Windows shared-library archive and extract duckdb.dll.";
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let install =
+        "Download DuckDB's shared-library archive for your architecture and extract libduckdb.so.";
+    format!(
+        "Could not load a DuckDB shared library compatible with memex sql (2.0.1 or 2.0.0).\n\
+         {install}\n\
+         https://github.com/duckdb/duckdb/releases/tag/v2.0.1\n\
+         Use --library <path> or set MEMEX_DUCKDB_LIBRARY to the full path of the shared library."
+    )
+}
+
 pub(super) fn initialize(path: Option<&std::path::Path>) -> Result<&'static Api> {
     API.get_or_try_init(|| {
         if let Some(path) = path {
-            return Api::load(path.as_os_str());
+            return Api::load(path.as_os_str()).with_context(library_setup);
         }
         if let Some(path) = std::env::var_os("MEMEX_DUCKDB_LIBRARY") {
-            return Api::load(&path);
+            return Api::load(&path).with_context(library_setup);
         }
         #[cfg(target_os = "macos")]
         let candidates = [
             "libduckdb.dylib",
             "/opt/homebrew/opt/duckdb/lib/libduckdb.dylib",
             "/usr/local/opt/duckdb/lib/libduckdb.dylib",
-        ].as_slice();
+        ]
+        .as_slice();
         #[cfg(target_os = "windows")]
         let candidates = ["duckdb.dll", "libduckdb.dll"].as_slice();
         #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
@@ -239,10 +256,7 @@ pub(super) fn initialize(path: Option<&std::path::Path>) -> Result<&'static Api>
                 Err(error) => errors.push(format!("{error:#}")),
             }
         }
-        anyhow::bail!(
-            "DuckDB 2.0.1 or 2.0.0 shared library not available; pass --library or set MEMEX_DUCKDB_LIBRARY ({})",
-            errors.join("; ")
-        )
+        Err(anyhow::anyhow!(errors.join("\n"))).with_context(library_setup)
     })
 }
 

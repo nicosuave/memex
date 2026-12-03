@@ -66,6 +66,29 @@ jobs:
       - name: Test indexing, search, transcript reads, and rebuild
         run: mbx test --locked --test claude_profiles_cli core_indexes_searches_reads_and_rebuilds_from_native_paths
 
+      - name: Test SQL and trigram indexing with DuckDB
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $digests = @{
+            '2.0.0' = '2b83169128239de5f45fe21de80f99bf436e53aa4bb24020dd951a1ba8d4b95f'
+            '2.0.1' = 'd51f23831423b82418ee1d5bae324484f9fbe4a2c2424fa5b6be3392453c62ce'
+          }
+          $libraries = foreach ($version in @('2.0.0', '2.0.1')) {
+            $directory = Join-Path $env:RUNNER_TEMP "memex-duckdb-$version"
+            New-Item -ItemType Directory -Path $directory | Out-Null
+            $archive = Join-Path $directory 'shared-libs.tar.gz'
+            curl.exe --fail --silent --show-error --location --retry 3 `
+              "https://github.com/duckdb/duckdb/releases/download/v$version/duckdb-shared-libs-windows-amd64.tar.gz" `
+              --output "$archive"
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $digests[$version]) {
+              throw "DuckDB $version archive checksum mismatch"
+            }
+            tar.exe -xzf "$archive" -C "$directory"
+            Join-Path $directory 'duckdb.dll'
+          }
+          $env:MEMEX_SQL_TEST_LIBRARIES = $libraries -join [IO.Path]::PathSeparator
+          mbx test --locked --test sql_cli
+
       - name: Test daemon watches and locks
         run: |
           $PSNativeCommandUseErrorActionPreference = $true

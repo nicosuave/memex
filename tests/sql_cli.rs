@@ -13,6 +13,27 @@ fn runtimes() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+#[test]
+fn missing_duckdb_library_reports_setup_instructions() {
+    let (root, _) = fixture();
+    let missing = root.path().join("missing-duckdb");
+    let output = command(root.path(), &missing)
+        .arg("select 1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    for expected in [
+        "DuckDB shared library compatible with memex sql (2.0.1 or 2.0.0)",
+        "https://github.com/duckdb/duckdb/releases/tag/v2.0.1",
+        "--library <path>",
+        "MEMEX_DUCKDB_LIBRARY",
+        "missing-duckdb",
+    ] {
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
 fn fixture() -> (tempfile::TempDir, String) {
     let root = tempfile::tempdir().unwrap();
     let paths = Paths::new(Some(root.path().to_owned())).unwrap();

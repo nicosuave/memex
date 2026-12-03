@@ -288,7 +288,11 @@ impl Default for DistinctTrigrams {
             seen_ascii: vec![0; 1 << 21],
             seen_other: HashSet::new(),
             generation: 0,
-            token: Token::default(),
+            // Tantivy computes positions even for Basic postings.
+            token: Token {
+                position: 0,
+                ..Token::default()
+            },
         }
     }
 }

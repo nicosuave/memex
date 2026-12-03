@@ -5,9 +5,17 @@ local index. It loads a DuckDB 2.0.1 or 2.0.0 shared library on demand. With
 Homebrew, Memex uses the library from the `duckdb` formula. Run
 `brew install duckdb` if it is missing.
 
-Use `--library /path/to/libduckdb.dylib` or `MEMEX_DUCKDB_LIBRARY` to select
-a specific copy. The shared library is available in the
+Use `--library <path>` or `MEMEX_DUCKDB_LIBRARY` to select a specific copy.
+Download the shared-library archive for your platform and architecture from the
 [DuckDB release assets](https://github.com/duckdb/duckdb/releases/tag/v2.0.1).
+
+- **Linux**. Extract `libduckdb.so` and pass its path with `--library`, or
+  make it available on the system's library search path.
+- **Nix**. Point `--library` at a compatible DuckDB library for your system.
+  The Memex flake does not install or expose DuckDB automatically. Its pinned
+  nixpkgs revision provides DuckDB 1.5.5, which is outside the supported range.
+- **Windows x64**. Extract `duckdb.dll` from the Windows AMD64 shared-library
+  archive and pass its full path with `--library`.
 
 ```sh
 memex sql "select project, count(*) as events from memex.events group by project order by events desc limit 10"
