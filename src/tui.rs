@@ -9,7 +9,7 @@ use crate::machine::{
     federated_usage_activity, machine_by_id, remote_shell_command, session_context,
     session_records,
 };
-use crate::resume::{find_in_path, resume_template, shell_quote};
+use crate::resume::{find_in_path, resume_template_for_session, shell_quote};
 use crate::types::{Record, SourceFilter, SourceKind};
 use crate::usage::{CostMode, UsageQuery, scan_usage_activity};
 use anyhow::Result;
@@ -2654,7 +2654,9 @@ impl App {
             return Ok(());
         };
         let remote = session.machine != LOCAL_MACHINE_ID;
-        let Some(template) = resume_template(&self.config, session.source, remote) else {
+        let Some(template) =
+            resume_template_for_session(&self.config, session.source, &session.source_path, remote)
+        else {
             self.set_status("resume command not configured in config.toml");
             return Ok(());
         };

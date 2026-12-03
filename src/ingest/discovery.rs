@@ -121,6 +121,7 @@ pub(super) fn discover_transcripts(
             .filter(|path| !excluder.is_excluded(&path.with_extension("")))
             .map(|path| path.to_string_lossy().into_owned()),
     );
+    let mut antigravity_profiles: Option<Vec<PathBuf>> = None;
     for file in &mut files {
         if file.source != SourceKind::Antigravity {
             continue;
@@ -128,9 +129,14 @@ pub(super) fn discover_transcripts(
         let Some(session) = crate::sources::antigravity::projection_session_id(&file.path) else {
             continue;
         };
-        let projections = crate::sources::antigravity::projection_paths(&session);
+        let profiles =
+            antigravity_profiles.get_or_insert_with(crate::sources::antigravity::profile_roots);
+        let projections = crate::sources::antigravity::projection_paths_in(profiles, &session);
         let mut winner = None;
         for candidate in &projections {
+            if excluder.is_excluded(candidate) {
+                continue;
+            }
             if discovered_metadata(candidate)?.is_some_and(|metadata| metadata.is_file()) {
                 winner = Some(candidate.clone());
                 break;
@@ -138,14 +144,12 @@ pub(super) fn discover_transcripts(
         }
         if let Some(winner) = winner {
             file.path = winner.clone();
-            if !excluder.is_excluded(&winner) {
-                superseded_projections.extend(
-                    projections
-                        .into_iter()
-                        .filter(|path| *path != winner)
-                        .map(|path| path.to_string_lossy().into_owned()),
-                );
-            }
+            superseded_projections.extend(
+                projections
+                    .into_iter()
+                    .filter(|path| *path != winner)
+                    .map(|path| path.to_string_lossy().into_owned()),
+            );
         }
     }
     // Claude workflow runs store each agent transcript twice, and the copies diverge. Index
@@ -2145,6 +2149,7 @@ pub(super) fn prepare_refresh(
     };
     let mut transcripts = transcripts;
     let superseded_projections = &mut transcripts.superseded_projections;
+    let mut antigravity_profiles: Option<Vec<PathBuf>> = None;
     transcripts.tasks.retain(|task| {
         if !deferral.defers(task) {
             return true;
@@ -2161,7 +2166,9 @@ pub(super) fn prepare_refresh(
         if task.source == SourceKind::Antigravity
             && let Some(session) = crate::sources::antigravity::projection_session_id(&task.path)
         {
-            for projection in crate::sources::antigravity::projection_paths(&session) {
+            let profiles =
+                antigravity_profiles.get_or_insert_with(crate::sources::antigravity::profile_roots);
+            for projection in crate::sources::antigravity::projection_paths_in(profiles, &session) {
                 superseded_projections.remove(projection.to_string_lossy().as_ref());
             }
         }

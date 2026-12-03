@@ -5956,6 +5956,74 @@ fn antigravity_projection_changes_retire_all_published_state() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn antigravity_t3_acp_ingests_promotes_and_falls_through_when_excluded() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let _env = EnvVarGuard::set_os(&[("HOME", Some(home.as_os_str())), ("ANTIGRAVITY_HOME", None)]);
+    let write = |path: &Path, content: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            serde_json::json!({"type": "USER_INPUT", "status": "DONE", "content": content})
+                .to_string(),
+        )
+        .unwrap();
+    };
+
+    let t3_logs = home.join(
+        ".t3/userdata/providers/antigravity/hash-42/antigravity-acp/brain/sess-1/.system_generated/logs",
+    );
+    let t3_compact = t3_logs.join("transcript.jsonl");
+    let t3_full = t3_logs.join("transcript_full.jsonl");
+    write(&t3_compact, "initial t3");
+
+    let mut options = ingest_options(false, ModelChoice::gemma());
+    options.include_antigravity = true;
+    let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+    paths.ensure_dirs().unwrap();
+    let lease = ingest_lease(&paths);
+
+    // Initial full scan indexes the T3 ACP transcript.
+    ingest_all(&paths, &open_search_index(&paths), &options, &lease).unwrap();
+    assert_eq!(indexed_texts(&paths), ["initial t3"]);
+
+    // Dirty refresh promotes transcript_full.jsonl and retires transcript.jsonl.
+    write(&t3_full, "full t3");
+    let dirty = ingest_dirty(
+        &paths,
+        &open_search_index(&paths),
+        &options,
+        &lease,
+        &HashSet::from([t3_full.clone()]),
+    )
+    .unwrap();
+    assert!(!dirty.full_scan);
+    assert_eq!(indexed_texts(&paths), ["full t3"]);
+    let analytics = AnalyticsStore::open_read_only(analytics_path(&paths.state)).unwrap();
+    let sessions = analytics
+        .query_sessions_detailed(
+            Some(crate::types::SourceFilter::Antigravity),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].source_path, t3_full.to_string_lossy());
+
+    // Excluding the T3 provider falls through to an eligible standalone sibling projection.
+    let standalone =
+        home.join(".gemini/antigravity-acp/brain/sess-1/.system_generated/logs/transcript.jsonl");
+    write(&standalone, "standalone sibling");
+    options.exclude_patterns = vec!["**/.t3/userdata/providers/antigravity/**".into()];
+    ingest_all(&paths, &open_search_index(&paths), &options, &lease).unwrap();
+    assert_eq!(indexed_texts(&paths), ["standalone sibling"]);
+}
+
 #[test]
 fn bob_ingest_replays_changed_tasks_and_reconciles_deleted_ones() {
     use crate::sources::bob::{fixtures, virtual_path};

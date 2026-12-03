@@ -83,8 +83,11 @@ tool. **Import into** creates a conversation in another tool using the
 
 - **History coverage depends on the local records a tool saves.** Cursor history
   comes from agent transcripts; its usage data comes from local databases.
-  Antigravity reads available transcript, SQLite, and overview projections; it
-  does not decrypt encrypted trajectories. Its token counters are not yet supported.
+  Antigravity reads available transcript, SQLite, and overview projections from
+  `~/.gemini` profiles (including `antigravity-acp`) and the ACP profiles that T3 Code
+  keeps under `~/.t3/userdata/providers/antigravity`; it does not decrypt encrypted
+  trajectories. `ANTIGRAVITY_HOME` (comma-separated) replaces those roots. Its token
+  counters are not yet supported.
   ZCode reads `~/.zcode/cli/db/db.sqlite`, which its SSH-attached runtimes also
   write on remote hosts; `ZCODE_HOME` (comma-separated) indexes extra stores.
   Kiro reads `~/.kiro/sessions`; set `KIRO_SESSIONS_DIR` for copied sessions.
@@ -102,7 +105,9 @@ tool. **Import into** creates a conversation in another tool using the
   export files; session transcripts alone do not supply its usage data.
   Kiro reports credits separately because its records do not contain token counts or costs.
 - **Resume uses per-engine commands**, configurable in Memex. Cursor uses
-  `cursor-agent`; Antigravity uses `agy` or `antigravity`. A supported command does
+  `cursor-agent`; Antigravity uses `agy` or `antigravity`, except for T3 Code-hosted
+  sessions, which resume inside T3 Code and get no command unless
+  `antigravity_resume_cmd` is set. A supported command does
   not guarantee every historical session remains resumable in newer tool versions.
 - **Saved memories are separate from transcripts.** Only Claude project memories
   and Codex memory files are discovered. Search them with `--content memories`, or

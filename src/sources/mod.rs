@@ -379,7 +379,7 @@ fn state_store_roots(claude_sources: &[PathBuf]) -> Vec<PathBuf> {
     roots.extend(hermes::profile_roots());
     roots.push(jcode::sessions_root());
     roots.push(muse::sessions_root());
-    roots.extend(antigravity::profile_roots());
+    roots.extend(antigravity::state_store_roots());
     roots.extend(bob::roots());
     roots.extend(kilocode::roots());
     roots.push(kimi::home());
@@ -504,12 +504,26 @@ mod tests {
         let _env = pin_source_roots(temp.path());
         // Transcript stores of any source are internal, wherever the roots
         // are configured to live...
-        assert!(is_state_store_dir(
-            &temp
-                .path()
-                .join("ANTIGRAVITY_HOME/antigravity-cli/brain/id/.system_generated/logs"),
+        for internal in [
+            "ANTIGRAVITY_HOME/antigravity-cli/brain/id/.system_generated/logs",
+            "ANTIGRAVITY_HOME/antigravity-acp/brain/id/.system_generated/logs",
+            "ANTIGRAVITY_HOME/brain/id/.system_generated/logs",
+        ] {
+            assert!(is_state_store_dir(&temp.path().join(internal), &[]));
+        }
+        assert!(!is_state_store_dir(
+            &temp.path().join("ANTIGRAVITY_HOME/my-repo"),
             &[]
         ));
+        {
+            let _unset = EnvVarGuard::set(&[("ANTIGRAVITY_HOME", None)]);
+            let home = common::home();
+            assert!(is_state_store_dir(
+                &home.join(".t3/userdata/providers/antigravity/h/antigravity-acp/brain/id"),
+                &[]
+            ));
+            assert!(!is_state_store_dir(&home.join(".t3/scratch/repo"), &[]));
+        }
         assert!(is_state_store_dir(
             &temp.path().join("CODEX_HOME/sessions/2026/09"),
             &[]
