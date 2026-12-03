@@ -67,3 +67,6 @@ the same query with SQL filtering alone.
 DuckDB 2.0.0 and 2.0.1 use a private connection with the common-subplan and CTE
 inlining optimizers disabled to keep separately filtered scans independent.
 See [DuckDB #27753](https://github.com/duckdb/duckdb/issues/27753).
+
+The [standalone DataFusion example](../examples/datafusion-sql/README.md) uses
+the same Tantivy reader with DataFusion's table provider API.
