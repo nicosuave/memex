@@ -675,8 +675,10 @@ pub(crate) struct ProjectDirMatch {
 /// directory whose own encoding consumes the most of `encoded`: so for a removed
 /// `/work/foo-data/gone`, `/work/foo-data` rather than `/work/foo`. The encoding maps `/`,
 /// `.`, and `-` alike to `-`, so the walk tries every child whose name can continue it,
-/// in name order: of directories that encode alike, such as `foo/bar` and `foo-bar`, the
-/// first reached in that order wins, whatever order the file system lists them in.
+/// the one with the longest encoding first and equal lengths in name order. Of directories
+/// that encode alike, the one whose first differing component is longest wins, whatever
+/// order the file system lists them in: `foo-bar` over `foo/bar`, as sessions start at a
+/// project's root far more often than below it and project names often contain `-`.
 pub(crate) fn directory_for_encoded_project(encoded: &str) -> Option<ProjectDirMatch> {
     if !encoded.starts_with('-') {
         return None;
@@ -714,21 +716,24 @@ fn walk_encoded_project(
     {
         *longest = Some((dir.to_path_buf(), own.len()));
     }
-    let mut children: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut children: Vec<(usize, PathBuf)> = std::fs::read_dir(dir)
         .ok()?
         .flatten()
-        .map(|entry| entry.path())
-        .filter(|child| {
-            child.to_str().map(claude_project_dir).is_some_and(|name| {
-                encoded
-                    .strip_prefix(name.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
-            })
+        .filter_map(|entry| {
+            let child = entry.path();
+            let name = claude_project_dir(child.to_str()?);
+            encoded
+                .strip_prefix(name.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+                .then_some((name.len(), child))
         })
         .collect();
-    children.sort();
+    children.sort_by(|(len, child), (other_len, other)| {
+        other_len.cmp(len).then_with(|| child.cmp(other))
+    });
     children
         .into_iter()
+        .map(|(_, child)| child)
         .filter(|child| child.is_dir())
         .find_map(|child| walk_encoded_project(&child, encoded, longest))
 }
@@ -1967,12 +1972,13 @@ mod tests {
         assert!(misresolved.is_empty(), "{misresolved:?}");
     }
 
-    /// `foo-bar`, `foo/bar`, and `foo.bar` share one encoding. The walk tries children in
-    /// name order, so `foo` is entered first and `foo/bar` wins, as the exact match and as
-    /// the prefix of a removed `foo-bar/gone`.
+    /// `foo-bar`, `foo.bar`, and `foo/bar` share one encoding. The walk tries the child
+    /// with the longest encoding first, then name order, so `foo-bar` wins over `foo/bar`
+    /// by reading the name as fewer directories and over `foo.bar` by name, as the exact
+    /// match and as the prefix of a removed `foo-bar/gone`.
     #[cfg(unix)]
     #[test]
-    fn identically_encoded_directories_resolve_in_name_order() {
+    fn identically_encoded_directories_resolve_to_the_fewest_directories() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         for stem in SIBLING_STEMS {
@@ -1985,16 +1991,15 @@ mod tests {
             }
         }
         for stem in SIBLING_STEMS {
-            let nested = root.join(stem).join("bar");
             let literal = root.join(format!("{stem}-bar"));
             let resolve = |path: &Path| {
                 directory_for_encoded_project(&claude_project_dir(&path.to_string_lossy()))
                     .map(|found| (found.path, found.exact))
             };
-            assert_eq!(resolve(&literal), Some((nested.clone(), true)), "{stem}");
+            assert_eq!(resolve(&literal), Some((literal.clone(), true)), "{stem}");
             assert_eq!(
                 resolve(&literal.join("gone")),
-                Some((nested, false)),
+                Some((literal.clone(), false)),
                 "{stem}"
             );
         }
