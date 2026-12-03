@@ -1,5 +1,6 @@
 target/
 /bin/
+/dist/
 claude-code-transcripts/
 .fastembed_cache/
 .codex/

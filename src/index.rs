@@ -3373,7 +3373,7 @@ fn filtered_text_query(
     BooleanQuery::new(clauses)
 }
 
-fn record_from_doc(fields: &IndexFields, doc: &TantivyDocument) -> Record {
+pub(crate) fn record_from_doc(fields: &IndexFields, doc: &TantivyDocument) -> Record {
     let get_str = |field: Field| -> Option<String> {
         doc.get_first(field)
             .and_then(|v| v.as_str())

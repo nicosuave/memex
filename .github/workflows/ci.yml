@@ -155,6 +155,27 @@ jobs:
       - name: Build
         run: mbx build --verbose
 
+      - name: Fetch DuckDB libraries for SQL regression tests
+        run: |
+          set -euo pipefail
+          duckdb_dir=$(mktemp -d "$RUNNER_TEMP/memex-duckdb.XXXXXX")
+          for item in \
+            '2.0.0 993ad89e7dfca66cd6da994c2cad090c2fc160ddf9f550498a098ab4bb13cfb1' \
+            '2.0.1 e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e'
+          do
+            read -r version digest <<< "$item"
+            destination="$duckdb_dir/$version"
+            mkdir "$destination"
+            archive="$destination/shared-libs.tar.gz"
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://github.com/duckdb/duckdb/releases/download/v$version/duckdb-shared-libs-linux-amd64.tar.gz" \
+              --output "$archive"
+            sha256sum --check <<< "$digest  $archive"
+            tar -xzf "$archive" -C "$destination"
+            test -f "$destination/libduckdb.so"
+          done
+          echo "MEMEX_SQL_TEST_LIBRARIES=$duckdb_dir/2.0.0/libduckdb.so:$duckdb_dir/2.0.1/libduckdb.so" >> "$GITHUB_ENV"
+
       - name: Run unit, integration, and lexical relevance regression tests
         timeout-minutes: 10
         run: mbx test --verbose -- --test-threads=1

@@ -9,6 +9,15 @@ use std::path::PathBuf;
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub(super) enum IndexCommand {
+    /// Build the optional index for SQL substring searches
+    Trigrams {
+        /// Path to the Memex data directory [default: ~/.memex]
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Number of indexing workers
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(1..=32))]
+        threads: u16,
+    },
     /// Rebuild the index from scratch
     Rebuild {
         #[command(flatten)]
@@ -221,6 +230,7 @@ impl Commands {
                 action: Some(action),
                 ..
             } => match action {
+                IndexCommand::Trigrams { root, threads } => Self::IndexTrigrams { root, threads },
                 IndexCommand::Rebuild { index } => Self::Reindex { index },
                 IndexCommand::Gc {
                     root,

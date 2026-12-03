@@ -34,6 +34,9 @@ cargo binstall --locked --git https://github.com/nicosuave/memex
 
 Prebuilt for macOS arm64, Linux x86_64/arm64, and Windows x64 (MSVC).
 
+The optional `memex-sql-*` release archives include the DuckDB shared library.
+See [SQL setup](sql.md) for the bundle layout and trigram indexing.
+
 ### Windows (x64)
 
 On Windows 11, download `memex-VERSION-windows-x86_64.zip` from the
