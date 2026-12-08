@@ -1,6 +1,6 @@
 --- a/Formula/m/memex.rb
 +++ b/Formula/m/memex.rb
-@@ -15,8 +15,10 @@
+@@ -15,11 +15,13 @@
      sha256 cellar: :any,                 x86_64_linux:      "2a9a4bd614466992bda2ba59d4598a3ea3fd6404123439cc60b29c26eca6ba7c"
    end
 
@@ -9,8 +9,13 @@
    depends_on "rust" => :build
 +  depends_on "duckdb"
    depends_on "onnxruntime"
+-
+-  uses_from_macos "sqlite"
++  # Apple's SQLite cannot open a checkpointed WAL database read-only after its sidecars are removed.
++  depends_on "sqlite"
 
-   uses_from_macos "sqlite"
+   on_linux do
+     depends_on "openssl@4"
 @@ -27,11 +29,32 @@
 
    deny_network_access!
