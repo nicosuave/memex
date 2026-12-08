@@ -429,7 +429,7 @@ impl EmbedBudget {
     }
 }
 
-pub(super) fn pending_ingest_path(paths: &Paths) -> PathBuf {
+pub(crate) fn pending_ingest_path(paths: &Paths) -> PathBuf {
     paths.state.join("ingest.pending.json")
 }
 

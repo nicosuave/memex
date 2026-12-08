@@ -18,8 +18,7 @@ use execution::{
     cleanup_opencode_spools, flush_embeddings, is_embedding_role, limit_record_tool_content,
     parser_thread_pool, prehydrate_opencode_database, refresh_memories, truncate_for_embedding,
 };
-#[cfg(test)]
-use publication::pending_ingest_path;
+pub(crate) use publication::pending_ingest_path;
 use publication::{finalized_pending_ingest, pending_scope_union, updated_scan_cache, writer_loop};
 
 use crate::analytics::{

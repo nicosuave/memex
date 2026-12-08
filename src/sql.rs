@@ -1,10 +1,14 @@
+mod catalog;
 mod duckdb;
 mod rewrite;
 mod scan;
 
+use crate::analytics::analytics_path;
 use crate::config::Paths;
 use crate::index::SearchIndex;
+use crate::lease::{IngestLease, LeaseAttempt};
 use crate::sql_index::Snapshot;
+use crate::state::PendingIngest;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use duckdb::{Handle, Owned, Str, api, call};
@@ -35,7 +39,7 @@ pub(crate) struct Args {
     /// Output encoding
     #[arg(long, value_enum, default_value = "jsonl")]
     format: Format,
-    /// Leave WHERE predicates to DuckDB for query comparison
+    /// Disable Memex scan predicate pushdown for query comparison
     #[arg(long)]
     no_pushdown: bool,
 }
@@ -69,22 +73,55 @@ pub(crate) fn run(args: Args) -> Result<()> {
         paths.index.display()
     );
     duckdb::initialize(args.library.as_deref())?;
+    let catalog = pin_catalog(&paths);
     let threads = args.threads.map(u64::from).unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as u64)
     });
     let index = SearchIndex::open_or_create(&paths.index)?;
     let mut snapshot = Snapshot::new(index)?;
+    // Both reads are pinned. Ingest can publish while DuckDB executes the query.
+    let (catalog, catalog_error) = match catalog {
+        Ok((catalog, lease)) => {
+            drop(lease);
+            (Some(catalog), None)
+        }
+        Err(error) => (None, Some(error)),
+    };
     if !args.no_pushdown {
         snapshot = snapshot.with_trigrams(&paths);
     }
     let trigrams = snapshot.has_trigrams();
     let binding = scan::Binding::new(snapshot, threads);
-    let connection = Connection::new(&binding, !args.no_pushdown)?;
-    let result = connection.execute_user(&sql, trigrams)?;
+    let connection = Connection::new(&binding, !args.no_pushdown, catalog.as_ref())?;
+    let result = connection.execute_user(&sql, trigrams).map_err(|error| {
+        if let Some(cause) = catalog_error
+            && format!("{error:#}").contains("Table with name sessions does not exist")
+        {
+            return error.context(format!("memex.sessions is unavailable: {cause:#}"));
+        }
+        error
+    })?;
     let mut out = BufWriter::new(io::stdout().lock());
     write_rows(&result, args.format, &mut out)?;
     out.flush()?;
     Ok(())
+}
+
+fn pin_catalog(paths: &Paths) -> Result<(catalog::Catalog, IngestLease)> {
+    let catalog = analytics_path(&paths.state);
+    ensure!(
+        catalog.is_file(),
+        "session catalog is missing; run memex analytics-backfill"
+    );
+    let LeaseAttempt::Acquired(lease) = IngestLease::try_acquire(paths, "pin SQL session catalog")?
+    else {
+        anyhow::bail!("the index is being updated; retry the session query after ingest finishes");
+    };
+    ensure!(
+        PendingIngest::load(&crate::ingest::pending_ingest_path(paths))?.is_none(),
+        "session catalog has pending ingest recovery; run memex index"
+    );
+    Ok((catalog::Catalog::pin(&catalog)?, lease))
 }
 
 struct Connection {
@@ -95,7 +132,11 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(binding: &scan::Binding, pushdown: bool) -> Result<Self> {
+    fn new(
+        binding: &scan::Binding,
+        pushdown: bool,
+        catalog: Option<&catalog::Catalog>,
+    ) -> Result<Self> {
         let mut environment = Owned::new(api().environment_destroy);
         call!(environment_create(environment.slot()))?;
         let mut instance = Owned::new(api().instance_destroy);
@@ -109,9 +150,9 @@ impl Connection {
         };
         session.configure("ATTACH ':memory:' AS memex_local")?;
         session.configure("USE memex_local")?;
-        session.configure("SET enable_external_access = false")?;
         session.configure("SET autoinstall_known_extensions = false")?;
         session.configure("SET autoload_known_extensions = false")?;
+        session.configure("SET enable_external_access = false")?;
         // #27753: scans that consume different predicates can otherwise share the same subplan.
         // Materialized CTEs also keep a single scan when DuckDB copies opaque bind data.
         session.configure("SET disabled_optimizers = 'common_subplan,cte_inlining'")?;
@@ -120,6 +161,11 @@ impl Connection {
         scan::register(session.connection.raw(), binding, pushdown)?;
         session.configure("CREATE SCHEMA memex")?;
         session.configure("CREATE VIEW memex.events AS SELECT * FROM memex_events()")?;
+        if let Some(catalog) = catalog {
+            catalog::register(session.connection.raw(), catalog, pushdown)?;
+            session
+                .configure("CREATE VIEW memex.sessions AS SELECT * FROM memex_session_catalog()")?;
+        }
         Ok(session)
     }
 

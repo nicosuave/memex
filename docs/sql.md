@@ -1,9 +1,8 @@
 # SQL over local transcripts
 
 `memex sql` runs one DuckDB SELECT or EXPLAIN statement against a committed
-local index. It loads a DuckDB 2.0.1 or 2.0.0 shared library on demand. With
-Homebrew, Memex uses the library from the `duckdb` formula. Run
-`brew install duckdb` if it is missing.
+local index. It loads a DuckDB 2.0.1 or 2.0.0 shared library on demand. The
+Homebrew build uses the `duckdb` dependency and includes the filter adapter.
 
 Use `--library <path>` or `MEMEX_DUCKDB_LIBRARY` to select a specific copy.
 Download the shared-library archive for your platform and architecture from the
@@ -42,12 +41,73 @@ Use `order by` whenever the row order matters.
 | `source`, `source_path`, `session_id`, `project`, `conversation_kind` | Indexed transcript identity and metadata |
 | `role`, `tool`, `text`, `tool_input`, `tool_output` | Indexed content and optional tool fields |
 
-Filter on `ts_ms` to restrict an exact time range at the index. Equality filters
-on indexed fields such as `project`, `source`, `role`, `session_id`, and `tool`
-also narrow the Tantivy scan. DuckDB evaluates remaining predicates and performs
-joins and aggregates. `--no-pushdown` runs the same SQL with WHERE filtering in
-DuckDB for comparison. Broad predicates over stored text can read much of the
+Filter on `ts_ms` to restrict an exact time range at the index. Equality,
+constant string `IN` lists, and disjunctions of equalities on the same indexed
+field can narrow the Tantivy scan. DuckDB evaluates remaining predicates and
+performs joins and aggregates. `--no-pushdown` disables Memex scan predicate
+pushdown for comparison. Broad predicates over stored text can read much of the
 index. Use `memex_search` when the criteria can be expressed as full-text search.
+
+New indexes and indexes rebuilt with `memex index rebuild` use Tantivy fast
+fields for `project`, `role`, `tool`, and `conversation_kind` projections.
+Older indexes read those columns from the stored records.
+
+### Session catalog
+
+`memex.sessions` is available on both supported DuckDB releases. Memex reads
+`state/analytics.sqlite` through its own read-only SQLite connection. A
+DuckDB SQLite extension is unnecessary.
+
+Memex streams the requested session columns from SQLite and pushes supported
+equality, membership, integer range, and null predicates into that scan.
+DuckDB checks the original predicates and performs joins and aggregation.
+
+```sh
+memex sql "
+  select s.repo_project, count(*) as tool_calls
+  from memex.events e
+  join memex.sessions s using (source, session_id, source_path)
+  where e.role = 'tool_use'
+  group by s.repo_project
+  order by tool_calls desc
+"
+```
+
+The columns include the catalog's stored label, working directory, resolved
+repository, parent session ID, and session counts and times. The command pins
+both snapshots under the ingest lease, then releases the lease before running
+the query. Retry session queries after active ingest finishes. If ingest recovery
+is pending, run `memex index` first. For a missing or incomplete catalog, run
+`memex analytics-backfill` for the same root.
+
+### Runtime join filters with stock DuckDB
+
+The Memex filter adapter lets stock DuckDB 2.0.1 send equality and
+small `IN` join-key sets to Tantivy before it reads event bodies. The adapter
+registers a native DuckDB table function around the existing Memex scanner.
+It evaluates any required scan predicates with DuckDB's expression evaluator,
+and DuckDB still evaluates the full join. It can pass key sets to the SQLite
+session scan when DuckDB builds the join from events. Use the same SQL with
+or without the adapter.
+
+Homebrew installs the adapter and Memex finds it automatically. For other
+builds, use the headers from the DuckDB `v2.0.1` source tree and link the
+adapter to the stock library you use for `memex sql`.
+
+```sh
+cmake -S packaging/duckdb/filter-bridge -B build/duckdb-filter-bridge \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DDUCKDB_SOURCE_DIR=/absolute/path/to/duckdb-v2.0.1 \
+  -DDUCKDB_LIBRARY=/absolute/path/to/libduckdb.dylib
+cmake --build build/duckdb-filter-bridge
+export MEMEX_DUCKDB_LIBRARY=/absolute/path/to/libduckdb.dylib
+export MEMEX_DUCKDB_FILTER_BRIDGE="$PWD/build/duckdb-filter-bridge/libmemex_duckdb_filter_bridge.dylib"
+```
+
+The adapter checks the release and library identity before registering a scan.
+Its native C++ interface is tied to the DuckDB release, so qualify and rebuild
+the adapter for new DuckDB versions. `--no-pushdown` bypasses the adapter for
+comparison.
 
 ### Optional substring index
 
