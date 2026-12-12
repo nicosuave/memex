@@ -310,7 +310,7 @@ enum Commands {
     },
     /// Find recorded commit commands and preceding prompts for a commit or file lines
     Why(why::WhyArgs),
-    /// Query a committed local transcript index with DuckDB SQL
+    /// Query committed transcript indexes with DuckDB SQL
     Sql(crate::sql::Args),
     /// Index local agent history, or maintain the index
     #[command(
@@ -938,6 +938,9 @@ EXAMPLES:
     /// Internal versioned RPC endpoint used by remote memex clients
     #[command(hide = true)]
     Rpc {
+        /// Serve pinned, read-only SQL scans for one coordinator
+        #[arg(long, hide = true)]
+        sql_stream: bool,
         /// Path to memex data directory [default: ~/.memex]
         #[arg(long)]
         root: Option<PathBuf>,
@@ -2235,7 +2238,16 @@ pub fn run() -> Result<()> {
         } => {
             run_transfer(session_id, source, to, mode, turns, dry_run, root)?;
         }
-        Commands::Rpc { root } => {
+        Commands::Rpc {
+            root,
+            sql_stream: true,
+        } => {
+            crate::sql::serve(Paths::new(root)?)?;
+        }
+        Commands::Rpc {
+            root,
+            sql_stream: false,
+        } => {
             crate::machine::run_rpc_stdio(root)?;
         }
         Commands::Mcp {

@@ -1,6 +1,7 @@
 use super::super::duckdb::{Handle, VARCHAR, api};
 use super::super::scan::Output;
 use super::Parameter;
+use crate::sql_index::Cell;
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, ffi};
 use std::ffi::{CStr, CString, c_int};
@@ -9,7 +10,7 @@ use std::slice;
 use std::str;
 use std::sync::{Arc, Mutex};
 
-pub(super) struct Scan {
+pub(in crate::sql) struct Scan {
     // Statements share the catalog transaction. Every use of SQLite is serialized through
     // this mutex, and the Arc keeps the connection alive until after statement finalization.
     snapshot: Arc<Mutex<Connection>>,
@@ -94,6 +95,21 @@ impl Scan {
             .enumerate()
             .map(|(index, &(_, kind))| Output::open(chunk, index, kind == VARCHAR, capacity))
             .collect::<Result<Vec<_>>>()?;
+        let rows = self.read(capacity, |row, column, value| match value {
+            Cell::Text(value) => outputs[column].text(row, value),
+            Cell::Integer(value) => {
+                outputs[column].integer(row, value);
+                Ok(())
+            }
+        })?;
+        outputs[0].finish(rows)
+    }
+
+    pub fn read(
+        &mut self,
+        capacity: usize,
+        mut write: impl FnMut(usize, usize, Cell<'_>) -> Result<()>,
+    ) -> Result<usize> {
         let mut rows = 0;
         if !self.finished {
             let connection = self
@@ -113,14 +129,12 @@ impl Scan {
                             .context("reading Memex session scan");
                     }
                 }
-                for (column, (&(name, kind), output)) in
-                    self.projection.iter().zip(&outputs).enumerate()
-                {
-                    let column = c_int::try_from(column)?;
+                for (index, &(name, kind)) in self.projection.iter().enumerate() {
+                    let column = c_int::try_from(index)?;
                     // SQLite's text view is valid on this row. DuckDB copies it before the next step.
                     let storage_class = unsafe { ffi::sqlite3_column_type(statement, column) };
                     match (kind, storage_class) {
-                        (VARCHAR, ffi::SQLITE_NULL) => output.text(rows, None)?,
+                        (VARCHAR, ffi::SQLITE_NULL) => write(rows, index, Cell::Text(None))?,
                         (VARCHAR, ffi::SQLITE_TEXT) => {
                             let ptr = unsafe { ffi::sqlite3_column_text(statement, column) };
                             let len =
@@ -128,12 +142,12 @@ impl Scan {
                             let ptr = NonNull::new(ptr.cast_mut())
                                 .context("SQLite returned no session text")?;
                             let bytes = unsafe { slice::from_raw_parts(ptr.as_ptr(), len) };
-                            output.text(rows, Some(str::from_utf8(bytes)?))?;
+                            write(rows, index, Cell::Text(Some(str::from_utf8(bytes)?)))?;
                         }
-                        (_, ffi::SQLITE_NULL) => output.integer(rows, None),
+                        (_, ffi::SQLITE_NULL) => write(rows, index, Cell::Integer(None))?,
                         (_, ffi::SQLITE_INTEGER) => {
                             let value = unsafe { ffi::sqlite3_column_int64(statement, column) };
-                            output.integer(rows, Some(value.cast_unsigned()));
+                            write(rows, index, Cell::Integer(Some(value.cast_unsigned())))?;
                         }
                         _ => bail!("unexpected SQLite storage type for session column {name}"),
                     }
@@ -141,7 +155,7 @@ impl Scan {
                 rows += 1;
             }
         }
-        outputs[0].finish(rows)
+        Ok(rows)
     }
 }
 

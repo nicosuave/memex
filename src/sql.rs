@@ -1,7 +1,11 @@
 mod catalog;
 mod duckdb;
+mod federation;
 mod rewrite;
 mod scan;
+
+pub(crate) use federation::serve;
+use federation::{Binding, Local};
 
 use crate::analytics::analytics_path;
 use crate::config::Paths;
@@ -30,6 +34,12 @@ pub(crate) struct Args {
     /// Path to the Memex data directory [default: ~/.memex]
     #[arg(long)]
     root: Option<PathBuf>,
+    /// Query configured default machines, including local if selected
+    #[arg(long, conflicts_with = "machines")]
+    federated: bool,
+    /// Query this machine ID (repeat to combine indexes). Defaults to local
+    #[arg(long = "machine", value_name = "ID")]
+    machines: Vec<String>,
     /// Path to a DuckDB 2.0.1 or 2.0.0 shared library
     #[arg(long, value_name = "PATH")]
     library: Option<PathBuf>,
@@ -39,7 +49,7 @@ pub(crate) struct Args {
     /// Output encoding
     #[arg(long, value_enum, default_value = "jsonl")]
     format: Format,
-    /// Disable Memex scan predicate pushdown for query comparison
+    /// Disable Memex predicate and aggregate pushdown for query comparison
     #[arg(long)]
     no_pushdown: bool,
 }
@@ -67,44 +77,64 @@ pub(crate) fn run(args: Args) -> Result<()> {
         }
     };
     let paths = Paths::new(args.root)?;
-    ensure!(
-        paths.index.join("CURRENT").is_file() || paths.index.join("meta.json").is_file(),
-        "no committed Memex index in {}; run memex index first",
-        paths.index.display()
-    );
     duckdb::initialize(args.library.as_deref())?;
-    let catalog = pin_catalog(&paths);
     let threads = args.threads.map(u64::from).unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as u64)
     });
-    let index = SearchIndex::open_or_create(&paths.index)?;
-    let mut snapshot = Snapshot::new(index)?;
-    // Both reads are pinned. Ingest can publish while DuckDB executes the query.
-    let (catalog, catalog_error) = match catalog {
-        Ok((catalog, lease)) => {
-            drop(lease);
-            (Some(catalog), None)
-        }
-        Err(error) => (None, Some(error)),
-    };
-    if !args.no_pushdown {
-        snapshot = snapshot.with_trigrams(&paths);
-    }
-    let trigrams = snapshot.has_trigrams();
-    let binding = scan::Binding::new(snapshot, threads);
-    let connection = Connection::new(&binding, !args.no_pushdown, catalog.as_ref())?;
-    let result = connection.execute_user(&sql, trigrams).map_err(|error| {
-        if let Some(cause) = catalog_error
-            && format!("{error:#}").contains("Table with name sessions does not exist")
-        {
-            return error.context(format!("memex.sessions is unavailable: {cause:#}"));
-        }
-        error
-    })?;
+    let sources = federation::connect(
+        &paths,
+        &args.machines,
+        args.federated,
+        !args.no_pushdown,
+        threads,
+    )?;
+    let trigrams = sources.iter().any(|b| b.source.has_trigrams());
+    let catalog_errors = sources
+        .iter()
+        .filter_map(|b| {
+            b.source
+                .catalog_error()
+                .map(|error| format!("{}: {error}", b.machine))
+        })
+        .collect::<Vec<_>>();
+    let connection = Connection::new(
+        &sources,
+        threads,
+        !args.no_pushdown,
+        catalog_errors.is_empty(),
+    )?;
+    let result = connection
+        .execute_user(&sql, trigrams, &sources, !args.no_pushdown)
+        .map_err(|error| {
+            let message = format!("{error:#}").to_ascii_lowercase();
+            if !catalog_errors.is_empty()
+                && (message.contains("table with name sessions does not exist")
+                    || message.contains("function with name memex_session_catalog does not exist"))
+            {
+                return error.context(format!(
+                    "memex.sessions is unavailable: {}",
+                    catalog_errors.join(", ")
+                ));
+            }
+            error
+        })?;
     let mut out = BufWriter::new(io::stdout().lock());
     write_rows(&result, args.format, &mut out)?;
     out.flush()?;
     Ok(())
+}
+
+impl Local {
+    fn open(paths: &Paths, pushdown: bool) -> Result<Self> {
+        let catalog = pin_catalog(paths);
+        let mut snapshot = Snapshot::new(SearchIndex::open_existing(&paths.index)?)?;
+        // Both snapshots are pinned before releasing the ingest lease.
+        let catalog = catalog.map(|(catalog, _lease)| catalog);
+        if pushdown {
+            snapshot = snapshot.with_trigrams(paths);
+        }
+        Ok(Self { snapshot, catalog })
+    }
 }
 
 fn pin_catalog(paths: &Paths) -> Result<(catalog::Catalog, IngestLease)> {
@@ -132,11 +162,7 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(
-        binding: &scan::Binding,
-        pushdown: bool,
-        catalog: Option<&catalog::Catalog>,
-    ) -> Result<Self> {
+    fn new(sources: &[Binding], threads: u64, pushdown: bool, catalog: bool) -> Result<Self> {
         let mut environment = Owned::new(api().environment_destroy);
         call!(environment_create(environment.slot()))?;
         let mut instance = Owned::new(api().instance_destroy);
@@ -156,15 +182,48 @@ impl Connection {
         // #27753: scans that consume different predicates can otherwise share the same subplan.
         // Materialized CTEs also keep a single scan when DuckDB copies opaque bind data.
         session.configure("SET disabled_optimizers = 'common_subplan,cte_inlining'")?;
-        session.configure(&format!("SET threads = {}", binding.threads))?;
+        session.configure(&format!("SET threads = {threads}"))?;
         session.configure("SET lock_configuration = true")?;
-        scan::register(session.connection.raw(), binding, pushdown)?;
         session.configure("CREATE SCHEMA memex")?;
-        session.configure("CREATE VIEW memex.events AS SELECT * FROM memex_events()")?;
-        if let Some(catalog) = catalog {
-            catalog::register(session.connection.raw(), catalog, pushdown)?;
-            session
-                .configure("CREATE VIEW memex.sessions AS SELECT * FROM memex_session_catalog()")?;
+        let mut events = Vec::new();
+        let mut searches = Vec::new();
+        let mut sessions = Vec::new();
+        for (n, binding) in sources.iter().enumerate() {
+            // Machine IDs are validated before connection. Use numeric function suffixes
+            // so even case-distinct IDs have distinct DuckDB registrations.
+            let suffix = format!("_{n}");
+            scan::register(session.connection.raw(), binding, pushdown, &suffix)?;
+            let select = |call: String| {
+                format!(
+                    "SELECT *, '{}'::VARCHAR AS machine, {} AS origin_machine FROM {call}",
+                    binding.machine, binding.origin_expression
+                )
+            };
+            events.push(select(format!("memex_events{suffix}()")));
+            searches.push(select(format!("memex_search{suffix}(search_query)")));
+            if catalog {
+                let name = format!("memex_session_catalog{suffix}");
+                catalog::register(session.connection.raw(), binding, pushdown, &name)?;
+                sessions.push(select(format!("{name}()")));
+            }
+        }
+        session.configure(&format!(
+            "CREATE VIEW memex.events AS {}",
+            events.join(" UNION ALL ")
+        ))?;
+        session.configure("CREATE MACRO memex_events() AS TABLE SELECT * FROM memex.events")?;
+        session.configure(&format!(
+            "CREATE MACRO memex_search(search_query) AS TABLE {}",
+            searches.join(" UNION ALL ")
+        ))?;
+        if catalog {
+            session.configure(&format!(
+                "CREATE VIEW memex.sessions AS {}",
+                sessions.join(" UNION ALL ")
+            ))?;
+            session.configure(
+                "CREATE MACRO memex_session_catalog() AS TABLE SELECT * FROM memex.sessions",
+            )?;
         }
         Ok(session)
     }
@@ -176,7 +235,13 @@ impl Connection {
         call!(result_drain(result.raw(), &mut rows))
     }
 
-    fn execute_user(&self, sql: &str, trigrams: bool) -> Result<Owned> {
+    fn execute_user(
+        &self,
+        sql: &str,
+        trigrams: bool,
+        sources: &[Binding],
+        pushdown: bool,
+    ) -> Result<Owned> {
         let statement = self.parse_statement(sql)?;
         let mut kind = 0;
         call!(sql_statement_get_type(statement.raw(), &mut kind))?;
@@ -184,7 +249,17 @@ impl Connection {
             matches!(kind, duckdb::SELECT | duckdb::EXPLAIN),
             "memex sql accepts SELECT and EXPLAIN statements"
         );
+        if pushdown
+            && kind == duckdb::SELECT
+            && let Some(result) = rewrite::partial_aggregates(self, sql, sources)?
+        {
+            return Ok(result);
+        }
         if trigrams && let Some(rewritten) = rewrite::push_substring_counts(self, sql) {
+            let rewritten = self.parse_statement(&rewritten)?;
+            return self.execute_statement(&rewritten, &[]);
+        }
+        if let Some(rewritten) = rewrite::table_aliases(self, sql) {
             let rewritten = self.parse_statement(&rewritten)?;
             return self.execute_statement(&rewritten, &[]);
         }
@@ -221,7 +296,7 @@ impl Connection {
         Ok(result)
     }
 
-    fn scalar_text(&self, sql: &str, input: &str) -> Result<String> {
+    fn execute_text(&self, sql: &str, input: &str) -> Result<Owned> {
         let mut factory = ptr::null_mut();
         call!(connection_get_factory(self.connection.raw(), &mut factory))?;
         let mut parameter = Owned::new(api().value_destroy);
@@ -231,7 +306,11 @@ impl Connection {
             parameter.slot()
         ))?;
         let statement = self.parse_statement(sql)?;
-        let result = self.execute_statement(&statement, &[parameter.raw()])?;
+        self.execute_statement(&statement, &[parameter.raw()])
+    }
+
+    fn scalar_text(&self, sql: &str, input: &str) -> Result<String> {
+        let result = self.execute_text(sql, input)?;
         let mut chunk = Owned::new(api().data_chunk_destroy);
         call!(result_fetch_chunk(result.raw(), chunk.slot()))?;
         ensure!(!chunk.raw().is_null(), "missing DuckDB scalar result");

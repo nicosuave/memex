@@ -523,6 +523,16 @@ pub struct MultiMachineConfig {
     pub default: Vec<String>,
     /// Per-machine SSH request timeout.
     pub timeout_seconds: Option<u64>,
+    /// Explicit attribution of imported transcripts, evaluated by the SQL coordinator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcript_origins: Vec<TranscriptOrigin>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TranscriptOrigin {
+    pub machine: String,
+    pub path_prefix: String,
+    pub origin: String,
 }
 
 impl MultiMachineConfig {
