@@ -1,3 +1,6 @@
+#[path = "sql_cli/federation.rs"]
+mod federation;
+
 use memex::analytics::{analytics_path, backfill_from_index};
 use memex::config::Paths;
 use memex::index::SearchIndex;
@@ -146,6 +149,13 @@ fn event_metadata_queries_work_with_fast_and_stored_fields() {
 
     for runtime in runtimes() {
         for path in [root.path(), legacy.path()] {
+            compare(
+                path,
+                &runtime,
+                "select role, count(*) as n from memex.events where ts_ms >= 1001
+                 group by role order by role",
+                json!([{"role":"tool_result","n":2},{"role":"tool_use","n":1},{"role":"user","n":1}]),
+            );
             compare(
                 path,
                 &runtime,

@@ -1,4 +1,5 @@
 use super::duckdb::{BIGINT, Handle, Opaque, Owned, Str, VARCHAR, api, call};
+use super::federation::{Binding, RemoteScan, Request, Source};
 use super::scan::{
     BETWEEN, COLUMN_REF, CONSTANT, EQUAL, GE, GREATER, IN, LE, LESS, OR, callback, child,
     column_comparison, constant, expr_type, filter_column_index, logical_type, string_literal,
@@ -8,12 +9,13 @@ use crate::analytics::AnalyticsStore;
 use anyhow::{Context, Result, anyhow, ensure};
 use once_cell::sync::OnceCell;
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-const COLUMNS: &[(&str, u32)] = &[
+pub(super) const COLUMNS: &[(&str, u32)] = &[
     ("source", VARCHAR),
     ("session_id", VARCHAR),
     ("source_path", VARCHAR),
@@ -30,24 +32,93 @@ const COLUMNS: &[(&str, u32)] = &[
 ];
 
 mod cursor;
+pub(super) use cursor::Scan as CatalogScan;
 
 const IS_NULL: u32 = 14;
 const IS_NOT_NULL: u32 = 15;
 const AND: u32 = 50;
-const FUNCTION_NAME: &str = "memex_session_catalog";
+
 // SQLite before 3.32 defaults to 999 bind variables.
 const MAX_SQLITE_PARAMETERS: usize = 999;
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Parameter {
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(super) enum Parameter {
     Text(String),
     Integer(i64),
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Predicate {
-    sql: String,
-    values: Vec<Parameter>,
+// Only structured predicates cross SSH. Identifiers and operators come from the
+// peer's own schema and all values are bound with SQLite parameters.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(super) enum Predicate {
+    Compare(usize, u32, Parameter),
+    Null(usize, bool),
+    In(usize, Vec<Parameter>),
+    Between(usize, Parameter, Parameter),
+    Group { any: bool, clauses: Vec<Predicate> },
+}
+
+impl Predicate {
+    fn render(&self, values: &mut Vec<Parameter>) -> Result<String> {
+        let column = |index: usize| -> Result<String> {
+            let &(name, kind) = COLUMNS
+                .get(index)
+                .context("invalid catalog predicate column")?;
+            Ok(if kind == VARCHAR {
+                format!("{name} COLLATE BINARY")
+            } else {
+                name.to_owned()
+            })
+        };
+        Ok(match self {
+            Self::Compare(index, op, value) => {
+                let operator = match *op {
+                    EQUAL => "=",
+                    LESS => "<",
+                    LE => "<=",
+                    GREATER => ">",
+                    GE => ">=",
+                    _ => anyhow::bail!("invalid catalog comparison"),
+                };
+                values.push(value.clone());
+                format!("{} {operator} ?", column(*index)?)
+            }
+            Self::Null(index, negated) => format!(
+                "{} IS {}NULL",
+                column(*index)?,
+                if *negated { "NOT " } else { "" }
+            ),
+            Self::In(index, keys) => {
+                values.extend_from_slice(keys);
+                format!(
+                    "{} IN ({})",
+                    column(*index)?,
+                    vec!["?"; keys.len()].join(", ")
+                )
+            }
+            Self::Between(index, lo, hi) => {
+                values.extend([lo.clone(), hi.clone()]);
+                format!("{} BETWEEN ? AND ?", column(*index)?)
+            }
+            Self::Group { any, clauses } => {
+                let terms = clauses
+                    .iter()
+                    .map(|p| p.render(values))
+                    .collect::<Result<Vec<_>>>()?;
+                format!("({})", terms.join(if *any { " OR " } else { " AND " }))
+            }
+        })
+    }
+}
+
+fn column(index: u64) -> Result<(&'static str, u32)> {
+    if index == u64::MAX {
+        return Ok(("rowid", BIGINT));
+    }
+    COLUMNS
+        .get(usize::try_from(index)?)
+        .copied()
+        .context("invalid session catalog column")
 }
 
 pub(super) struct Catalog {
@@ -63,7 +134,41 @@ impl Catalog {
         })
     }
 
-    fn count(&self) -> Result<u64> {
+    pub(super) fn open(&self, projection: &[u64], predicates: &[Predicate]) -> Result<CatalogScan> {
+        let projection = projection
+            .iter()
+            .copied()
+            .map(column)
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(!projection.is_empty(), "empty session projection");
+        let mut sql = format!(
+            "SELECT {} FROM main.sessions",
+            projection
+                .iter()
+                .map(|&(name, _)| name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let mut values = Vec::new();
+        let mut terms = Vec::new();
+        for predicate in predicates {
+            let before = values.len();
+            let term = predicate.render(&mut values)?;
+            if values.len() > MAX_SQLITE_PARAMETERS {
+                // DuckDB rechecks everything. A large key set can safely be skipped.
+                values.truncate(before);
+            } else {
+                terms.push(term);
+            }
+        }
+        if !terms.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&terms.join(" AND "));
+        }
+        CatalogScan::open(self.snapshot.clone(), &sql, &values, projection)
+    }
+
+    pub(super) fn count(&self) -> Result<u64> {
         self.count
             .get_or_try_init(|| {
                 let snapshot = self
@@ -83,15 +188,17 @@ struct BindData {
 }
 
 /// The registered function borrows the catalog until its DuckDB connection is destroyed.
-pub(super) fn register(connection: Handle, catalog: &Catalog, pushdown: bool) -> Result<()> {
+pub(super) fn register(
+    connection: Handle,
+    catalog: &Binding,
+    pushdown: bool,
+    name: &str,
+) -> Result<()> {
     let mut factory = ptr::null_mut();
     call!(connection_get_factory(connection, &mut factory))?;
     let mut function = Owned::new(api().table_function_destroy);
     call!(table_function_create(factory, function.slot()))?;
-    call!(table_function_set_name(
-        function.raw(),
-        &Str::new(FUNCTION_NAME)
-    ))?;
+    call!(table_function_set_name(function.raw(), &Str::new(name)))?;
     let mut userdata = Opaque {
         ptr: ptr::from_ref(catalog).cast_mut().cast(),
         destroy: None,
@@ -119,7 +226,7 @@ pub(super) fn register(connection: Handle, catalog: &Catalog, pushdown: bool) ->
         function.raw()
     ))?;
     if pushdown && let Some(filters) = &api().runtime_string_filters {
-        filters.wrap_registered(connection, FUNCTION_NAME)?;
+        filters.wrap_registered(connection, name)?;
     }
     Ok(())
 }
@@ -140,10 +247,10 @@ unsafe extern "C" fn bind(info: Handle, out: Handle, context: Handle, error: *mu
         }
         let mut catalog = ptr::null_mut();
         call!(function_bind_get_user_data(info, &mut catalog))?;
-        let catalog = unsafe { &*catalog.cast::<Catalog>() };
+        let catalog = unsafe { &*catalog.cast::<Binding>() };
         call!(table_function_bind_set_cardinality(
             out,
-            catalog.count()?,
+            catalog.source.session_count()?,
             true
         ))?;
         transfer(BindData::default(), |ptr| {
@@ -176,7 +283,7 @@ unsafe extern "C" fn push_filters(info: Handle, context: Handle, error: *mut Han
             call!(table_function_filter_pushdown_get_filter(
                 info, index, &mut expr
             ))?;
-            if let Some(predicate) = translate(info, expr, &text, &integer)? {
+            if let Some(predicate) = translate(info, expr, &text, &integer, 0)? {
                 predicates.insert(predicate);
             }
         }
@@ -224,20 +331,22 @@ fn translate(
     expr: Handle,
     text: &Owned,
     integer: &Owned,
+    depth: usize,
 ) -> Result<Option<Predicate>> {
+    // Retain deeply nested expressions in DuckDB. Both SQLite and the
+    // peer JSON decoder have finite stacks for nested boolean groups.
+    if depth >= 16 {
+        return Ok(None);
+    }
     let op = expr_type(expr)?;
     if let Some((index, op, value)) = column_comparison(info, expr, op)? {
-        let Some(&(name, kind)) = COLUMNS.get(index as usize) else {
+        let index = index as usize;
+        let Some(&(_, kind)) = COLUMNS.get(index) else {
             return Ok(None);
         };
-        let operator = match op {
-            EQUAL => "=",
-            LESS if kind == BIGINT => "<",
-            LE if kind == BIGINT => "<=",
-            GREATER if kind == BIGINT => ">",
-            GE if kind == BIGINT => ">=",
-            _ => return Ok(None),
-        };
+        if op != EQUAL && kind != BIGINT {
+            return Ok(None);
+        }
         let Some(value) = literal(value, kind, text, integer)? else {
             return Ok(None);
         };
@@ -253,15 +362,7 @@ fn translate(
                 return Ok(None);
             }
         }
-        let collation = if kind == VARCHAR {
-            " COLLATE BINARY"
-        } else {
-            ""
-        };
-        return Ok(Some(Predicate {
-            sql: format!("{name}{collation} {operator} ?"),
-            values: vec![value],
-        }));
+        return Ok(Some(Predicate::Compare(index, op, value)));
     }
     if !matches!(op, IN | OR | AND | BETWEEN | IS_NULL | IS_NOT_NULL) {
         return Ok(None);
@@ -273,37 +374,28 @@ fn translate(
             return Ok(None);
         }
         let mut clauses = Vec::new();
-        let mut values = Vec::new();
         for index in 0..count {
-            let Some(predicate) = translate(info, child(expr, index)?, text, integer)? else {
+            let Some(predicate) = translate(info, child(expr, index)?, text, integer, depth + 1)?
+            else {
                 return Ok(None);
             };
-            clauses.push(predicate.sql);
-            values.extend(predicate.values);
+            clauses.push(predicate);
         }
-        let separator = if op == OR { " OR " } else { " AND " };
-        return Ok(Some(Predicate {
-            sql: format!("({})", clauses.join(separator)),
-            values,
+        return Ok(Some(Predicate::Group {
+            any: op == OR,
+            clauses,
         }));
     }
     let reference = child(expr, 0)?;
     if expr_type(reference)? != COLUMN_REF {
         return Ok(None);
     }
-    let Some(&(name, kind)) = COLUMNS.get(filter_column_index(info, reference)? as usize) else {
+    let index = filter_column_index(info, reference)? as usize;
+    let Some(&(_, kind)) = COLUMNS.get(index) else {
         return Ok(None);
     };
     if matches!(op, IS_NULL | IS_NOT_NULL) {
-        let operator = if op == IS_NULL {
-            "IS NULL"
-        } else {
-            "IS NOT NULL"
-        };
-        return Ok(Some(Predicate {
-            sql: format!("{name} {operator}"),
-            values: Vec::new(),
-        }));
+        return Ok(Some(Predicate::Null(index, op == IS_NOT_NULL)));
     }
     if count < 2 || count > MAX_SQLITE_PARAMETERS as u64 + 1 || (op == BETWEEN && count != 3) {
         return Ok(None);
@@ -318,26 +410,24 @@ fn translate(
         };
         values.push(value);
     }
-    let sql = if op == BETWEEN {
+    Ok(Some(if op == BETWEEN {
         // DuckDB retains the original inclusivity checks.
-        format!("{name} BETWEEN ? AND ?")
+        Predicate::Between(index, values[0].clone(), values[1].clone())
     } else {
-        let collation = if kind == VARCHAR {
-            " COLLATE BINARY"
-        } else {
-            ""
-        };
-        let placeholders = vec!["?"; values.len()].join(", ");
-        format!("{name}{collation} IN ({placeholders})")
-    };
-    Ok(Some(Predicate { sql, values }))
+        Predicate::In(index, values)
+    }))
+}
+
+enum Scan {
+    Local(CatalogScan),
+    Remote(RemoteScan),
 }
 
 unsafe extern "C" fn init(info: Handle, _: Handle, error: *mut Handle) {
     callback(error, || {
         let mut catalog = ptr::null_mut();
         call!(table_function_init_global_get_user_data(info, &mut catalog))?;
-        let catalog = unsafe { &*catalog.cast::<Catalog>() };
+        let catalog = unsafe { &*catalog.cast::<Binding>() };
         let mut data = ptr::null_mut();
         call!(table_function_init_global_get_bind_data(info, &mut data))?;
         let data = unsafe { &*data.cast::<BindData>() };
@@ -355,60 +445,50 @@ unsafe extern "C" fn init(info: Handle, _: Handle, error: *mut Handle) {
                 call!(table_function_init_global_get_column_index(
                     info, position, &mut index
                 ))?;
-                if index == u64::MAX {
-                    return Ok(("rowid", BIGINT));
-                }
-                COLUMNS
-                    .get(index as usize)
-                    .copied()
-                    .context("invalid session catalog column")
+                Ok(index)
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut sql = format!(
-            "SELECT {} FROM main.sessions",
-            projection
-                .iter()
-                .map(|&(name, _)| name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        let mut parameter_count = predicates.iter().map(|p| p.values.len()).sum::<usize>();
-        let mut where_clauses = Vec::new();
-        let mut values = Vec::new();
-        if parameter_count <= MAX_SQLITE_PARAMETERS {
-            where_clauses.extend(predicates.iter().map(|p| p.sql.clone()));
-            values.extend(predicates.iter().flat_map(|p| p.values.iter().cloned()));
-        } else {
-            parameter_count = 0;
-        }
+        let mut filters_to_apply = predicates.iter().cloned().collect::<Vec<_>>();
         drop(predicates);
         if let Some(filters) = &api().runtime_string_filters {
-            for (index, &(name, kind)) in COLUMNS.iter().enumerate() {
+            for (index, &(_, kind)) in COLUMNS.iter().enumerate() {
                 if kind != VARCHAR {
                     continue;
                 }
                 let keys = unsafe { filters.values(info, index as u64)? };
                 if keys.is_empty()
                     || keys.iter().any(|key| key.contains('\0'))
-                    || keys.len() > MAX_SQLITE_PARAMETERS - parameter_count
+                    || keys.len() > MAX_SQLITE_PARAMETERS
                 {
                     continue;
                 }
-                let placeholders = vec!["?"; keys.len()].join(", ");
-                where_clauses.push(format!("{name} COLLATE BINARY IN ({placeholders})"));
-                parameter_count += keys.len();
-                values.extend(keys.into_iter().map(Parameter::Text));
+                filters_to_apply.push(Predicate::In(
+                    index,
+                    keys.into_iter().map(Parameter::Text).collect(),
+                ));
             }
         }
-        if !where_clauses.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&where_clauses.join(" AND "));
-        }
-        ensure!(
-            !projection.is_empty(),
-            "the session scan requires a DuckDB output vector"
-        );
-        let scan = cursor::Scan::open(catalog.snapshot.clone(), &sql, &values, projection)?;
+        let scan = match &catalog.source {
+            Source::Local(local) => {
+                Scan::Local(local.sessions()?.open(&projection, &filters_to_apply)?)
+            }
+            Source::Remote(peer) => {
+                if !super::federation::fits_request(&filters_to_apply)? {
+                    filters_to_apply.clear();
+                }
+                let types = projection
+                    .iter()
+                    .map(|&i| Ok(column(i)?.1))
+                    .collect::<Result<Vec<_>>>()?;
+                Scan::Remote(peer.scan(
+                    Request::Sessions {
+                        projection,
+                        predicates: filters_to_apply,
+                    },
+                    types,
+                )?)
+            }
+        };
         transfer(scan, |ptr| {
             call!(table_function_init_global_set_global_state(info, ptr))
         })
@@ -422,7 +502,9 @@ unsafe extern "C" fn execute(info: Handle, _: Handle, error: *mut Handle) {
         call!(table_function_exec_get_global_state(info, &mut scan))?;
         call!(table_function_exec_get_output_chunk(info, &mut chunk))?;
         // The table function uses DuckDB's default of one worker per scan.
-        let scan = unsafe { &mut *scan.cast::<cursor::Scan>() };
-        scan.fill(chunk)
+        match unsafe { &mut *scan.cast::<Scan>() } {
+            Scan::Local(scan) => scan.fill(chunk),
+            Scan::Remote(scan) => scan.fill(chunk),
+        }
     });
 }

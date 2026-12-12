@@ -51,6 +51,7 @@ memex search "tantivy corruption"             # configured defaults
 memex search "tantivy corruption" --machine mini
 memex usage --machine local --machine mini
 memex sessions --machine local --machine mini --limit 20
+memex sql --machine local --machine mini "select machine, count(*) from memex.sessions group by machine"
 ```
 
 Lexical search, the default, merges machines by relevance score: every machine scores with
@@ -69,7 +70,11 @@ so its list can be short. Use
 filesystem. `sessions --count` retains its single-machine
 behavior and defaults to local. Both peers need a version supporting federated session lists.
 
-Unavailable machines produce partial results with a warning. Remote token usage requires
+[Federated SQL](sql.md#multiple-machines) uses the same default machines and SSH
+settings as search. Use `--machine local` for this machine only or repeat
+`--machine` to choose a specific set. A failed peer aborts the query.
+
+For search and session lists, unavailable machines produce partial results with a warning. Remote token usage requires
 `token_usage = true` in that machine's memex config. The index backend is intentionally
 separate from the control transport so an immutable S3 split backend can replace
 `type = "remote"` later while SSH continues to handle indexing and resume.

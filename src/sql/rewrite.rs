@@ -1,12 +1,55 @@
-//! Split a plain filtered count into an independent scan for trigram pushdown.
+//! Conservative rewrites using DuckDB's own parsed SQL trees.
+mod aggregate;
 use super::Connection;
 use crate::sql_index::{literal_like, substring_grams};
+pub(super) use aggregate::partial_aggregates;
 use serde_json::Value;
 
 const SERIALIZE: &str = "SELECT CAST(json_serialize_sql(?) AS VARCHAR)";
 const DESERIALIZE: &str = "SELECT json_deserialize_sql(CAST(? AS JSON))";
 const COUNT_TEMPLATE: &str = "SELECT (SELECT count(*) FROM memex.events WHERE false)";
 const LOCATION: &[&str] = &["query_location", "query_location_length"];
+
+// DuckDB expands table macros into unnamed subqueries. Preserve the public
+// table functions' implicit aliases, without touching explicit aliases or
+// matching text inside string literals, comments or other identifiers.
+pub(super) fn table_aliases(connection: &Connection, sql: &str) -> Option<String> {
+    const FUNCTIONS: [&str; 3] = ["memex_events", "memex_search", "memex_session_catalog"];
+    fn visit(node: &mut Value, changed: &mut bool) {
+        if node["type"] == "TABLE_FUNCTION"
+            && node["alias"] == ""
+            && let Some(name) = FUNCTIONS
+                .iter()
+                .find(|name| name_is(&node["function"], &[name]))
+        {
+            node["alias"] = Value::from(*name);
+            *changed = true;
+        }
+        match node {
+            Value::Object(fields) => fields.values_mut().for_each(|child| visit(child, changed)),
+            Value::Array(items) => items.iter_mut().for_each(|child| visit(child, changed)),
+            _ => {}
+        }
+    }
+    if !sql
+        .as_bytes()
+        .windows(6)
+        .any(|word| word.eq_ignore_ascii_case(b"memex_"))
+    {
+        return None;
+    }
+    let (prefix, select) = explain_prefix(sql);
+    let mut tree = serialize(connection, select)?;
+    let mut changed = false;
+    visit(&mut tree, &mut changed);
+    if !changed {
+        return None;
+    }
+    let rewritten = connection
+        .scalar_text(DESERIALIZE, &tree.to_string())
+        .ok()?;
+    Some(format!("{prefix}{rewritten}"))
+}
 
 pub(super) fn push_substring_counts(connection: &Connection, sql: &str) -> Option<String> {
     if !sql

@@ -1,6 +1,7 @@
 use super::duckdb::{Handle, Opaque, Owned, Str, UBIGINT, VARCHAR, api, call};
+use super::federation::{Binding, RemoteScan, Request, Source};
 use crate::sql_index::{
-    COLUMNS, Cell, Column, Cursor, ScanPlan, Scope, Snapshot, literal_like, substring_grams,
+    COLUMNS, Cell, Column, Cursor, ScanPlan, Scope, literal_like, substring_grams,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
@@ -9,20 +10,16 @@ use std::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub(super) struct Binding {
-    snapshot: Snapshot,
-    pub threads: u64,
-}
-
-impl Binding {
-    pub fn new(snapshot: Snapshot, threads: u64) -> Self {
-        Self { snapshot, threads }
-    }
-}
-pub(super) fn register(connection: Handle, binding: &Binding, pushdown: bool) -> Result<()> {
+pub(super) fn register(
+    connection: Handle,
+    binding: &Binding,
+    pushdown: bool,
+    suffix: &str,
+) -> Result<()> {
     let mut factory = ptr::null_mut();
     call!(connection_get_factory(connection, &mut factory))?;
     for (name, full_text) in [("memex_events", false), ("memex_search", true)] {
+        let name = &format!("{name}{suffix}");
         let mut function = Owned::new(api().table_function_destroy);
         call!(table_function_create(factory, function.slot()))?;
         call!(table_function_set_name(function.raw(), &Str::new(name)))?;
@@ -131,6 +128,35 @@ struct BindData {
     fts: Option<String>,
     string_columns: Vec<Column>,
     trigrams: bool,
+    remote: bool,
+}
+
+impl BindData {
+    fn try_filter(&self, scope: &mut Scope, apply: impl FnOnce(&mut Scope)) -> Result<bool> {
+        if self.remote {
+            let mut narrowed = scope.clone();
+            apply(&mut narrowed);
+            if !super::federation::fits_request(&(&narrowed, &self.fts))? {
+                return Ok(false);
+            }
+            *scope = narrowed;
+        } else {
+            apply(scope);
+        }
+        Ok(true)
+    }
+
+    fn try_terms(
+        &self,
+        scope: &mut Scope,
+        column: Column,
+        values: BTreeSet<String>,
+    ) -> Result<bool> {
+        if !values.iter().all(|value| Scope::indexable_term(value)) {
+            return Ok(false);
+        }
+        self.try_filter(scope, |scope| scope.narrow_strings(column, values))
+    }
 }
 
 unsafe extern "C" fn bind_events(info: Handle, out: Handle, context: Handle, error: *mut Handle) {
@@ -177,20 +203,21 @@ fn bind(info: Handle, out: Handle, context: Handle, full_text: bool) -> Result<(
         // Give DuckDB the size of the pinned index for join ordering.
         call!(table_function_bind_set_cardinality(
             out,
-            binding.snapshot.live_rows(),
+            binding.source.live_rows(),
             false
         ))?;
     }
     let string_columns = COLUMNS
         .iter()
         .map(|&(_, col)| col)
-        .filter(|col| binding.snapshot.supports_text_equality(*col))
+        .filter(|col| binding.source.supports_text_equality(*col))
         .collect();
     let data = BindData {
         scope: Mutex::new(Scope::default()),
         fts,
         string_columns,
-        trigrams: binding.snapshot.has_trigrams(),
+        trigrams: binding.source.has_trigrams(),
+        remote: matches!(binding.source, Source::Remote(_)),
     };
     transfer(data, |ptr| call!(function_bind_set_bind_data(info, ptr)))
 }
@@ -327,14 +354,14 @@ unsafe extern "C" fn push_filters(info: Handle, _: Handle, error: *mut Handle) {
                 narrow_between(info, expr, &mut scope)?;
             } else if matches!(op, IN | OR) {
                 if let Some((column, values)) = string_terms(info, expr, op, &data.string_columns)?
+                    && data.try_terms(&mut scope, column, values)?
                 {
-                    scope.narrow_strings(column, values);
                     call!(table_function_filter_pushdown_accept(info, i))?;
                 }
             } else if op == FUNCTION && data.trigrams {
                 if let Some(grams) = substring_filter(info, expr)? {
                     // DuckDB retains the exact predicate over the candidates.
-                    scope.narrow_substring(grams);
+                    data.try_filter(&mut scope, |scope| scope.narrow_substring(grams))?;
                 }
             } else if let Some((column, op, value)) = comparison(info, expr, op)? {
                 if column.number().is_some() {
@@ -355,8 +382,8 @@ unsafe extern "C" fn push_filters(info: Handle, _: Handle, error: *mut Handle) {
                 } else if op == EQUAL
                     && data.string_columns.contains(&column)
                     && let Some(value) = string_literal(value)?
+                    && data.try_terms(&mut scope, column, BTreeSet::from([value]))?
                 {
-                    scope.equal(column, value);
                     call!(table_function_filter_pushdown_accept(info, i))?;
                 }
             }
@@ -503,7 +530,12 @@ fn narrow_between(info: Handle, expr: Handle, scope: &mut Scope) -> Result<()> {
     Ok(())
 }
 
-struct Scan {
+enum Scan {
+    Local(LocalScan),
+    Remote(Mutex<RemoteScan>),
+}
+
+struct LocalScan {
     plan: ScanPlan,
     next: AtomicUsize,
 }
@@ -546,16 +578,41 @@ unsafe extern "C" fn init_global(info: Handle, _: Handle, error: *mut Handle) {
                 if data.string_columns.contains(&column) {
                     let values = unsafe { filters.values(info, index as u64)? };
                     if !values.is_empty() {
-                        scope.narrow_strings(column, values.into_iter().collect());
+                        data.try_terms(&mut scope, column, values.into_iter().collect())?;
                     }
                 }
             }
         }
-        let plan = ScanPlan::new(&binding.snapshot, &scope, data.fts.as_deref(), projection)?;
-        let threads = binding.threads.min(plan.job_count().max(1) as u64);
-        let scan = Scan {
-            plan,
-            next: AtomicUsize::new(0),
+        let (scan, threads) = match &binding.source {
+            Source::Local(local) => {
+                let plan = ScanPlan::new(&local.snapshot, &scope, data.fts.as_deref(), projection)?;
+                let threads = binding.threads.min(plan.job_count().max(1) as u64);
+                (
+                    Scan::Local(LocalScan {
+                        plan,
+                        next: AtomicUsize::new(0),
+                    }),
+                    threads,
+                )
+            }
+            Source::Remote(peer) => {
+                let types = projection
+                    .iter()
+                    .map(|col| {
+                        if col.number().is_some() {
+                            UBIGINT
+                        } else {
+                            VARCHAR
+                        }
+                    })
+                    .collect();
+                let request = Request::Events {
+                    scope,
+                    fts: data.fts.clone(),
+                    projection,
+                };
+                (Scan::Remote(Mutex::new(peer.scan(request, types)?)), 1)
+            }
         };
         call!(table_function_init_global_set_max_threads(info, threads))?;
         transfer(scan, |ptr| {
@@ -582,7 +639,13 @@ unsafe extern "C" fn execute(info: Handle, _: Handle, error: *mut Handle) {
         call!(table_function_exec_get_output_chunk(info, &mut chunk))?;
         let scan = unsafe { &*scan.cast::<Scan>() };
         let local = unsafe { &mut *local.cast::<Cursor>() };
-        scan.fill(local, chunk)
+        match scan {
+            Scan::Local(scan) => scan.fill(local, chunk),
+            Scan::Remote(scan) => scan
+                .lock()
+                .map_err(|_| anyhow::anyhow!("remote scan poisoned"))?
+                .fill(chunk),
+        }
     });
 }
 
@@ -694,7 +757,7 @@ impl Output {
     }
 }
 
-impl Scan {
+impl LocalScan {
     fn fill(&self, local: &mut Cursor, chunk: Handle) -> Result<()> {
         let capacity = api().vector_size;
         let outputs = self

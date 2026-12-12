@@ -3753,12 +3753,12 @@ fn ensure_private_dir(dir: &std::path::Path) -> bool {
         .is_ok_and(|metadata| metadata.is_dir() && crate::native::owned_private(&metadata))
 }
 
-fn rpc(
+pub(crate) fn spawn_rpc(
     paths: &Paths,
     machine: &MachineConfig,
-    operation: RpcOperation,
     timeout: Duration,
-) -> Result<RpcPayload> {
+    sql_stream: bool,
+) -> Result<std::process::Child> {
     validate_machine(machine)?;
     if !machine.uses_remote_index() {
         bail!(
@@ -3774,16 +3774,30 @@ fn rpc(
     let target = machine
         .ssh_target()
         .ok_or_else(|| anyhow!("machine '{}' has no SSH control transport", machine.id))?;
-    let command = format!("{} rpc", machine.command());
-    let mut child = Command::new("ssh")
+    let suffix = if sql_stream { " --sql-stream" } else { "" };
+    let command = format!("{} rpc{suffix}", machine.command());
+    Command::new("ssh")
         .args(["-T", "-o", "BatchMode=yes"])
         .args(ssh_connection_options(&paths.state, timeout))
         .args(["--", target, &command])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(if sql_stream {
+            Stdio::inherit()
+        } else {
+            Stdio::piped()
+        })
         .spawn()
-        .with_context(|| format!("failed to start SSH for '{}'", machine.id))?;
+        .with_context(|| format!("failed to start SSH for '{}'", machine.id))
+}
+
+fn rpc(
+    paths: &Paths,
+    machine: &MachineConfig,
+    operation: RpcOperation,
+    timeout: Duration,
+) -> Result<RpcPayload> {
+    let mut child = spawn_rpc(paths, machine, timeout, false)?;
     let usage_progress = matches!(&operation,
         RpcOperation::HomeActivity { request, .. } if request.metric == crate::web::ActivityMetric::Tokens);
     let request = serde_json::to_vec(&RpcRequest {
@@ -5920,7 +5934,7 @@ mod tests {
         let config = UserConfig {
             multi_machine: MultiMachineConfig {
                 default: vec!["mini".to_string()],
-                timeout_seconds: None,
+                ..MultiMachineConfig::default()
             },
             machines: vec![machine("mini")],
             ..UserConfig::default()

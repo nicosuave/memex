@@ -725,9 +725,32 @@ impl SearchIndex {
     }
 
     pub fn open_or_create(dir: &Path) -> Result<Self> {
+        Self::open_published(dir, Self::open_or_create_legacy)
+    }
+
+    /// A query must never create an empty index or read stale flat files
+    /// when a published generation pointer is unreadable.
+    pub(crate) fn open_existing(dir: &Path) -> Result<Self> {
+        Self::open_published(dir, |dir| {
+            match fs::symlink_metadata(dir.join(CURRENT_FILE)) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+                Ok(_) => bail!("invalid or unreadable CURRENT in {}", dir.display()),
+            }
+            if !dir.join("meta.json").is_file() {
+                bail!(
+                    "no committed Memex index in {}; run memex index first",
+                    dir.display()
+                );
+            }
+            Self::open_legacy(dir, false)
+        })
+    }
+
+    fn open_published(dir: &Path, legacy: fn(&Path) -> Result<Self>) -> Result<Self> {
         loop {
             let Some(generation) = resolve_current_generation(dir) else {
-                return Self::open_or_create_legacy(dir);
+                return legacy(dir);
             };
             match open_sealed_generation(&generation) {
                 Ok(index) => return Ok(index),
@@ -879,26 +902,30 @@ impl SearchIndex {
         fs::create_dir_all(dir)?;
         let meta_path = dir.join("meta.json");
         if meta_path.exists() {
-            let index = Index::open_in_dir(dir)?;
-            if !schema_is_current(&index.schema()) {
-                return Err(stale_schema_error(dir));
-            }
-            let fields = load_fields(index.schema())?;
-            check_term_dictionary_format(&index, &fields, dir)?;
-            Ok(Self {
-                index,
-                fields,
-                snapshot_version: snapshot_version_for_path(dir),
-                writable: true,
-                pending_generation: None,
-                _generation_lease: None,
-                defer_merges: false,
-                bulk_rebuild: false,
-                shared_reader: Arc::new(OnceLock::new()),
-            })
+            Self::open_legacy(dir, true)
         } else {
             create_index_in_dir(dir)
         }
+    }
+
+    fn open_legacy(dir: &Path, writable: bool) -> Result<Self> {
+        let index = Index::open_in_dir(dir)?;
+        if !schema_is_current(&index.schema()) {
+            return Err(stale_schema_error(dir));
+        }
+        let fields = load_fields(index.schema())?;
+        check_term_dictionary_format(&index, &fields, dir)?;
+        Ok(Self {
+            index,
+            fields,
+            snapshot_version: snapshot_version_for_path(dir),
+            writable,
+            pending_generation: None,
+            _generation_lease: None,
+            defer_merges: false,
+            bulk_rebuild: false,
+            shared_reader: Arc::new(OnceLock::new()),
+        })
     }
 
     /// Return a cheap identity for the last committed lexical index snapshot.

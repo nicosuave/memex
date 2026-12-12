@@ -65,6 +65,8 @@ fn federated_search_uses_the_configured_ssh_rpc_backend() {
 
     let binary = memex_binary();
     let index_output = Command::new(&binary)
+        // Automatic source discovery must not import the developer's transcripts.
+        .env("HOME", temp.path())
         .args(["index", "--source"])
         .arg(&empty_source)
         .args([

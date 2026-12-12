@@ -16,6 +16,8 @@ use tantivy::schema::{Field, IndexRecordOption, Value};
 use tantivy::store::StoreReader;
 use tantivy::{DocId, DocSet, Searcher, TERMINATED, TantivyDocument, Term};
 
+mod aggregate;
+pub(crate) use aggregate::{AggregatePlan, Measure, Partial};
 mod trigram;
 pub use trigram::{build as build_trigrams, literal_like, substring_grams};
 
@@ -65,7 +67,9 @@ impl Snapshot {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum Column {
     Ts,
     Source,
@@ -168,7 +172,7 @@ impl Column {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Scope {
     numbers: BTreeMap<Column, (u64, u64)>,
     strings: BTreeMap<Column, BTreeSet<String>>,
@@ -177,6 +181,12 @@ pub struct Scope {
 }
 
 impl Scope {
+    // Raw-token STRING fields still obey Tantivy's tokenizer byte limit.
+    // A missing overlong term cannot prove the stored value didn't match.
+    pub(crate) fn indexable_term(value: &str) -> bool {
+        value.len() <= tantivy::tokenizer::MAX_TOKEN_LEN
+    }
+
     pub fn exclude_all(&mut self) {
         self.empty = true;
     }

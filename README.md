@@ -49,8 +49,8 @@ Search defaults to conversations and JSONL output. Embeddings, plaintext reasoni
 and token tracking are off by default. Searches refresh stale indexes automatically;
 for background indexing, run `memex daemon enable --continuous`.
 
-Use [`memex sql`](docs/sql.md) to query the committed local index with DuckDB,
-including joins, aggregations, and full-text search within SQL.
+Use [`memex sql`](docs/sql.md) to query committed events and sessions with DuckDB.
+SQL uses the same machines as search by default. Use `--machine local` for this machine only.
 
 ## Engine support
 
@@ -255,11 +255,13 @@ for client setup, OAuth, remote access, and the retrieval tool contracts.
 
 Each machine keeps its own index. Memex queries configured machines over SSH and
 returns results with their originating machine attached. Unavailable machines
-produce partial results with a warning.
+produce partial search results with a warning. SQL fails if a selected peer is
+unavailable so an aggregate cannot silently omit a machine.
 
 ```bash
 memex search "deployment rollback" --machine mini
 memex session SESSION_ID --machine mini
+memex sql "select machine, count(*) from memex.sessions group by machine"
 ```
 
 Install Memex on each machine and add its SSH configuration to

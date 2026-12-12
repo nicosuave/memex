@@ -448,7 +448,9 @@ pub(super) unsafe fn set_callback_error(error: *mut Handle, text: &str) {
     if !error.is_null() && !unsafe { (*error).is_null() } {
         let api = api();
         unsafe {
-            (api.error_info_set_code)(*error, 8001);
+            // DUCKDB_V2_ERROR_IO_GENERAL. A failed reader (e.g. SSH timeout)
+            // is not a DuckDB internal assertion.
+            (api.error_info_set_code)(*error, 1004);
             (api.error_info_set_text)(*error, &Str::new(text));
         }
     }
