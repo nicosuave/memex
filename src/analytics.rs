@@ -536,6 +536,17 @@ impl AnalyticsStore {
         Ok(count.max(0) as u64)
     }
 
+    pub(crate) fn pin_sql_catalog(path: &Path) -> Result<Connection> {
+        let store = Self::open_read_only(path)?;
+        store.conn.execute_batch("BEGIN DEFERRED")?;
+        // Reading the completeness marker pins the SQLite snapshot.
+        anyhow::ensure!(
+            store.complete()?,
+            "session catalog is incomplete; run memex analytics-backfill"
+        );
+        Ok(store.conn)
+    }
+
     pub fn is_ready(path: impl AsRef<Path>) -> bool {
         Self::open_read_only(path)
             .and_then(|store| store.session_count())

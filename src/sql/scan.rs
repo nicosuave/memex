@@ -3,6 +3,7 @@ use crate::sql_index::{
     COLUMNS, Cell, Column, Cursor, ScanPlan, Scope, Snapshot, literal_like, substring_grams,
 };
 use anyhow::{Context, Result, ensure};
+use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::Mutex;
@@ -67,16 +68,22 @@ pub(super) fn register(connection: Handle, binding: &Binding, pushdown: bool) ->
                 function.raw(),
                 push_filters
             ))?;
+            if let Some(filters) = &api().runtime_string_filters {
+                filters.enable(function.raw())?;
+            }
         }
         call!(connection_register_table_function(
             connection,
             function.raw()
         ))?;
+        if pushdown && let Some(filters) = &api().runtime_string_filters {
+            filters.wrap_registered(connection, name)?;
+        }
     }
     Ok(())
 }
 
-fn logical_type(factory: Handle, id: u32) -> Result<Owned> {
+pub(super) fn logical_type(factory: Handle, id: u32) -> Result<Owned> {
     let mut ty = Owned::new(api().logical_type_destroy);
     call!(factory_create_type_from_id(
         factory,
@@ -89,7 +96,7 @@ fn logical_type(factory: Handle, id: u32) -> Result<Owned> {
     Ok(ty)
 }
 
-fn callback(error: *mut Handle, operation: impl FnOnce() -> Result<()>) {
+pub(super) fn callback(error: *mut Handle, operation: impl FnOnce() -> Result<()>) {
     let message = match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(Ok(())) => return,
         Ok(Err(error)) => format!("{error:#}"),
@@ -100,7 +107,7 @@ fn callback(error: *mut Handle, operation: impl FnOnce() -> Result<()>) {
     }
 }
 
-fn transfer<T>(value: T, setter: impl FnOnce(*mut Opaque) -> Result<()>) -> Result<()> {
+pub(super) fn transfer<T>(value: T, setter: impl FnOnce(*mut Opaque) -> Result<()>) -> Result<()> {
     unsafe extern "C" fn destroy<T>(ptr: Handle) {
         drop(unsafe { Box::from_raw(ptr.cast::<T>()) });
     }
@@ -166,6 +173,14 @@ fn bind(info: Handle, out: Handle, context: Handle, full_text: bool) -> Result<(
     let mut binding = ptr::null_mut();
     call!(function_bind_get_user_data(info, &mut binding))?;
     let binding = unsafe { &*binding.cast::<Binding>() };
+    if !full_text {
+        // Give DuckDB the size of the pinned index for join ordering.
+        call!(table_function_bind_set_cardinality(
+            out,
+            binding.snapshot.live_rows(),
+            false
+        ))?;
+    }
     let string_columns = COLUMNS
         .iter()
         .map(|&(_, col)| col)
@@ -180,23 +195,25 @@ fn bind(info: Handle, out: Handle, context: Handle, full_text: bool) -> Result<(
     transfer(data, |ptr| call!(function_bind_set_bind_data(info, ptr)))
 }
 
-const EQUAL: u32 = 25;
-const LESS: u32 = 27;
-const GREATER: u32 = 28;
-const LE: u32 = 29;
-const GE: u32 = 30;
-const BETWEEN: u32 = 38;
-const CONSTANT: u32 = 75;
+pub(super) const EQUAL: u32 = 25;
+pub(super) const LESS: u32 = 27;
+pub(super) const GREATER: u32 = 28;
+pub(super) const LE: u32 = 29;
+pub(super) const GE: u32 = 30;
+pub(super) const IN: u32 = 35;
+pub(super) const BETWEEN: u32 = 38;
+pub(super) const OR: u32 = 51;
+pub(super) const CONSTANT: u32 = 75;
 const FUNCTION: u32 = 141;
-const COLUMN_REF: u32 = 228;
+pub(super) const COLUMN_REF: u32 = 228;
 
-fn expr_type(expr: Handle) -> Result<u32> {
+pub(super) fn expr_type(expr: Handle) -> Result<u32> {
     let mut kind = 0;
     call!(expression_get_type(expr, &mut kind))?;
     Ok(kind)
 }
 
-fn child(expr: Handle, n: u64) -> Result<Handle> {
+pub(super) fn child(expr: Handle, n: u64) -> Result<Handle> {
     let mut child = ptr::null_mut();
     call!(expression_get_child(expr, n, &mut child))?;
     Ok(child)
@@ -245,7 +262,7 @@ fn substring_filter(info: Handle, expr: Handle) -> Result<Option<Vec<String>>> {
     Ok(literal.and_then(|literal| substring_grams(literal, lower)))
 }
 
-fn constant(expr: Handle) -> Result<Owned> {
+pub(super) fn constant(expr: Handle) -> Result<Owned> {
     let mut value = Owned::new(api().value_destroy);
     call!(expression_constant_get_value(expr, value.slot()))?;
     Ok(value)
@@ -267,7 +284,7 @@ fn string_value(value: Handle) -> Result<String> {
     unsafe { text.copy() }
 }
 
-fn filter_column(info: Handle, expr: Handle) -> Result<Option<Column>> {
+pub(super) fn filter_column_index(info: Handle, expr: Handle) -> Result<u64> {
     let mut index = 0;
     call!(expression_column_ref_get_index(expr, &mut index))?;
     let mut column = 0;
@@ -276,7 +293,13 @@ fn filter_column(info: Handle, expr: Handle) -> Result<Option<Column>> {
         index,
         &mut column
     ))?;
-    Ok(COLUMNS.get(column as usize).map(|entry| entry.1))
+    Ok(column)
+}
+
+fn filter_column(info: Handle, expr: Handle) -> Result<Option<Column>> {
+    Ok(COLUMNS
+        .get(filter_column_index(info, expr)? as usize)
+        .map(|entry| entry.1))
 }
 
 unsafe extern "C" fn push_filters(info: Handle, _: Handle, error: *mut Handle) {
@@ -302,6 +325,12 @@ unsafe extern "C" fn push_filters(info: Handle, _: Handle, error: *mut Handle) {
             let op = expr_type(expr)?;
             if op == BETWEEN {
                 narrow_between(info, expr, &mut scope)?;
+            } else if matches!(op, IN | OR) {
+                if let Some((column, values)) = string_terms(info, expr, op, &data.string_columns)?
+                {
+                    scope.narrow_strings(column, values);
+                    call!(table_function_filter_pushdown_accept(info, i))?;
+                }
             } else if op == FUNCTION && data.trigrams {
                 if let Some(grams) = substring_filter(info, expr)? {
                     // DuckDB retains the exact predicate over the candidates.
@@ -323,14 +352,12 @@ unsafe extern "C" fn push_filters(info: Handle, _: Handle, error: *mut Handle) {
                         }
                         call!(table_function_filter_pushdown_accept(info, i))?;
                     }
-                } else if op == EQUAL && data.string_columns.contains(&column) {
-                    let value = constant(value)?;
-                    let mut null = false;
-                    call!(value_is_null(value.raw(), &mut null))?;
-                    if !null && let Ok(value) = string_value(value.raw()) {
-                        scope.equal(column, value);
-                        call!(table_function_filter_pushdown_accept(info, i))?;
-                    }
+                } else if op == EQUAL
+                    && data.string_columns.contains(&column)
+                    && let Some(value) = string_literal(value)?
+                {
+                    scope.equal(column, value);
+                    call!(table_function_filter_pushdown_accept(info, i))?;
                 }
             }
         }
@@ -338,7 +365,93 @@ unsafe extern "C" fn push_filters(info: Handle, _: Handle, error: *mut Handle) {
     });
 }
 
+fn string_terms(
+    info: Handle,
+    expr: Handle,
+    op: u32,
+    supported: &[Column],
+) -> Result<Option<(Column, BTreeSet<String>)>> {
+    let mut count = 0;
+    call!(expression_get_child_count(expr, &mut count))?;
+    if count < 2 {
+        return Ok(None);
+    }
+    let mut values = BTreeSet::new();
+    let column = if op == IN {
+        let input = child(expr, 0)?;
+        if expr_type(input)? != COLUMN_REF {
+            return Ok(None);
+        }
+        let Some(column) = filter_column(info, input)?.filter(|column| supported.contains(column))
+        else {
+            return Ok(None);
+        };
+        for i in 1..count {
+            let Some(value) = string_literal(child(expr, i)?)? else {
+                return Ok(None);
+            };
+            values.insert(value);
+        }
+        column
+    } else {
+        let Some((column, first)) = string_equality(info, child(expr, 0)?)?
+            .filter(|(column, _)| supported.contains(column))
+        else {
+            return Ok(None);
+        };
+        values.insert(first);
+        for i in 1..count {
+            let Some((candidate, value)) = string_equality(info, child(expr, i)?)? else {
+                return Ok(None);
+            };
+            if candidate != column {
+                return Ok(None);
+            }
+            values.insert(value);
+        }
+        column
+    };
+    Ok(Some((column, values)))
+}
+
+fn string_equality(info: Handle, expr: Handle) -> Result<Option<(Column, String)>> {
+    if expr_type(expr)? != EQUAL {
+        return Ok(None);
+    }
+    let Some((column, _, value)) = comparison(info, expr, EQUAL)? else {
+        return Ok(None);
+    };
+    Ok(string_literal(value)?.map(|value| (column, value)))
+}
+
+pub(super) fn string_literal(expr: Handle) -> Result<Option<String>> {
+    if expr_type(expr)? != CONSTANT {
+        return Ok(None);
+    }
+    let value = constant(expr)?;
+    let mut null = false;
+    call!(value_is_null(value.raw(), &mut null))?;
+    if null {
+        return Ok(None);
+    }
+    Ok(string_value(value.raw()).ok())
+}
+
 fn comparison(info: Handle, expr: Handle, op: u32) -> Result<Option<(Column, u32, Handle)>> {
+    Ok(
+        column_comparison(info, expr, op)?.and_then(|(column, op, value)| {
+            COLUMNS
+                .get(column as usize)
+                .map(|entry| (entry.1, op, value))
+        }),
+    )
+}
+
+pub(super) fn column_comparison(
+    info: Handle,
+    expr: Handle,
+    op: u32,
+) -> Result<Option<(u64, u32, Handle)>> {
     if !matches!(op, EQUAL | LESS | GREATER | LE | GE) {
         return Ok(None);
     }
@@ -364,7 +477,7 @@ fn comparison(info: Handle, expr: Handle, op: u32) -> Result<Option<(Column, u32
         ),
         _ => return Ok(None),
     };
-    Ok(filter_column(info, column)?.map(|column| (column, op, value)))
+    Ok(Some((filter_column_index(info, column)?, op, value)))
 }
 
 fn narrow_between(info: Handle, expr: Handle, scope: &mut Scope) -> Result<()> {
@@ -422,10 +535,22 @@ unsafe extern "C" fn init_global(info: Handle, _: Handle, error: *mut Handle) {
                     .context("invalid Memex projection")
             })
             .collect::<Result<Vec<_>>>()?;
-        let scope = data
+        // Runtime join filters belong to this scan execution.
+        let mut scope = data
             .scope
             .lock()
-            .map_err(|_| anyhow::anyhow!("Memex scan predicates poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("Memex scan predicates poisoned"))?
+            .clone();
+        if let Some(filters) = &api().runtime_string_filters {
+            for (index, &(_, column)) in COLUMNS.iter().enumerate() {
+                if data.string_columns.contains(&column) {
+                    let values = unsafe { filters.values(info, index as u64)? };
+                    if !values.is_empty() {
+                        scope.narrow_strings(column, values.into_iter().collect());
+                    }
+                }
+            }
+        }
         let plan = ScanPlan::new(&binding.snapshot, &scope, data.fts.as_deref(), projection)?;
         let threads = binding.threads.min(plan.job_count().max(1) as u64);
         let scan = Scan {
@@ -482,7 +607,7 @@ struct IndirectString {
 }
 const _: () = assert!(std::mem::size_of::<StringSlot>() == 16);
 
-struct Output {
+pub(super) struct Output {
     vector: Handle,
     data: Handle,
     validity: *mut u64,
@@ -490,7 +615,7 @@ struct Output {
 }
 
 impl Output {
-    fn open(chunk: Handle, index: usize, col: Column, capacity: usize) -> Result<Self> {
+    pub(super) fn open(chunk: Handle, index: usize, text: bool, capacity: usize) -> Result<Self> {
         let mut vector = ptr::null_mut();
         call!(data_chunk_get_vector(chunk, index as u64, &mut vector))?;
         call!(vector_set_size(vector, capacity as u64))?;
@@ -504,7 +629,7 @@ impl Output {
                 validity.add(word).write(u64::MAX);
             }
         }
-        if col.number().is_none() {
+        if text {
             call!(vector_get_arena(vector, &mut arena))?;
         }
         Ok(Self {
@@ -521,7 +646,7 @@ impl Output {
         }
     }
 
-    fn integer(&self, row: usize, value: Option<u64>) {
+    pub(super) fn integer(&self, row: usize, value: Option<u64>) {
         if let Some(value) = value {
             unsafe {
                 self.data.cast::<u64>().add(row).write(value);
@@ -531,7 +656,7 @@ impl Output {
         }
     }
 
-    fn text(&self, row: usize, value: Option<&str>) -> Result<()> {
+    pub(super) fn text(&self, row: usize, value: Option<&str>) -> Result<()> {
         let Some(value) = value else {
             self.flag_null(row);
             return Ok(());
@@ -563,6 +688,10 @@ impl Output {
         }
         Ok(())
     }
+
+    pub(super) fn finish(&self, rows: usize) -> Result<()> {
+        call!(vector_set_size(self.vector, rows as u64))
+    }
 }
 
 impl Scan {
@@ -573,7 +702,7 @@ impl Scan {
             .projection()
             .iter()
             .enumerate()
-            .map(|(i, &column)| Output::open(chunk, i, column, capacity))
+            .map(|(i, &column)| Output::open(chunk, i, column.number().is_none(), capacity))
             .collect::<Result<Vec<_>>>()?;
         let row = self.plan.read(
             local,
@@ -588,7 +717,7 @@ impl Scan {
             },
         )?;
         if let Some(first) = outputs.first() {
-            call!(vector_set_size(first.vector, row as u64))?;
+            first.finish(row)?;
         }
         Ok(())
     }

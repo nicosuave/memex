@@ -1,11 +1,12 @@
 //! Subset of the DuckDB 2.0 C v2 ABI used by the local SQL connection.
 //! Signatures follow the public duckdb_v2.h header. Its opaque pointer handles
 //! share one representation here. The loader checks the supported releases
-//! before resolving v2 symbols.
+//! before resolving v2 symbols. The local runtime-filter extension is optional.
 use anyhow::{Context, Result, ensure};
 use libloading::Library;
 use once_cell::sync::OnceCell;
 use std::ffi::{CStr, OsStr, c_char, c_void};
+use std::path::PathBuf;
 use std::ptr;
 
 pub(super) type Handle = *mut c_void;
@@ -14,10 +15,121 @@ type Callback = unsafe extern "C" fn(Handle, Handle, *mut Handle);
 pub(super) type Destroy = unsafe extern "C" fn(*mut Handle) -> u32;
 type Parse200 = unsafe extern "C" fn(Handle, *const c_char, *mut Handle, *mut Handle) -> u32;
 type Parse201 = unsafe extern "C" fn(Handle, *const c_char, bool, *mut Handle, *mut Handle) -> u32;
+type LibraryVersion = unsafe extern "C" fn() -> *const c_char;
+type EnableRuntimeStringFilters = unsafe extern "C" fn(Handle, bool, *mut Handle) -> u32;
+type WrapTableFunction = unsafe extern "C" fn(Handle, *const Str, *mut Handle) -> u32;
+type GetRuntimeStringFilter =
+    unsafe extern "C" fn(Handle, u64, *mut *const Str, *mut u64, *mut Handle) -> u32;
 
 enum Parser {
     V200(Parse200),
     V201(Parse201),
+}
+
+pub(super) struct RuntimeStringFilters {
+    registration: RuntimeFilterRegistration,
+    get: GetRuntimeStringFilter,
+}
+
+enum RuntimeFilterRegistration {
+    Patched(EnableRuntimeStringFilters),
+    Bridge {
+        wrap: WrapTableFunction,
+        _library: Library,
+    },
+}
+
+fn packaged_filter_bridge() -> Option<PathBuf> {
+    // Resolve Homebrew's bin symlink to the installed keg.
+    let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let prefix = executable.parent()?.parent()?;
+    let name = format!(
+        "{}memex_duckdb_filter_bridge{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let library = prefix.join("libexec").join(name);
+    library.is_file().then_some(library)
+}
+
+impl RuntimeStringFilters {
+    unsafe fn load_patched(library: &Library) -> Option<Self> {
+        Some(Self {
+            registration: RuntimeFilterRegistration::Patched(unsafe {
+                *library
+                    .get(b"duckdb_v2_table_function_set_runtime_string_filter_pushdown\0")
+                    .ok()?
+            }),
+            get: unsafe {
+                *library
+                    .get(b"duckdb_v2_table_function_init_global_get_runtime_string_filter\0")
+                    .ok()?
+            },
+        })
+    }
+
+    fn load_bridge(path: &OsStr, runtime_version: LibraryVersion) -> Result<Self> {
+        let library = unsafe { Library::new(path) }
+            .with_context(|| format!("loading DuckDB filter bridge {}", path.to_string_lossy()))?;
+        let (compatible, wrap, get) = unsafe {
+            (
+                *library.get::<unsafe extern "C" fn(LibraryVersion) -> bool>(
+                    b"memex_duckdb_bridge_compatible\0",
+                )?,
+                *library.get(b"memex_duckdb_wrap_table_function\0")?,
+                *library.get(b"memex_duckdb_get_runtime_string_filter\0")?,
+            )
+        };
+        ensure!(
+            unsafe { compatible(runtime_version) },
+            "the DuckDB filter bridge must be linked to the selected stock DuckDB 2.0.1 library"
+        );
+        Ok(Self {
+            registration: RuntimeFilterRegistration::Bridge {
+                wrap,
+                _library: library,
+            },
+            get,
+        })
+    }
+
+    pub fn enable(&self, function: Handle) -> Result<()> {
+        if let RuntimeFilterRegistration::Patched(enable) = self.registration {
+            let mut error = ptr::null_mut();
+            let status = unsafe { enable(function, true, &mut error) };
+            check(status, error, "enable runtime string filters")?;
+        }
+        Ok(())
+    }
+
+    pub fn wrap_registered(&self, connection: Handle, name: &str) -> Result<()> {
+        if let RuntimeFilterRegistration::Bridge { wrap, .. } = self.registration {
+            let mut error = ptr::null_mut();
+            let status = unsafe { wrap(connection, &Str::new(name), &mut error) };
+            check(status, error, "register native DuckDB scan adapter")?;
+        }
+        Ok(())
+    }
+
+    /// `info` is borrowed from the current global initialization callback.
+    pub unsafe fn values(&self, info: Handle, column: u64) -> Result<Vec<String>> {
+        let mut values = ptr::null();
+        let mut count = 0;
+        let mut error = ptr::null_mut();
+        let status = unsafe { (self.get)(info, column, &mut values, &mut count, &mut error) };
+        check(status, error, "get runtime string filter")?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        ensure!(!values.is_null(), "DuckDB returned a null filter array");
+        let values = unsafe { std::slice::from_raw_parts(values, usize::try_from(count)?) };
+        // Ignore the hint if any value cannot be represented as a Tantivy string.
+        Ok(values
+            .iter()
+            .map(|value| unsafe { value.copy() })
+            .collect::<Result<Vec<_>>>()
+            .unwrap_or_default())
+    }
 }
 
 #[repr(C)]
@@ -66,6 +178,7 @@ macro_rules! api {
             $(pub $name: unsafe extern "C" fn($($arg),*) -> u32,)+
             parser: Parser,
             pub vector_size: usize,
+            pub runtime_string_filters: Option<RuntimeStringFilters>,
             _library: Library,
         }
 
@@ -74,9 +187,9 @@ macro_rules! api {
                 // v2 symbols are unstable. Check the legacy version symbol first.
                 let library = unsafe { Library::new(path) }
                     .with_context(|| format!("opening DuckDB library {}", path.to_string_lossy()))?;
+                let get_version = unsafe { *library.get::<LibraryVersion>(b"duckdb_library_version\0")? };
                 let version = unsafe {
-                    let get = library.get::<unsafe extern "C" fn() -> *const c_char>(b"duckdb_library_version\0")?;
-                    let value = get();
+                    let value = get_version();
                     ensure!(!value.is_null(), "DuckDB returned no version");
                     CStr::from_ptr(value).to_str()?.to_owned()
                 };
@@ -100,6 +213,18 @@ macro_rules! api {
                     vector_size: unsafe {
                         let size = library.get::<unsafe extern "C" fn() -> u64>(b"duckdb_vector_size\0")?;
                         usize::try_from(size())?
+                    },
+                    runtime_string_filters: if let Some(path) = std::env::var_os("MEMEX_DUCKDB_FILTER_BRIDGE") {
+                        ensure!(version == "v2.0.1", "the DuckDB filter bridge requires DuckDB 2.0.1");
+                        Some(RuntimeStringFilters::load_bridge(&path, get_version)?)
+                    } else if version == "v2.0.1" {
+                        unsafe { RuntimeStringFilters::load_patched(&library) }
+                            .or_else(|| {
+                                let path = packaged_filter_bridge()?;
+                                RuntimeStringFilters::load_bridge(path.as_os_str(), get_version).ok()
+                            })
+                    } else {
+                        None
                     },
                     _library: library,
                 })
@@ -149,12 +274,14 @@ api! {
     fn function_bind_get_user_data(Handle, *mut *mut c_void, *mut Handle);
     fn function_bind_set_bind_data(Handle, *mut Opaque, *mut Handle);
     fn table_function_bind_add_result_column(Handle, *const Str, Handle, *mut Handle);
+    fn table_function_bind_set_cardinality(Handle, u64, bool, *mut Handle);
     fn table_function_filter_pushdown_get_bind_data(Handle, *mut *mut c_void, *mut Handle);
     fn table_function_filter_pushdown_get_filter_count(Handle, *mut u64, *mut Handle);
     fn table_function_filter_pushdown_get_filter(Handle, u64, *mut Handle, *mut Handle);
     fn table_function_filter_pushdown_get_column_index(Handle, u64, *mut u64, *mut Handle);
     fn table_function_filter_pushdown_accept(Handle, u64, *mut Handle);
     fn expression_get_type(Handle, *mut u32, *mut Handle);
+    fn expression_get_return_type(Handle, *mut Handle, *mut Handle);
     fn expression_get_child_count(Handle, *mut u64, *mut Handle);
     fn expression_get_child(Handle, u64, *mut Handle, *mut Handle);
     fn expression_function_get_name(Handle, *mut Str, *mut Handle);
@@ -184,6 +311,8 @@ api! {
     fn value_is_null(Handle, *mut bool, *mut Handle);
     fn value_get_varchar(Handle, *mut Str, *mut Handle);
     fn value_get_ubigint(Handle, *mut u64, *mut Handle);
+    fn value_get_bigint(Handle, *mut i64, *mut Handle);
+    fn logical_type_is_equal(Handle, Handle, *mut bool, *mut Handle);
     fn value_get_bool(Handle, *mut bool, *mut Handle);
     fn value_to_string(Handle, *mut c_char, u64, *mut u64, *mut Handle);
     fn error_info_get_text(Handle, *mut Str);
@@ -336,6 +465,7 @@ macro_rules! call {
 pub(super) use call;
 
 pub(super) const BOOLEAN: u32 = 10;
+pub(super) const BIGINT: u32 = 14;
 pub(super) const VARCHAR: u32 = 25;
 pub(super) const UBIGINT: u32 = 31;
 pub(super) const SELECT: u32 = 1;

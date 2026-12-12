@@ -2876,10 +2876,10 @@ fn build_schema_with_options(
     }
     builder.add_u64_field("doc_id", INDEXED | STORED | FAST);
     builder.add_u64_field("ts", INDEXED | STORED | FAST);
-    builder.add_text_field("project", STRING | STORED);
+    builder.add_text_field("project", STRING | STORED | FAST);
     builder.add_text_field("session_id", session_identity_options.clone());
     builder.add_u64_field("turn_id", INDEXED | STORED | FAST);
-    builder.add_text_field("role", STRING | STORED);
+    builder.add_text_field("role", STRING | STORED | FAST);
     builder.add_text_field("source", session_identity_options.clone());
 
     // `en_stem` lowercases and applies the English Snowball stemmer, so a query for
@@ -2893,7 +2893,7 @@ fn build_schema_with_options(
         .set_stored();
     builder.add_text_field("text", text_options);
 
-    builder.add_text_field("tool_name", STRING | STORED);
+    builder.add_text_field("tool_name", STRING | STORED | FAST);
     // Queries only parse against `text`, which already carries a tool result's content;
     // indexing these too roughly doubled each segment's vocabulary. Existing indexes keep
     // their on-disk schema until `memex index rebuild`.
@@ -2904,7 +2904,7 @@ fn build_schema_with_options(
     builder.add_text_field("logical_parent_event_id", STRING | STORED);
     builder.add_text_field("parent_session_id", STRING | STORED);
     builder.add_text_field("thread_source", STRING | STORED);
-    builder.add_text_field("conversation_kind", STRING | STORED);
+    builder.add_text_field("conversation_kind", STRING | STORED | FAST);
     builder.add_text_field("parent_tool_use_id", STRING | STORED);
     builder.add_text_field("source_tool_use_id", STRING | STORED);
     builder.add_text_field("source_tool_assistant_uuid", STRING | STORED);

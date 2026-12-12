@@ -1,25 +1,88 @@
 --- a/Formula/m/memex.rb
 +++ b/Formula/m/memex.rb
-@@ -18,3 +18,4 @@
+@@ -15,11 +15,13 @@
+     sha256 cellar: :any,                 x86_64_linux:      "2a9a4bd614466992bda2ba59d4598a3ea3fd6404123439cc60b29c26eca6ba7c"
+   end
+
++  depends_on "cmake" => :build
    depends_on "pkgconf" => :build
    depends_on "rust" => :build
 +  depends_on "duckdb"
    depends_on "onnxruntime"
-@@ -34,4 +35,5 @@
+-
+-  uses_from_macos "sqlite"
++  # Apple's SQLite cannot open a checkpointed WAL database read-only after its sidecars are removed.
++  depends_on "sqlite"
+
+   on_linux do
+     depends_on "openssl@4"
+@@ -27,11 +29,32 @@
+
+   deny_network_access!
+
++  # The DuckDB keg includes C++ headers but omits the v2 C header.
++  resource "duckdb-v2-header" do
++    url "https://raw.githubusercontent.com/duckdb/duckdb/v2.0.1/src/include/duckdb_v2.h"
++    version "2.0.1"
++    sha256 "29da1359d15bb473faf14ceb781a2a2259ac3749311f79516588b13006772278"
++  end
++
+   def fetch
+     system "cargo", "fetch", *std_cargo_fetch_args
+   end
+
    def install
-+    ENV["MEMEX_DUCKDB_DYLIB_PATH"] = formula_opt_lib("duckdb")/shared_library("libduckdb")
++    duckdb = Formula["duckdb"]
++    header = resource("duckdb-v2-header")
++    odie "Update the Memex scan adapter and header for DuckDB #{duckdb.version}" unless duckdb.version == header.version
++    header.stage(buildpath/"duckdb-sdk")
++    duckdb_library = formula_opt_lib("duckdb")/shared_library("libduckdb")
++    bridge_build = "build/duckdb-filter-bridge"
++    system "cmake", "-S", "packaging/duckdb/filter-bridge", "-B", bridge_build, *std_cmake_args,
++           "-DDUCKDB_INCLUDE_DIR=#{formula_opt_include("duckdb")}",
++           "-DDUCKDB_V2_INCLUDE_DIR=#{buildpath}/duckdb-sdk",
++           "-DDUCKDB_LIBRARY=#{duckdb_library}"
++    system "cmake", "--build", bridge_build
++    system "cmake", "--install", bridge_build, "--prefix", libexec
++
++    ENV["MEMEX_DUCKDB_DYLIB_PATH"] = duckdb_library
      ENV["MEMEX_ORT_DYLIB_PATH"] = formula_opt_lib("onnxruntime")/shared_library("libonnxruntime")
      ENV["LIBSQLITE3_SYS_USE_PKG_CONFIG"] = "1"
      system "cargo", "install", *std_cargo_args(features: "ort-load-dynamic"), "--no-default-features"
-@@ -64,5 +66,11 @@
+@@ -51,6 +74,12 @@
+       {"type":"user","uuid":"brew-user","sessionId":"brew-session","timestamp":"2026-01-01T00:00:00Z","cwd":"#{testpath}","message":{"role":"user","content":"Find the homebrewneedle conversation."}}
+       {"type":"assistant","uuid":"brew-assistant","sessionId":"brew-session","timestamp":"2026-01-01T00:00:01Z","cwd":"#{testpath}","message":{"role":"assistant","content":[{"type":"text","text":"The homebrewneedle conversation was found."}]}}
+     JSONL
++    (source/"brew-decoy.jsonl").open("w") do |file|
++      128.times do |index|
++        file.puts JSON.generate(type: "user", uuid: "brew-decoy-#{index}", sessionId: "brew-decoy",
++                                cwd: testpath.to_s, message: { role: "user", content: "Decoy event #{index}" })
++      end
++    end
+     root = testpath/"index"
+     root.mkpath
+     (root/"config.toml").write "auto_index_on_search = false\n"
+@@ -64,5 +93,23 @@
      results.each do |result|
        assert_match "homebrewneedle", result.fetch("text")
      end
 +
 +    system bin/"memex", "index", "trigrams", "--root", root
-+    query = "select count(*) as events, " \
-+            "count(*) filter (where contains(lower(text), 'conversation was found')) as hits from memex.events"
-+    assert_equal({ "events" => 2, "hits" => 1 },
-+                 JSON.parse(shell_output("#{bin}/memex sql --root #{root} #{query.shellescape}")))
++    sql = "#{bin}/memex sql --root #{root.to_s.shellescape}"
++    counts = "select count(*) as events, " \
++             "count(*) filter (where contains(lower(text), 'conversation was found')) as hits from memex.events"
++    assert_equal({ "events" => 130, "hits" => 1 }, JSON.parse(shell_output("#{sql} #{counts.shellescape}")))
++
++    system "sqlite3", root/"state/analytics.sqlite",
++           "update sessions set repo_project = 'brew-target' where session_id = 'brew-session'"
++    join = "select count(*) as events from memex.events e join memex.sessions s " \
++           "using (source, session_id, source_path) where s.repo_project = 'brew-target'"
++    assert_equal({ "events" => 2 }, JSON.parse(shell_output("#{sql} #{join.shellescape}")))
++    explain = "explain analyze #{join}"
++    plan = JSON.parse(shell_output("#{sql} #{explain.shellescape}")).fetch("explain_value")
++    assert_match "Dynamic Filters:", plan
++    refute_match "130 rows", plan
++    baseline = JSON.parse(shell_output("#{sql} --no-pushdown #{explain.shellescape}")).fetch("explain_value")
++    assert_match "130 rows", baseline
    end
  end

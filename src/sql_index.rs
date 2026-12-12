@@ -3,7 +3,7 @@ use crate::config::Paths;
 use crate::index::{IndexFields, SearchIndex, parse_text_query, record_from_doc};
 use crate::retrieval::canonical_record_id;
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 use std::ops::{Bound, Range};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,6 +20,8 @@ mod trigram;
 pub use trigram::{build as build_trigrams, literal_like, substring_grams};
 
 const CANDIDATES_PER_JOB: usize = 256;
+const MAX_CACHED_TERMS: usize = 32_768;
+const MAX_CACHED_TERM_BYTES: usize = 4 * 1024 * 1024;
 
 /// Owns the generation lease for every reader built from it.
 #[derive(Clone)]
@@ -119,6 +121,10 @@ impl Column {
             Self::Source => Some("source"),
             Self::Session => Some("session_id"),
             Self::SourcePath => Some("source_path"),
+            Self::Project => Some("project"),
+            Self::Role => Some("role"),
+            Self::Tool => Some("tool_name"),
+            Self::ConversationKind => Some("conversation_kind"),
             _ => None,
         }
     }
@@ -165,7 +171,7 @@ impl Column {
 #[derive(Clone, Default)]
 pub struct Scope {
     numbers: BTreeMap<Column, (u64, u64)>,
-    strings: BTreeMap<Column, String>,
+    strings: BTreeMap<Column, BTreeSet<String>>,
     grams: BTreeSet<String>,
     empty: bool,
 }
@@ -183,11 +189,16 @@ impl Scope {
     }
 
     pub fn equal(&mut self, column: Column, value: String) {
-        if let Some(previous) = self.strings.get(&column) {
-            self.empty |= previous != &value;
-        } else {
-            self.strings.insert(column, value);
-        }
+        self.narrow_strings(column, BTreeSet::from([value]));
+    }
+
+    pub(crate) fn narrow_strings(&mut self, column: Column, values: BTreeSet<String>) {
+        let remaining = self
+            .strings
+            .entry(column)
+            .and_modify(|previous| previous.retain(|value| values.contains(value)))
+            .or_insert(values);
+        self.empty |= remaining.is_empty();
     }
 
     pub fn narrow_substring(&mut self, grams: Vec<String>) {
@@ -195,17 +206,28 @@ impl Scope {
     }
 
     fn weight(&self, snapshot: &Snapshot, fts: Option<&str>) -> Result<Box<dyn Weight>> {
+        let scoring = EnableScoring::disabled_from_searcher(&snapshot.searcher);
+        if self.empty {
+            return Ok(EmptyQuery.weight(scoring)?);
+        }
         let fields = &snapshot.index.fields;
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-        for (&column, value) in &self.strings {
+        for (&column, values) in &self.strings {
             let field = column
                 .field(fields)
                 .context("missing pushed string field")?;
-            let term = Term::from_field_text(field, value);
-            clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-            ));
+            let mut terms = values.iter().map(|value| {
+                Box::new(TermQuery::new(
+                    Term::from_field_text(field, value),
+                    IndexRecordOption::Basic,
+                )) as Box<dyn Query>
+            });
+            let filter = if values.len() == 1 {
+                terms.next().expect("a single-value filter has one term")
+            } else {
+                Box::new(BooleanQuery::union(terms.collect()))
+            };
+            clauses.push((Occur::Must, filter));
         }
         for (&column, &(lower, upper)) in &self.numbers {
             let field = column.number().context("missing pushed numeric field")?;
@@ -222,14 +244,12 @@ impl Scope {
             let parser = QueryParser::for_index(&snapshot.index.index, vec![fields.text]);
             clauses.push((Occur::Must, parse_text_query(&parser, fts)?));
         }
-        let query: Box<dyn Query> = if self.empty {
-            Box::new(EmptyQuery)
-        } else if clauses.is_empty() {
+        let query: Box<dyn Query> = if clauses.is_empty() {
             Box::new(AllQuery)
         } else {
             Box::new(BooleanQuery::new(clauses))
         };
-        Ok(query.weight(EnableScoring::disabled_from_searcher(&snapshot.searcher))?)
+        Ok(query.weight(scoring)?)
     }
 }
 
@@ -342,19 +362,11 @@ impl ScanPlan {
                 .as_ref()
                 .map(|store| store.get::<TantivyDocument>(id))
                 .transpose()?;
-            for (index, column) in segment.columns.iter().enumerate() {
+            for (index, column) in segment.columns.iter_mut().enumerate() {
                 match column {
                     ReadColumn::Int(value) => write(row, index, Cell::Integer(value.first(id)))?,
-                    ReadColumn::Str(column) => {
-                        local.scratch.clear();
-                        let value = match column.term_ords(id).next() {
-                            Some(ord) if column.ord_to_str(ord, &mut local.scratch)? => {
-                                Some(local.scratch.as_str())
-                            }
-                            _ => None,
-                        };
-                        write(row, index, Cell::Text(value))?;
-                    }
+                    ReadColumn::Str(column) => write(row, index, Cell::Text(column.read(id)?))?,
+                    ReadColumn::MissingStr => write(row, index, Cell::Text(None))?,
                     ReadColumn::Stored(column) => {
                         let doc = doc
                             .as_ref()
@@ -388,13 +400,49 @@ pub enum Cell<'a> {
 #[derive(Default)]
 pub struct Cursor {
     current: Option<Segment>,
-    scratch: String,
 }
 
 enum ReadColumn {
     Int(FastColumn<u64>),
-    Str(StrColumn),
+    Str(StringReader),
+    MissingStr,
     Stored(Column),
+}
+
+struct StringReader {
+    field: StrColumn,
+    terms: HashMap<u64, Box<str>>,
+    cached_bytes: usize,
+    scratch: String,
+}
+
+impl StringReader {
+    fn read(&mut self, doc: DocId) -> Result<Option<&str>> {
+        let Some(ordinal) = self.field.term_ords(doc).next() else {
+            return Ok(None);
+        };
+        // Tantivy decodes a compressed dictionary block on each ordinal lookup.
+        // Reuse the decoded terms across interleaved events within this scan job.
+        let term_count = self.terms.len();
+        match self.terms.entry(ordinal) {
+            Entry::Occupied(entry) => Ok(Some(entry.into_mut())),
+            Entry::Vacant(entry) => {
+                self.scratch.clear();
+                if !self.field.ord_to_str(ordinal, &mut self.scratch)? {
+                    return Ok(None);
+                }
+                let bytes = self.scratch.len();
+                if term_count < MAX_CACHED_TERMS
+                    && bytes <= MAX_CACHED_TERM_BYTES - self.cached_bytes
+                {
+                    self.cached_bytes += bytes;
+                    Ok(Some(entry.insert(self.scratch.as_str().into())))
+                } else {
+                    Ok(Some(&self.scratch))
+                }
+            }
+        }
+    }
 }
 
 struct Segment {
@@ -434,6 +482,7 @@ impl ScanPlan {
     fn open_job(&self, job: &ScanJob) -> Result<Segment> {
         let segment = &self.snapshot.searcher.segment_readers()[job.ordinal];
         let fast = segment.fast_fields();
+        let schema = self.snapshot.index.index.schema();
         let columns = self
             .projection
             .iter()
@@ -442,9 +491,19 @@ impl ScanPlan {
                     return Ok(ReadColumn::Int(fast.u64(name)?));
                 }
                 if let Some(name) = column.fast_string()
-                    && let Some(field) = fast.str(name)?
+                    && schema
+                        .get_field(name)
+                        .is_ok_and(|field| schema.get_field_entry(field).is_fast())
                 {
-                    return Ok(ReadColumn::Str(field));
+                    return Ok(match fast.str(name)? {
+                        Some(field) => ReadColumn::Str(StringReader {
+                            field,
+                            terms: HashMap::new(),
+                            cached_bytes: 0,
+                            scratch: String::new(),
+                        }),
+                        None => ReadColumn::MissingStr,
+                    });
                 }
                 Ok(ReadColumn::Stored(column))
             })
