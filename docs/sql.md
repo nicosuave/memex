@@ -64,7 +64,7 @@ integer ranges, indexed string equality and string `IN` lists joined by `AND`.
 DuckDB combines the counts before applying the final ordering and limit.
 
 ```sh
-memex sql --federated "
+memex sql "
   select role, count(*) as events from memex.events
   where ts_ms >= 1796083200000 and ts_ms < 1796688000000
   group by role order by events desc"
@@ -80,16 +80,18 @@ group dictionaries use the regular scan. `EXPLAIN` shows the scan plan.
 
 ### Multiple machines
 
-SQL defaults to the local index. Use `--federated` for the [configured default
-machines](machines.md) or repeat `--machine` for a specific set. Repeated IDs
-are queried once. A remote-only query needs no local index.
+SQL uses the same [default machines](machines.md) as search. A nonempty
+`multi_machine.default` list selects the machines to query. Otherwise Memex
+queries the local index and all enabled peers. Use `--machine local` for this
+machine only or repeat `--machine` to override the defaults. Repeated IDs are
+queried once. A remote-only query needs no local index.
 
 ```sh
 memex sql --machine mini "select count(*) from memex.sessions"
 memex sql --machine local --machine mini "
   select machine, count(*) as hits from memex_search('rollback')
   group by machine order by hits desc"
-memex sql --federated "
+memex sql "
   select s.repo_project, count(*) as tool_calls
   from memex.events e
   join memex.sessions s using (machine, source, session_id, source_path)

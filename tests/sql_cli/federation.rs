@@ -100,16 +100,17 @@ impl Machines {
                 .unwrap();
         }
         let machines = Self { local, peer };
-        machines.configure(machines.local.path());
+        machines.configure(machines.local.path(), &["local", "mini", "mini"]);
         machines
     }
 
-    fn configure(&self, root: &Path) {
+    fn configure(&self, root: &Path, defaults: &[&str]) {
         std::fs::write(
             root.join("config.toml"),
-            r#"
+            format!(
+                r#"
 [multi_machine]
-default = ["local","mini","mini"]
+default = {defaults:?}
 timeout_seconds = 3
 [[multi_machine.transcript_origins]]
 machine = "mini"
@@ -123,7 +124,8 @@ origin = "old'host"
 id = "mini"
 ssh = "fixture-host"
 command = "/custom/memex"
-"#,
+"#
+            ),
         )
         .unwrap();
         // Only stand in for the transport. Both ends run the built CLI.
@@ -307,7 +309,7 @@ fn damaged_generation_never_creates_or_uses_a_legacy_peer_index() {
             std::fs::write(index.join("CURRENT"), pointer).unwrap();
             let output = machines
                 .sql(machines.local.path(), &runtime)
-                .args(["--federated", "select count(*) from memex.events"])
+                .arg("select count(*) from memex.events")
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -379,7 +381,7 @@ fn catalog_diagnostics_include_all_missing_machines() {
         ] {
             let output = machines
                 .sql(machines.local.path(), &runtime)
-                .args(["--federated", &format!("select * from {table}")])
+                .arg(format!("select * from {table}"))
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -395,6 +397,22 @@ fn catalog_diagnostics_include_all_missing_machines() {
 }
 
 #[test]
+fn sql_includes_enabled_peers_without_an_explicit_default_list() {
+    for runtime in runtimes() {
+        let machines = Machines::new();
+        let root = machines.local.path();
+        machines.configure(root, &[]);
+        let query =
+            "select machine, count(*) as n from memex.events group by machine order by machine";
+        let result = machines.sql(root, &runtime).arg(query).output().unwrap();
+        assert_eq!(
+            success(result),
+            json!([{"machine":"local","n":5},{"machine":"mini","n":5}])
+        );
+    }
+}
+
+#[test]
 fn global_joins_search_and_aggregates_keep_machine_identity() {
     for runtime in runtimes() {
         let machines = Machines::new();
@@ -402,7 +420,7 @@ fn global_joins_search_and_aggregates_keep_machine_identity() {
         let sql = || machines.sql(root, &runtime);
         let count = "select count(*) as n from memex.events";
         assert_eq!(
-            success(sql().arg(count).output().unwrap()),
+            success(sql().args(["--machine", "local", count]).output().unwrap()),
             json!([{"n":5}])
         );
         let calls = machines.peer.path().join("connections");
@@ -412,7 +430,7 @@ fn global_joins_search_and_aggregates_keep_machine_identity() {
             where e.role in ('user','tool_use') and s.label is null and s.started_at between -50 and 0
             group by all order by machine";
         assert_eq!(
-            success(sql().args(["--federated", query]).output().unwrap()),
+            success(sql().arg(query).output().unwrap()),
             json!([{"machine":"local","repo_project":"here","start_ms":-42,"n":3},
                    {"machine":"mini","repo_project":"there","start_ms":-42,"n":3}])
         );
@@ -420,11 +438,10 @@ fn global_joins_search_and_aggregates_keep_machine_identity() {
         assert_eq!(
             success(
                 sql()
-                    .args([
-                        "--federated",
+                    .arg(
                         "select machine, origin_machine, count(*) as n from memex.sessions
                  group by all order by machine, origin_machine"
-                    ])
+                    )
                     .output()
                     .unwrap()
             ),
@@ -480,7 +497,6 @@ fn partial_counts_match_row_scans_after_deletes_and_global_limits() {
         append_events(machines.peer.path(), &[(9, "fresh", "orchid")], Some(1));
         let run = |sql: &str, pushdown: bool| {
             let mut command = machines.sql(machines.local.path(), &runtime);
-            command.arg("--federated");
             if !pushdown {
                 command.arg("--no-pushdown");
             }
@@ -561,7 +577,7 @@ fn partial_sums_wider_than_u64_fall_back_without_losing_precision() {
                 machines
                     .sql(machines.local.path(), &runtime)
                     .env("MEMEX_PEER_MODE", "trace")
-                    .args(["--federated", query])
+                    .arg(query)
                     .output()
                     .unwrap(),
             )
@@ -599,10 +615,9 @@ fn incomplete_peer_dictionary_reuses_the_pinned_scan_and_preserves_nulls() {
         let output = machines
             .sql(machines.local.path(), &runtime)
             .env("MEMEX_PEER_MODE", "trace")
-            .args([
-                "--federated",
+            .arg(
                 "select role, count(*) n from memex.events group by role order by role nulls first",
-            ])
+            )
             .output()
             .unwrap();
         assert_eq!(
@@ -621,10 +636,7 @@ fn incomplete_peer_dictionary_reuses_the_pinned_scan_and_preserves_nulls() {
 
         let output = machines
             .sql(machines.local.path(), &runtime)
-            .args([
-                "--federated",
-                "select project, count(*) n from memex.events group by project order by project",
-            ])
+            .arg("select project, count(*) n from memex.events group by project order by project")
             .output()
             .unwrap();
         assert_eq!(
@@ -757,11 +769,11 @@ fn remote_only_needs_no_local_index_and_reports_peer_failures() {
     for runtime in runtimes() {
         let machines = Machines::new();
         let root = tempfile::tempdir().unwrap();
-        machines.configure(root.path());
+        machines.configure(root.path(), &["mini"]);
         let sql = || machines.sql(root.path(), &runtime);
         let count = "select count(*) as n from memex.events";
         assert_eq!(
-            success(sql().args(["--machine", "mini", count]).output().unwrap()),
+            success(sql().arg(count).output().unwrap()),
             json!([{"n":5}])
         );
         assert!(!root.path().join("index/CURRENT").exists());
@@ -769,7 +781,7 @@ fn remote_only_needs_no_local_index_and_reports_peer_failures() {
             let output = machines
                 .sql(machines.local.path(), &runtime)
                 .env("MEMEX_PEER_MODE", mode)
-                .args(["--federated", count])
+                .arg(count)
                 .output()
                 .unwrap();
             assert!(!output.status.success() && output.stdout.is_empty());

@@ -70,9 +70,9 @@ so its list can be short. Use
 filesystem. `sessions --count` retains its single-machine
 behavior and defaults to local. Both peers need a version supporting federated session lists.
 
-[Federated SQL](sql.md#multiple-machines) uses these same SSH settings. SQL stays
-local unless you select machines with `--machine` or use `--federated` for the
-configured defaults. A failed peer aborts the query.
+[Federated SQL](sql.md#multiple-machines) uses the same default machines and SSH
+settings as search. Use `--machine local` for this machine only or repeat
+`--machine` to choose a specific set. A failed peer aborts the query.
 
 For search and session lists, unavailable machines produce partial results with a warning. Remote token usage requires
 `token_usage = true` in that machine's memex config. The index backend is intentionally

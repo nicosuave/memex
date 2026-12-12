@@ -34,10 +34,7 @@ pub(crate) struct Args {
     /// Path to the Memex data directory [default: ~/.memex]
     #[arg(long)]
     root: Option<PathBuf>,
-    /// Query configured default machines, including local if selected
-    #[arg(long, conflicts_with = "machines")]
-    federated: bool,
-    /// Query this machine ID (repeat to combine indexes). Defaults to local
+    /// Override the same default machines as search (repeatable, use local for this machine only)
     #[arg(long = "machine", value_name = "ID")]
     machines: Vec<String>,
     /// Path to a DuckDB 2.0.1 or 2.0.0 shared library
@@ -81,13 +78,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     let threads = args.threads.map(u64::from).unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(1, |n| n.get().min(8) as u64)
     });
-    let sources = federation::connect(
-        &paths,
-        &args.machines,
-        args.federated,
-        !args.no_pushdown,
-        threads,
-    )?;
+    let sources = federation::connect(&paths, &args.machines, !args.no_pushdown, threads)?;
     let trigrams = sources.iter().any(|b| b.source.has_trigrams());
     let catalog_errors = sources
         .iter()

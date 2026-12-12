@@ -50,7 +50,7 @@ and token tracking are off by default. Searches refresh stale indexes automatica
 for background indexing, run `memex daemon enable --continuous`.
 
 Use [`memex sql`](docs/sql.md) to query committed events and sessions with DuckDB.
-Add `--federated` to run one query across configured machines over SSH.
+SQL uses the same machines as search by default. Use `--machine local` for this machine only.
 
 ## Engine support
 
@@ -261,7 +261,7 @@ unavailable so an aggregate cannot silently omit a machine.
 ```bash
 memex search "deployment rollback" --machine mini
 memex session SESSION_ID --machine mini
-memex sql --federated "select machine, count(*) from memex.sessions group by machine"
+memex sql "select machine, count(*) from memex.sessions group by machine"
 ```
 
 Install Memex on each machine and add its SSH configuration to

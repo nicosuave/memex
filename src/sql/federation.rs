@@ -186,16 +186,11 @@ impl Source {
 pub(super) fn connect(
     paths: &Paths,
     requested: &[String],
-    federated: bool,
     pushdown: bool,
     threads: u64,
 ) -> Result<Vec<Binding>> {
     let config = UserConfig::load(paths)?;
-    let ids = if !federated && requested.is_empty() {
-        vec![LOCAL_MACHINE_ID.to_owned()]
-    } else {
-        machine::selected_machine_ids(&config, requested)?
-    };
+    let ids = machine::selected_machine_ids(&config, requested)?;
     let open = |id: String| -> Result<Binding> {
         let origin_expression = origin_expression(&config, &id)?;
         let source = if id == LOCAL_MACHINE_ID {
