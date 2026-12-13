@@ -1476,7 +1476,7 @@ fn parse_index_bytes(
                 }
                 let tool_output = block_object
                     .get("content")
-                    .and_then(super::common::tool_value_text);
+                    .and_then(super::common::tool_result_content_text);
                 let mut text = super::common::tool_result_text(block).unwrap_or_default();
                 if text.is_empty()
                     && let Some(content) = block_object.get("content")
@@ -2723,6 +2723,52 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    fn parse_tool_result_content(content: serde_json::Value) -> Record {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        fs::write(&path, format!("{}\n", serde_json::json!({"type":"user", "sessionId":"session", "message":{"content":[{"type":"tool_result", "tool_use_id":"call", "content":content}]}}))).unwrap();
+        let mut records = Vec::new();
+        parse_index_records(
+            &path,
+            IndexParseState::default(),
+            false,
+            &AtomicU64::new(1),
+            |record| {
+                records.push(record);
+                Ok(())
+            },
+        )
+        .unwrap();
+        records.remove(0)
+    }
+
+    #[test]
+    fn tool_result_image_is_not_stored_as_base64_in_tool_output() {
+        let data = "iVBORw0KGgo".repeat(400);
+        let image = serde_json::json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":data}});
+        let record =
+            parse_tool_result_content(serde_json::json!([{"type":"text", "text":"shot"}, image]));
+        let output: serde_json::Value =
+            serde_json::from_str(record.tool_output.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            output,
+            serde_json::json!([{"type":"text", "text":"shot"}, {"type":"text", "text":"[image: image/png, 4 KB]"}])
+        );
+    }
+
+    #[test]
+    fn tool_result_documents_get_a_placeholder_and_other_blocks_are_untouched() {
+        let document = serde_json::json!({"type":"document", "source":{"type":"base64", "media_type":"application/pdf", "data":"AAAA"}});
+        let url_image = serde_json::json!({"type":"image", "source":{"type":"url", "url":"https://example.com/a.png"}});
+        let record = parse_tool_result_content(serde_json::json!([document, url_image.clone()]));
+        let output: serde_json::Value =
+            serde_json::from_str(record.tool_output.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            output,
+            serde_json::json!([{"type":"text", "text":"[document: application/pdf, 1 KB]"}, url_image])
+        );
     }
 
     #[test]

@@ -194,6 +194,53 @@ pub(crate) fn tool_value_text(value: &simd_json::BorrowedValue<'_>) -> Option<St
         .or_else(|| serde_json::to_string(value).ok())
 }
 
+/// One-line stand-in for an inline base64 image/document block of a tool result,
+/// so the payload is not stored or indexed as text.
+fn binary_block_placeholder(item: &simd_json::BorrowedValue<'_>) -> Option<String> {
+    use simd_json::prelude::*;
+    let object = item.as_object()?;
+    let kind = object.get("type")?.as_str()?;
+    if !matches!(kind, "image" | "document") {
+        return None;
+    }
+    let source = object.get("source")?.as_object()?;
+    if source.get("type")?.as_str()? != "base64" {
+        return None;
+    }
+    let media_type = source
+        .get("media_type")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
+    let bytes = source.get("data")?.as_str()?.len() / 4 * 3;
+    Some(format!(
+        "[{kind}: {media_type}, {} KB]",
+        bytes.div_ceil(1024)
+    ))
+}
+
+/// Like `tool_value_text` for a `tool_result` content value, with inline base64
+/// image/document blocks replaced by a text block holding a placeholder.
+pub(crate) fn tool_result_content_text(value: &simd_json::BorrowedValue<'_>) -> Option<String> {
+    use simd_json::prelude::*;
+    let Some(array) = value.as_array() else {
+        return tool_value_text(value);
+    };
+    if !array
+        .iter()
+        .any(|item| binary_block_placeholder(item).is_some())
+    {
+        return tool_value_text(value);
+    }
+    let items = array
+        .iter()
+        .map(|item| match binary_block_placeholder(item) {
+            Some(text) => Some(serde_json::json!({"type": "text", "text": text})),
+            None => serde_json::to_value(item).ok(),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    serde_json::to_string(&items).ok()
+}
+
 pub(crate) fn tool_result_text(block: &simd_json::BorrowedValue<'_>) -> Option<String> {
     use simd_json::prelude::*;
     let object = block.as_object()?;
