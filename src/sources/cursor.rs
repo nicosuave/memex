@@ -19,7 +19,8 @@ pub const VERSIONS: ParserVersions = ParserVersions {
     // Bumped for per-event subagent origin flags: already-indexed
     // transcripts must reparse so historical inline subagent events
     // classify by event flags instead of path-only logic.
-    index: 3,
+    // Replace base64 image/document blocks of a tool_result with a placeholder.
+    index: 4,
     usage: 3,
 };
 
@@ -225,7 +226,9 @@ pub(crate) fn parse_index_records(
                             turn_id += 1;
                         }
                         "tool_result" => {
-                            let tool_output = block_object.get("content").map(ToString::to_string);
+                            let tool_output = block_object
+                                .get("content")
+                                .and_then(super::common::tool_result_content_text);
                             let mut text =
                                 super::common::tool_result_text(block).unwrap_or_default();
                             if text.is_empty() {
@@ -688,6 +691,35 @@ mod tests {
             53
         );
         assert_eq!(events[0].project.as_deref(), Some("memex"));
+    }
+
+    #[test]
+    fn tool_result_image_is_replaced_by_a_placeholder() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("transcript.jsonl");
+        let image = serde_json::json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"iVBORw0KGgo".repeat(400)}});
+        let line = serde_json::json!({"role":"user", "message":{"content":[{"type":"tool_result", "tool_use_id":"call", "content":[image]}]}});
+        std::fs::write(&path, line.to_string()).unwrap();
+
+        let mut records = Vec::new();
+        parse_index_records(
+            &path,
+            0,
+            IndexParseState::default(),
+            &AtomicU64::new(1),
+            |record| {
+                records.push(record);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].text, "[image: image/png, 4 KB]");
+        assert_eq!(
+            records[0].tool_output.as_deref(),
+            Some(r#"[{"type":"text","text":"[image: image/png, 4 KB]"}]"#)
+        );
     }
 
     #[test]
