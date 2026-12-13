@@ -20,7 +20,8 @@ pub const VERSIONS: ParserVersions = ParserVersions {
     identity: 3,
     // Index harness-injected user text as system context, keep queued prompts, recaps,
     // compaction summaries and API errors, and skip history a `/branch` fork copied.
-    index: 9,
+    // Replace base64 image/document blocks of a tool_result with a placeholder.
+    index: 10,
     // Reconcile content blocks and divergent workflow copies as one logical agent.
     usage: 6,
 };
