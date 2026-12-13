@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use directories::BaseDirs;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -255,6 +256,8 @@ pub(crate) fn tool_result_text(block: &simd_json::BorrowedValue<'_>) -> Option<S
             item.as_object()
                 .and_then(|object| object.get("text"))
                 .and_then(|value| value.as_str())
+                .map(Cow::Borrowed)
+                .or_else(|| binary_block_placeholder(item).map(Cow::Owned))
         })
         .collect::<Vec<_>>();
     (!parts.is_empty()).then(|| parts.join("\n"))

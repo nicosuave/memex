@@ -1481,7 +1481,7 @@ fn parse_index_bytes(
                 if text.is_empty()
                     && let Some(content) = block_object.get("content")
                 {
-                    text = super::common::tool_value_text(content).unwrap_or_default();
+                    text = super::common::tool_result_content_text(content).unwrap_or_default();
                 }
                 let tool_use_id = block_object
                     .get("tool_use_id")
@@ -2756,6 +2756,21 @@ mod tests {
             output,
             serde_json::json!([{"type":"text", "text":"shot"}, {"type":"text", "text":"[image: image/png, 4 KB]"}])
         );
+    }
+
+    #[test]
+    fn tool_result_image_is_not_indexed_as_base64_text() {
+        let data = "iVBORw0KGgo".repeat(400);
+        let image = serde_json::json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":data}});
+        let only = parse_tool_result_content(serde_json::json!([image.clone()]));
+        assert_eq!(only.text, "[image: image/png, 4 KB]");
+        let mixed =
+            parse_tool_result_content(serde_json::json!([{"type":"text", "text":"shot"}, image]));
+        assert_eq!(mixed.text, "shot\n[image: image/png, 4 KB]");
+        for record in [only, mixed] {
+            assert!(!record.text.contains("iVBOR"));
+            assert!(!record.tool_output.unwrap().contains("iVBOR"));
+        }
     }
 
     #[test]
