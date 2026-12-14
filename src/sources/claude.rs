@@ -1589,12 +1589,29 @@ fn parse_index_bytes(
                 .get("parentUuid")
                 .is_none_or(|parent| parent.is_null());
         let origin = prompt_origin(object.get("origin"), worker, task);
-        let injected = entry_type == "user" && injected_user_line(object, task, &joined);
-        if flag("isCompactSummary")
-            || (entry_type == "user"
-                && object.get("origin").is_none_or(|origin| origin.is_null())
-                && has_compact_envelope(&joined))
+        // Before splitting, only the first content block determined the line's
+        // role. In particular, an image can precede command output and a prompt.
+        let first = content
+            .and_then(|value| {
+                value
+                    .as_str()
+                    .or_else(|| value.as_array()?.first()?.get("text")?.as_str())
+            })
+            .unwrap_or_default()
+            .trim_start();
+        let injected = entry_type == "user" && injected_user_line(object, task, first);
+        let mut attached_summary = None;
+        if !flag("isCompactSummary")
+            && entry_type == "user"
+            && object.get("origin").is_none_or(|origin| origin.is_null())
+            && text_parts
+                .first()
+                .is_some_and(|text| has_compact_envelope(text))
         {
+            let summary = compact_summary(text_parts[0]);
+            attached_summary = Some(("assistant", Some(Model), format!("compaction: {summary}")));
+            text_records = prompt_records(text_parts.into_iter().skip(1), origin);
+        } else if flag("isCompactSummary") {
             let summary = compact_summary(&text_parts.join("\n")).to_string();
             if !summary.is_empty() {
                 text_records.push(("assistant", Some(Model), format!("compaction: {summary}")));
@@ -1610,17 +1627,37 @@ fn parse_index_bytes(
                 text_records.push((role, Some(origin), joined));
             }
         } else if injected {
-            if !joined.is_empty() {
-                let origin = if joined.starts_with("<teammate-message") {
-                    Some(Agent)
-                } else if object.get("origin").is_some_and(|value| !value.is_null())
-                    && origin != Some(Human)
-                {
-                    origin
+            let sender = if joined.starts_with("<teammate-message") {
+                Some(Agent)
+            } else if object.get("origin").is_some_and(|value| !value.is_null())
+                && origin != Some(Human)
+            {
+                origin
+            } else {
+                Some(Injected)
+            };
+            // A leading command result doesn't own the prompt that follows it.
+            // Likewise a peer's assignment can carry a separate harness reminder.
+            let leading_output = !flag("isMeta")
+                && !matches!(origin, Some(Agent | Injected))
+                && HARNESS_TAGS
+                    .iter()
+                    .any(|name| open_tag(first, name) == Some(0));
+            if leading_output || sender == Some(Agent) {
+                text_records =
+                    prompt_records(text_parts, if leading_output { origin } else { sender });
+                if let [primary, _] = text_records.as_mut_slice() {
+                    if !leading_output {
+                        primary.0 = "system";
+                    }
                 } else {
-                    Some(Injected)
-                };
-                text_records.push(("system", origin, joined));
+                    // Preserve the exact text of output-only lines, including
+                    // adjacent stdout and stderr elements.
+                    text_records.clear();
+                }
+            }
+            if text_records.is_empty() && !joined.is_empty() {
+                text_records.push(("system", sender, joined));
             }
         } else {
             text_records = prompt_records(text_parts, origin);
@@ -1650,6 +1687,7 @@ fn parse_index_bytes(
                 Some(_) => text_records.push(("user", Some(Human), feedback.to_string())),
             }
         }
+        text_records.extend(attached_summary);
         let mut text_records = text_records.into_iter();
         let (role, origin, text) = text_records.next().unwrap_or_else(|| {
             if entry_type == "assistant" {
@@ -1665,6 +1703,8 @@ fn parse_index_bytes(
         entry_links.message_origin = origin;
         if entry_type == "user" && role == "assistant" && !flag("isCompactSummary") {
             entry_links.legacy_role = Some(if injected { "system" } else { "user" }.into());
+        } else if injected && role == "user" && !feedback_only {
+            entry_links.legacy_role = Some("system".into());
         }
         if let Some(array) = content.and_then(|v| v.as_array())
             && array.iter().any(|block| {
@@ -1723,10 +1763,10 @@ fn parse_index_bytes(
             let mut links = context_links.clone();
             links.message_origin = origin;
             if let Some(uuid) = &entry_uuid {
-                let suffix = if context_role == "user" {
-                    "feedback"
-                } else {
-                    "context"
+                let suffix = match context_role {
+                    "user" => "feedback",
+                    "assistant" => "compaction",
+                    _ => "context",
                 };
                 links.event_id = Some(format!("{uuid}:{suffix}"));
                 links.parent_event_id = Some(uuid.clone());
@@ -3269,6 +3309,36 @@ mod tests {
     }
 
     #[test]
+    fn leading_command_output_and_peer_reminders_are_separate_from_requests() {
+        use MessageOrigin::*;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s1.jsonl");
+        fs::write(&path, r#"{"type":"user","message":{"content":[{"type":"image","source":{"data":"AAAA"}},{"type":"text","text":"<local-command-stdout>output</local-command-stdout>"},{"type":"text","text":"question"}]}}
+{"type":"user","origin":{"kind":"human"},"message":{"content":"<bash-stdout>result</bash-stdout>request"}}
+{"type":"user","origin":{"kind":"peer"},"message":{"content":"assignment<system-reminder>context</system-reminder>"}}"#).unwrap();
+        let (records, _) = parse_all(&path);
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| (r.links.message_origin, r.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (Some(Human), "question"),
+                (
+                    Some(Injected),
+                    "<local-command-stdout>output</local-command-stdout>"
+                ),
+                (Some(Human), "request"),
+                (Some(Injected), "<bash-stdout>result</bash-stdout>"),
+                (Some(Agent), "assignment"),
+                (Some(Injected), "<system-reminder>context</system-reminder>")
+            ]
+        );
+        assert!(records[0].links.legacy_role.is_none());
+        assert_eq!(records[2].links.legacy_role.as_deref(), Some("system"));
+    }
+
+    #[test]
     fn unflagged_compaction_requires_a_full_wrapper_without_a_human_sender() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("s1.jsonl");
@@ -3280,6 +3350,7 @@ mod tests {
             serde_json::json!({"type":"user","message":{"content":summary}}),
             serde_json::json!({"type":"user","message":{"content":intro}}),
             serde_json::json!({"type":"user","origin":{"kind":"human"},"message":{"content":summary}}),
+            serde_json::json!({"type":"user","message":{"content":[{"type":"text","text":summary},{"type":"text","text":"please check"},{"type":"image","source":{"data":"AAAA"}}]}}),
         ].iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
         let (records, _) = parse_all(&path);
         assert_eq!(
@@ -3288,12 +3359,23 @@ mod tests {
                 ("assistant", "compaction: Progress made."),
                 ("user", intro),
                 ("user", summary.as_str()),
+                ("user", "please check"),
+                ("assistant", "compaction: Progress made."),
             ]
         );
         assert_eq!(records[0].links.message_origin, Some(MessageOrigin::Model));
         assert_eq!(records[0].links.legacy_role.as_deref(), Some("user"));
         assert_eq!(records[1].links.message_origin, Some(MessageOrigin::Human));
         assert_eq!(records[2].links.message_origin, Some(MessageOrigin::Human));
+        assert!(
+            !records[3]
+                .links
+                .source_content
+                .as_ref()
+                .unwrap()
+                .contains("Progress made")
+        );
+        assert_eq!(records[4].links.message_origin, Some(MessageOrigin::Model));
     }
 
     #[test]

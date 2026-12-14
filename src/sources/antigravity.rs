@@ -239,7 +239,8 @@ pub(crate) fn parse_index_records(
     let mut diagnostics = ParseDiagnostics::default();
     // All three projections are whole-session reads. Keep their original ordinals for
     // fallback IDs (including transcript step IDs), even after inserting context records.
-    let mut delegated = false;
+    let database = is_db_path(path);
+    let mut delegation = Delegation::Unmarked;
     let mut added = 0;
     let mut emit = |mut record: Record| {
         let original_turn = record.turn_id;
@@ -248,7 +249,7 @@ pub(crate) fn parse_index_records(
             record.links.legacy_turn_id = Some(original_turn);
         }
         if record.role == "user" {
-            if let Some(instructions) = split_instructions(&mut record, &mut delegated) {
+            if let Some(instructions) = split_instructions(&mut record, &mut delegation, database) {
                 let context_id = match &record.links.event_id {
                     Some(id) => format!("{id}:context"),
                     None => format!("{}:turn:{original_turn}:context", record.session_id),
@@ -282,7 +283,7 @@ pub(crate) fn parse_index_records(
         }
         emit(record)
     };
-    let (session_id, turn_id, offset, session_cwd) = if is_db_path(path) {
+    let (session_id, turn_id, offset, session_cwd) = if database {
         index_db_file(
             path,
             include_reasoning,
@@ -685,23 +686,40 @@ fn input_origin(step: &Value) -> Option<MessageOrigin> {
     }
 }
 
+enum Delegation {
+    Unmarked,
+    Truncated,
+    Confirmed,
+}
+
 /// Comradex sends ACP session instructions in the first prompt. Antigravity marks even
 /// delegated prompts USER_EXPLICIT. Only recognize the delegation header inside that
 /// leading envelope, never a mention of delegation in a user's own request.
-fn split_instructions(record: &mut Record, delegated: &mut bool) -> Option<String> {
+fn split_instructions(
+    record: &mut Record,
+    delegation: &mut Delegation,
+    database: bool,
+) -> Option<String> {
     const DELEGATION: &str = "The Codex client supplied these session instructions. Follow them for this session.\n\nYou are a delegated child agent.";
     const CLOSE: &str = "</codex-instructions>";
     let body = record.text.strip_prefix("<codex-instructions>");
-    if let Some(body) = body {
-        *delegated = body.trim_start().starts_with(DELEGATION);
-    }
-    if *delegated
-        && matches!(
-            record.links.message_origin,
-            Some(MessageOrigin::Human) | None
-        )
+    if let Some(body) = body
+        && !matches!(delegation, Delegation::Confirmed)
     {
-        record.links.message_origin = Some(MessageOrigin::Agent);
+        if body.trim_start().starts_with(DELEGATION) {
+            *delegation = Delegation::Confirmed;
+        } else if !body.contains(CLOSE) || record.links.source_content.is_some() {
+            *delegation = Delegation::Truncated;
+        }
+    }
+    // Database step 14 has no sender field. In logs, override only the
+    // USER_EXPLICIT channel used for ACP prompts, never an unknown sender.
+    if database || record.links.message_origin == Some(MessageOrigin::Human) {
+        match delegation {
+            Delegation::Confirmed => record.links.message_origin = Some(MessageOrigin::Agent),
+            Delegation::Truncated => record.links.message_origin = None,
+            Delegation::Unmarked => {}
+        }
     }
     let body = body?;
     let Some((_, prompt)) = body.split_once(CLOSE) else {
@@ -1714,13 +1732,15 @@ mod tests {
         fs::write(&path, r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n<codex-instructions>\nThe Codex client supplied these session instructions. Follow them for this session.\n\nYou are a delegated child agent. Complete the supplied task within its scope.\n</codex-instructions>Review the parser\n</USER_REQUEST>\n<ADDITIONAL_METADATA>workspace</ADDITIONAL_METADATA>"}
 {"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Done."}
 {"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Now run tests."}
-{"type":"USER_INPUT","source":"SYSTEM","status":"DONE","content":"Reminder."}"#).unwrap();
+{"type":"USER_INPUT","source":"SYSTEM","status":"DONE","content":"<codex-instructions>Reminder.</codex-instructions>"}
+{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Next assignment."}
+{"type":"USER_INPUT","source":"OTHER","status":"DONE","content":"Unknown sender."}"#).unwrap();
         let (records, output) = emit_collect(&path, false);
-        assert_eq!(output.turn_id, 5);
-        assert_eq!(output.legacy_turn_id, Some(4));
+        assert_eq!(output.turn_id, 7);
+        assert_eq!(output.legacy_turn_id, Some(6));
         assert_eq!(
             records.iter().map(|r| r.turn_id).collect::<Vec<_>>(),
-            [0, 1, 2, 3, 4]
+            [0, 1, 2, 3, 4, 5, 6]
         );
         assert_eq!(records[0].role, "user");
         assert_eq!(records[0].text, "Review the parser");
@@ -1741,10 +1761,29 @@ mod tests {
             Some("demo:1:response")
         );
         assert_eq!(records[3].links.message_origin, Some(MessageOrigin::Agent));
+        assert_eq!(records[5].links.message_origin, Some(MessageOrigin::Agent));
+        assert_eq!(records[6].links.message_origin, None);
         assert_eq!(
             records[4].links.message_origin,
             Some(MessageOrigin::Injected)
         );
+    }
+
+    #[test]
+    fn clipped_delegation_header_leaves_current_and_future_prompts_unattributed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("transcript.jsonl");
+        fs::write(&path, r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<codex-instructions>The Codex client supplied ...</codex-instructions>Review","truncated_fields":["content"]}
+{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Continue"}"#).unwrap();
+        let (records, _) = emit_collect(&path, false);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].text, "Review");
+        assert_eq!(records[0].links.message_origin, None);
+        assert_eq!(
+            records[1].links.message_origin,
+            Some(MessageOrigin::Injected)
+        );
+        assert_eq!(records[2].links.message_origin, None);
     }
 
     #[test]

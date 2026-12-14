@@ -997,8 +997,14 @@ pub(crate) fn parse_index_records_with_metadata_offsets(
                 } else {
                     let mut context_links = links.clone();
                     context_links.message_origin = Some(MessageOrigin::Injected);
+                    // The prior parser also treated a standalone instruction
+                    // wrapper as system, but not a bundle of distinct wrappers.
+                    let was_system = message.was_system
+                        || (text.is_empty()
+                            && message.context.len() == 1
+                            && is_standalone_instruction(&context));
                     if has_prompt {
-                        let (sibling, suffix) = if message.was_system {
+                        let (sibling, suffix) = if was_system {
                             (&mut links, "prompt")
                         } else {
                             (&mut context_links, "context")
@@ -1009,8 +1015,7 @@ pub(crate) fn parse_index_records_with_metadata_offsets(
                             .as_ref()
                             .map(|id| format!("{id}:{suffix}"));
                         sibling.source_record_offset = Some(source_record_offset);
-                    } else if !message.was_system && context.starts_with("<earlier_conversation>") {
-                        // Older parsers retained standalone prior history as a user turn.
+                    } else if !was_system {
                         context_links.legacy_role = Some("user".into());
                     }
                     Some(context_links)
@@ -2267,11 +2272,15 @@ impl<'a> MessageText<'a> {
         let mut remaining = text;
         if role == "user" {
             self.was_system |= is_contextual_user_text(text) && user_shell_command(text).is_none();
-            // Consume complete leading envelopes only. Incidental mentions in a
-            // prompt and unterminated tags must not discard subsequent user text.
+            // Only accept complete envelopes at the start or on a line of
+            // their own at the end. Keep inline examples in the prompt.
             while let Some((context, rest)) = split_context_prefix(remaining) {
                 self.context.push(context);
                 remaining = rest;
+            }
+            if let Some((prompt, context)) = split_context_suffix(remaining) {
+                self.context.push(context);
+                remaining = prompt;
             }
             if remaining.is_empty() {
                 return "";
@@ -2289,29 +2298,84 @@ impl<'a> MessageText<'a> {
     }
 }
 
+const INSTRUCTION_MARKERS: &[(&str, &str)] = &[
+    ("<system_instruction>", "</system_instruction>"),
+    ("<system-instruction>", "</system-instruction>"),
+];
+
+fn is_standalone_instruction(text: &str) -> bool {
+    INSTRUCTION_MARKERS
+        .iter()
+        .any(|&(open, close)| text.starts_with(open) && text.ends_with(close))
+}
+
 fn split_context_prefix(text: &str) -> Option<(&str, &str)> {
     let text = text.trim();
-    if user_shell_command(text).is_some() {
+    if text.is_empty() || user_shell_command(text).is_some() {
         return None;
     }
-    // Codex also sends prior history and instructions as a separate input_text
-    // block or as an envelope immediately before the user's actual request.
-    let envelopes = [
-        ("<earlier_conversation>", "</earlier_conversation>"),
-        ("<system_instruction>", "</system_instruction>"),
-        ("<system-instruction>", "</system-instruction>"),
-    ];
-    for &(start, end) in envelopes.iter().chain(CONTEXTUAL_USER_MARKERS) {
-        if let Some(after) = text.strip_prefix(start)
-            // A history block can itself quote an example of the closing tag.
-            && let Some(close) = after.rfind(end)
-        {
-            let (context, rest) = text.split_at(start.len() + close + end.len());
-            return Some((context, rest.trim_start()));
+    if CONTEXTUAL_USER_PREFIXES
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+    {
+        return Some((text, ""));
+    }
+    let history = "<earlier_conversation>";
+    let external;
+    let end = if text.starts_with(history) {
+        "</earlier_conversation>"
+    } else if let Some((key, _)) = text
+        .strip_prefix("<external_")
+        .and_then(|s| s.split_once('>'))
+    {
+        external = format!("</external_{key}>");
+        &external
+    } else {
+        INSTRUCTION_MARKERS
+            .iter()
+            .chain(CONTEXTUAL_USER_MARKERS)
+            .find(|(start, _)| {
+                text.get(..start.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(start))
+            })?
+            .1
+    };
+    // Prior history can quote its own closing marker. Other wrappers end
+    // at the first close, even if the user later mentions that same tag.
+    let mut closes = text
+        .match_indices("</")
+        .map(|(index, _)| index + end.len())
+        .filter(|&i| {
+            text.get(i - end.len()..i)
+                .is_some_and(|s| s.eq_ignore_ascii_case(end))
+        });
+    let boundary = if text.starts_with(history) {
+        closes.last()?
+    } else {
+        closes.next()?
+    };
+    let (context, rest) = text.split_at(boundary);
+    Some((context, rest.trim_start()))
+}
+
+fn split_context_suffix(text: &str) -> Option<(&str, &str)> {
+    if !text.trim_end().ends_with('>') {
+        return None;
+    }
+    for (at, _) in text.match_indices('\n') {
+        let suffix = text[at..].trim_start();
+        if !suffix.starts_with(['<', '#']) {
+            continue;
+        }
+        let mut rest = suffix;
+        while let Some((_, next)) = split_context_prefix(rest) {
+            if next.is_empty() {
+                return Some((text[..at].trim_end(), suffix.trim_end()));
+            }
+            rest = next;
         }
     }
-    // Preserve Codex's case-insensitive matching, warnings and external context.
-    is_contextual_user_text(text).then_some((text, ""))
+    None
 }
 
 #[cfg(test)]
@@ -2784,6 +2848,45 @@ mod tests {
         assert_eq!(json["assistant_phase"], "final_answer");
         assert_eq!(json["source_turn_id"], "turn-a");
         assert!(json.get("lifecycle_event").is_none());
+    }
+
+    #[test]
+    fn separate_complete_context_envelopes_and_retain_original_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        fs::write(&path, r#"{"type":"response_item","payload":{"type":"message","role":"user","id":"u","content":"<environment_context>original</environment_context>\n<skill>skill</skill>"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<system_instruction>go</system_instruction>"},{"type":"input_text","text":"<earlier_conversation>history</earlier_conversation>"}]}}"#).unwrap();
+        let (records, _) = parse_transcript(&path, IndexParseState::default());
+        assert_eq!(records.len(), 2);
+        for r in records {
+            assert_eq!(r.role, "system");
+            let mut original = r.clone();
+            original.role = "user".into();
+            original.links.legacy_role = None;
+            assert_eq!(
+                crate::retrieval::canonical_record_id(&r),
+                crate::retrieval::canonical_record_id(&original)
+            );
+        }
+        for (input, prompt) in [
+            (
+                "request\n<environment_context>context</environment_context>",
+                "request",
+            ),
+            ("<external_docs>docs</external_docs>\nrequest", "request"),
+            (
+                "<ENVIRONMENT_CONTEXT>context</ENVIRONMENT_CONTEXT>\nrequest",
+                "request",
+            ),
+            (
+                "<environment_context>context</environment_context>\nrequest about </environment_context>",
+                "request about </environment_context>",
+            ),
+        ] {
+            let mut message = MessageText::default();
+            assert_eq!(message.push("user", input), prompt);
+            assert_eq!(message.context.len(), 1);
+        }
     }
 
     #[test]

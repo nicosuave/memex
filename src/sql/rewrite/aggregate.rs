@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 const TEMPLATE: &str = "select count(*), coalesce(sum(__memex_n), 0)::bigint from memex.events";
+const LEGACY_MAX_MEASURES: usize = 17;
 
 struct Plan {
     sql: String,
@@ -152,6 +153,17 @@ fn plan(connection: &Connection, sql: &str, sources: &[Binding]) -> Option<Plan>
             return None;
         }
         rewrite_measures(connection, node, &template, &mut aggregate.measures)?;
+        // Original protocol 2 peers allow at most 17 measures and cannot
+        // decode MessageOrigin. Let DuckDB aggregate the projected NULLs.
+        if sources.iter().any(|b| !b.source.supports_message_origin())
+            && (aggregate.measures.len() > LEGACY_MAX_MEASURES
+                || aggregate
+                    .measures
+                    .iter()
+                    .any(|m| matches!(m, Measure::SumLength(Column::MessageOrigin))))
+        {
+            return None;
+        }
         "__memex_n, __memex_values".to_owned()
     } else {
         rewrite_groups(node, count, sum, sessions, &mut aggregate.groups)?
