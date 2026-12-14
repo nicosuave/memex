@@ -90,6 +90,7 @@ fn conversation_ranking_matches_all_five_surfaces() {
             "doc_id": id, "ts": 1700000000000u64, "project": if id == 1220 { "other" } else { "museum" },
             "repo_project": "museum", "session_id": format!("session-{session}"),
             "turn_id": id, "role": "user", "text": text,
+            "message_origin": "human",
             "source_path": format!("/fixture/{path}.jsonl"), "event_id": format!("event-{id}"),
             "conversation_kind": if id == 1201 { "subagent" } else { "main" },
         })).unwrap();
@@ -132,6 +133,7 @@ fn conversation_ranking_matches_all_five_surfaces() {
                     "query": query, "project": "museum", "source": "codex", "origin": origin_name,
                     "limit": limit, "machines": ["local"],
                 })).unwrap()).unwrap();
+                assert_eq!(mcp["results"][0]["message_origin"], "human");
                 assert_eq!(
                     json_signatures(&mcp["results"]),
                     expected,
@@ -152,6 +154,7 @@ fn conversation_ranking_matches_all_five_surfaces() {
                         },
                     )
                     .unwrap();
+                    assert_eq!(native[0]["message_origin"], "human");
                     assert_eq!(
                         native
                             .as_array()

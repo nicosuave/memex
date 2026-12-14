@@ -288,6 +288,119 @@ fn json_output(root: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn message_origin_survives_index_search_and_bounded_reads() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("memex");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("config.toml"), "auto_index_on_search = false\n").unwrap();
+    let inputs = [
+        (
+            ".claude/projects/demo/claude-test.jsonl",
+            json!({
+                "type":"attachment","sessionId":"claude-test","uuid":"queued",
+                "attachment":{"type":"queued_command","prompt":"origincheck peer","origin":{"kind":"peer"}}
+            }),
+        ),
+        (
+            ".codex/sessions/rollout-2026-10-01T10-00-00-01a0d14f-ec4f-7ec1-abae-b9c7d4951878.jsonl",
+            json!({
+                "type":"response_item","payload":{"type":"message","role":"user","content":[
+                    {"type":"input_text","text":"<earlier_conversation>origincheck history</earlier_conversation>"},
+                    {"type":"input_text","text":"origincheck question"}
+                ]}
+            }),
+        ),
+        (
+            ".gemini/antigravity-cli/brain/agy-test/.system_generated/logs/transcript_full.jsonl",
+            json!({
+                "type":"USER_INPUT","status":"DONE","source":"USER_EXPLICIT","step_index":0,
+                "content":"<USER_REQUEST><codex-instructions>origincheck instructions</codex-instructions>origincheck prompt</USER_REQUEST>"
+            }),
+        ),
+    ];
+    for (path, input) in inputs {
+        let path = home.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("{input}\n")).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_memex"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .args([
+            "--no-update-check",
+            "index",
+            "--no-embeddings",
+            "--only-source",
+            "claude",
+            "--only-source",
+            "codex",
+            "--only-source",
+            "antigravity",
+            "--root",
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let search = ["search", "origincheck", "--machine", "local"];
+    let hits = values(&root, &search);
+    assert_eq!(hits.len(), 5, "{hits:?}");
+    let full = values(&root, &[&search[..], &["--full"]].concat());
+    for (source, role, origin, text) in [
+        ("claude", "user", "agent", "origincheck peer"),
+        ("codex", "user", "human", "origincheck question"),
+        (
+            "codex",
+            "system",
+            "injected",
+            "<earlier_conversation>origincheck history</earlier_conversation>",
+        ),
+        ("antigravity", "user", "human", "origincheck prompt"),
+        (
+            "antigravity",
+            "system",
+            "injected",
+            "<codex-instructions>origincheck instructions</codex-instructions>",
+        ),
+    ] {
+        let hit = hits
+            .iter()
+            .find(|h| h["source"] == source && h["role"] == role)
+            .unwrap();
+        assert_eq!(hit["message_origin"], origin);
+        let id = hit["record_id"].as_str().unwrap();
+        let complete = full.iter().find(|h| h["record_id"] == id).unwrap();
+        assert_eq!(complete["message_origin"], origin);
+        assert_eq!(complete["text"], text);
+        let show = json_output(&root, &["show", "--record-id", id, "--max-chars", "1"]);
+        assert_eq!(show["record"]["message_origin"], origin);
+        assert_eq!(show["content"]["truncated"], true);
+    }
+    let fields = values(
+        &root,
+        &[
+            &search[..],
+            &[
+                "--role",
+                "user",
+                "--source",
+                "claude",
+                "--fields",
+                "message_origin",
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(fields, [json!({"message_origin":"agent"})]);
+}
+
+#[test]
 fn search_defaults_to_compact_match_centered_references_and_full_is_explicit() {
     let (root, records) = fixture();
     let hits = values(
@@ -297,6 +410,7 @@ fn search_defaults_to_compact_match_centered_references_and_full_is_explicit() {
     assert_eq!(hits.len(), 1);
     let hit = &hits[0];
     assert!(hit.get("text").is_none());
+    assert!(hit.get("message_origin").is_none());
     assert!(hit["snippet"].as_str().unwrap().contains("late_needle"));
     assert!(hit["snippet"].as_str().unwrap().chars().count() <= 400);
     assert_eq!(hit["machine"], "local");

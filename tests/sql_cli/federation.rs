@@ -51,6 +51,7 @@ fn one_peer_query_keeps_both_snapshots_across_ingestion() {
     };
     let pinned = exchange(json!({"Pin":{"version":2,"pushdown":true}}));
     assert_eq!(pinned["Pinned"]["events"], 5);
+    assert_eq!(pinned["Pinned"]["message_origin"], true);
     append_events(root.path(), &[(99, "later", "new body")], None);
     db.execute("update sessions set label='after'", []).unwrap();
     let counts = exchange(
@@ -257,6 +258,38 @@ fn long_keys_and_large_filter_plans_keep_duckdb_residuals() {
 }
 
 #[test]
+fn older_peers_return_null_for_message_origin() {
+    for runtime in runtimes() {
+        let machines = Machines::new();
+        let mut replies = Vec::new();
+        for frame in [
+            json!({"Pinned":{"version":2,"events":1,"sessions":{"Ok":1},"trigrams":false,"indexed":[]}}),
+            // Older peers only understand the requested text column.
+            json!({"Page":{"next":null,"cells":["old prompt"]}}),
+        ] {
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            replies.extend((bytes.len() as u32).to_le_bytes());
+            replies.extend(bytes);
+        }
+        std::fs::write(machines.peer.path().join("replies"), replies).unwrap();
+        let output = machines
+            .sql(machines.local.path(), &runtime)
+            .env("MEMEX_PEER_MODE", "replies")
+            .args([
+                "--machine",
+                "mini",
+                "select text, message_origin from memex.events",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            success(output),
+            json!([{"text":"old prompt","message_origin":null}])
+        );
+    }
+}
+
+#[test]
 fn malformed_peer_pages_fail_instead_of_truncating_or_repeating() {
     for runtime in runtimes() {
         let machines = Machines::new();
@@ -435,6 +468,18 @@ fn global_joins_search_and_aggregates_keep_machine_identity() {
                    {"machine":"mini","repo_project":"there","start_ms":-42,"n":3}])
         );
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), "connected\n");
+        assert_eq!(
+            success(
+                sql()
+                    .arg(
+                        "select machine, count(*) as n from memex.events
+                      where message_origin = 'model' group by machine order by machine"
+                    )
+                    .output()
+                    .unwrap()
+            ),
+            json!([{"machine":"local","n":2},{"machine":"mini","n":2}])
+        );
         assert_eq!(
             success(
                 sql()

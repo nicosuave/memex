@@ -66,6 +66,8 @@ struct Metadata {
     sessions: Result<u64, String>,
     trigrams: bool,
     indexed: Vec<Column>,
+    #[serde(default)]
+    message_origin: bool,
 }
 
 pub(super) struct Local {
@@ -89,6 +91,7 @@ impl Local {
                 .and_then(Catalog::count)
                 .map_err(|e| format!("{e:#}")),
             trigrams: self.snapshot.has_trigrams(),
+            message_origin: true,
             indexed: COLUMNS
                 .iter()
                 .map(|&(_, col)| col)
@@ -111,6 +114,13 @@ pub(super) enum Source {
 }
 
 impl Source {
+    pub fn supports_message_origin(&self) -> bool {
+        match self {
+            Self::Local(_) => true,
+            Self::Remote(peer) => peer.metadata.message_origin,
+        }
+    }
+
     pub fn aggregate(&self, plan: &AggregatePlan) -> Result<Option<Vec<Partial>>> {
         if plan.groups.is_empty() && plan.measures.is_empty() && plan.unfiltered() {
             return Ok(Some(vec![Partial::count(self.live_rows())]));

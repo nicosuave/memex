@@ -207,7 +207,11 @@ pub fn canonical_record_id(record: &Record) -> String {
                 .to_string(),
         );
     }
-    hash_field(&mut hasher, "role", &record.role);
+    hash_field(
+        &mut hasher,
+        "role",
+        record.links.legacy_role.as_deref().unwrap_or(&record.role),
+    );
     hash_field(
         &mut hasher,
         "tool",

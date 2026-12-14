@@ -317,12 +317,40 @@ Search (JSONL default):
 memex search "your query" --limit 20
 ```
 
-Search output is compact by default. Each hit contains `machine`, `score`, `ts`,
+Conversation search output is compact by default. Each hit contains `machine`, `score`, `ts`,
 `doc_id`, `record_id`, `project`, `role`, `session_id`, `source`, `source_path`,
 `snippet`, and `matches`. Lexical snippets center the earliest literal match;
 semantic-only hits use a compact prefix. Use `--fields` for an explicit projection or
 `--full` to restore every legacy search field, including full record text and linkage
 metadata.
+
+### Finding human prompts
+
+An agent can assign a task to another agent using the `user` role. Use
+`message_origin` on search hits and transcript records to distinguish who
+supplied the text. The `--origin` option still selects session types.
+
+| `message_origin` | Meaning |
+| --- | --- |
+| `human` | A person's prompt, voice input, command or feedback |
+| `agent` | A task or message from another agent |
+| `model` | Model output, including tool calls and compaction summaries |
+| `tool` | A tool's result |
+| `injected` | Instructions, reminders, notices or prior context supplied by the harness |
+
+Claude Code, Codex and Antigravity provide these labels when their transcripts
+allow it. Missing values mean unknown, including records from other parsers
+or older indexes. Run `memex index` to refresh existing transcripts. A single
+input can produce a prompt and a separate searchable system record for
+its attached context. Labels describe the transcript's evidence and cannot
+authenticate who typed a message.
+
+```sh
+memex search "migration" --role user --limit 100 | jq 'select(.message_origin == "human")'
+```
+
+This filters the returned hits. To filter before limiting results, use
+[SQL](sql.md) with `where message_origin = 'human'`.
 
 Agent-facing TOON output is available for search:
 

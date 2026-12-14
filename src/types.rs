@@ -299,8 +299,25 @@ impl SourceFilter {
     }
 }
 
+/// Who supplied this record's text, independently of its conversational role.
+/// Only set by parsers that can identify the origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageOrigin {
+    Human,
+    Agent,
+    Model,
+    Tool,
+    Injected,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RecordLinks {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_origin: Option<MessageOrigin>,
+    /// Original role for stable record IDs when a parser corrects a misclassified record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_role: Option<String>,
     /// Original parser ordinal for fallback IDs, independent of added display records.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legacy_turn_id: Option<u32>,

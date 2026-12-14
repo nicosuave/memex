@@ -2,7 +2,7 @@ use super::{
     ConversationKind, IndexParseOutput, IndexParseState, ParseDiagnostics, ParserVersions,
     SessionIdentity, SourceFile, SourceMetadata,
 };
-use crate::types::{Record, RecordLinks, SourceKind};
+use crate::types::{MessageOrigin, Record, RecordLinks, SourceKind};
 use crate::usage::{TokenBuckets, UsageEvent};
 use anyhow::{Context, Result};
 use memchr::memmem;
@@ -21,7 +21,8 @@ pub const VERSIONS: ParserVersions = ParserVersions {
     // Index harness-injected user text as system context, keep queued prompts, recaps,
     // compaction summaries and API errors, and skip history a `/branch` fork copied.
     // Replace inline base64 tool result blocks with placeholders.
-    index: 10,
+    // Attribute each projection and retain context from queued prompts.
+    index: 11,
     // Reconcile content blocks and divergent workflow copies as one logical agent.
     usage: 6,
 };
@@ -167,16 +168,46 @@ fn compact_summary(text: &str) -> &str {
     body.strip_prefix("Summary:").map_or(body, str::trim_start)
 }
 
-/// Whether an `origin` names the user: absent, null or `{"kind": "human"}`. Any other kind
-/// (`task-notification`, `peer`, `auto-continuation`, ...) is the harness speaking.
-fn human_origin(origin: Option<&simd_json::BorrowedValue<'_>>) -> bool {
-    origin.is_none_or(|origin| {
-        origin.is_null()
-            || origin
-                .get("kind")
-                .and_then(|kind| kind.as_str())
-                .is_none_or(|kind| kind == "human")
+/// For an unflagged line a quoted introductory sentence alone is not
+/// evidence of compaction. Require Claude's complete wrapper.
+fn has_compact_envelope(text: &str) -> bool {
+    let Some(rest) = text.trim_start().strip_prefix(
+        "This session is being continued from a previous conversation that ran out of context.",
+    ) else {
+        return false;
+    };
+    COMPACT_PREAMBLES.iter().any(|preamble| {
+        rest.trim_start()
+            .strip_prefix(preamble)
+            .is_some_and(|body| {
+                COMPACT_TRAILERS
+                    .iter()
+                    .any(|trailer| body.contains(trailer))
+            })
     })
+}
+
+/// In the main transcript an ordinary, unmarked prompt is the user's. In a
+/// worker transcript only its initial task has an unambiguous sender.
+fn prompt_origin(
+    origin: Option<&simd_json::BorrowedValue<'_>>,
+    worker: bool,
+    task: bool,
+) -> Option<MessageOrigin> {
+    use MessageOrigin::*;
+    let Some(origin) = origin.filter(|origin| !origin.is_null()) else {
+        return if task {
+            Some(Agent)
+        } else {
+            (!worker).then_some(Human)
+        };
+    };
+    match origin.get("kind").and_then(|kind| kind.as_str()) {
+        Some("human") => Some(Human),
+        Some("peer" | "coordinator") => Some(Agent),
+        Some("task-notification" | "auto-continuation") => Some(Injected),
+        _ => None,
+    }
 }
 
 /// The text of every text block of `content` (or a plain string), joined.
@@ -196,32 +227,39 @@ fn joined_text(content: Option<&simd_json::BorrowedValue<'_>>) -> Option<String>
 /// A user line Claude Code wrote itself: `isMeta` (skill prompts, caveats), a non-human
 /// `origin`, or text opening with an [`INJECTED_PREFIXES`] marker. A subagent's first line is
 /// its task even when it is `isMeta` (a forked skill's prompt).
-fn injected_user_line(object: &simd_json::borrowed::Object<'_>) -> bool {
-    let flag = |key: &str| object.get(key).and_then(|value| value.as_bool()) == Some(true);
-    let task = flag("isSidechain")
-        && object
-            .get("parentUuid")
-            .is_none_or(|parent| parent.is_null());
-    let content = object
-        .get("message")
-        .and_then(|message| message.get("content"));
-    let first_text = content.and_then(|content| {
-        content.as_str().or_else(|| {
-            content
-                .as_array()
-                .and_then(|blocks| blocks.first())
-                .and_then(|block| block.get("text"))
-                .and_then(|text| text.as_str())
-        })
-    });
-    (flag("isMeta") && !task)
-        || !human_origin(object.get("origin"))
-        || first_text.is_some_and(|text| {
-            let text = text.trim_start();
-            INJECTED_PREFIXES
-                .iter()
-                .any(|prefix| text.starts_with(prefix))
-        })
+fn injected_user_line(object: &simd_json::borrowed::Object<'_>, task: bool, text: &str) -> bool {
+    (!task && object.get("isMeta").and_then(|value| value.as_bool()) == Some(true))
+        || object
+            .get("origin")
+            .and_then(|origin| origin.get("kind"))
+            .and_then(|kind| kind.as_str())
+            .is_some_and(|kind| kind != "human")
+        || INJECTED_PREFIXES
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+}
+
+type TextRecord = (&'static str, Option<MessageOrigin>, String);
+
+fn prompt_records<'a>(
+    parts: impl IntoIterator<Item = &'a str>,
+    origin: Option<MessageOrigin>,
+) -> Vec<TextRecord> {
+    let mut typed = Vec::new();
+    let mut context = Vec::new();
+    for part in parts {
+        let split = typed_text(part);
+        typed.extend(split.typed);
+        context.extend(split.context);
+    }
+    let mut records = Vec::new();
+    if !typed.is_empty() {
+        records.push(("user", origin, typed.join(" ")));
+    }
+    if !context.is_empty() {
+        records.push(("system", Some(MessageOrigin::Injected), context.join("\n")));
+    }
+    records
 }
 
 /// The role and text of a conversation line that is neither a user nor an assistant message,
@@ -231,38 +269,47 @@ fn injected_user_line(object: &simd_json::borrowed::Object<'_>) -> bool {
 fn side_entry(
     object: &simd_json::borrowed::Object<'_>,
     entry_type: &str,
-) -> Option<(&'static str, String)> {
-    let (role, text) = match entry_type {
+    worker: bool,
+) -> Option<Vec<TextRecord>> {
+    use MessageOrigin::*;
+    let (role, origin, text) = match entry_type {
         "attachment" => {
             let queued = object.get("attachment").filter(|attachment| {
                 attachment.get("type").and_then(|kind| kind.as_str()) == Some("queued_command")
             })?;
+            let origin = prompt_origin(queued.get("origin"), worker, false);
             let by_user = queued.get("isMeta").and_then(|meta| meta.as_bool()) != Some(true)
                 && queued
                     .get("commandMode")
                     .and_then(|mode| mode.as_str())
                     .is_none_or(|mode| mode == "prompt")
-                && human_origin(queued.get("origin"));
-            // A message from the agent that spawned this one, or a peer, prompts it as a task.
-            let by_agent = matches!(
-                queued
+                && queued
                     .get("origin")
                     .and_then(|origin| origin.get("kind"))
-                    .and_then(|kind| kind.as_str()),
-                Some("coordinator" | "peer")
-            );
+                    .and_then(|kind| kind.as_str())
+                    .is_none_or(|kind| kind == "human");
+            // A message from the agent that spawned this one, or a peer, prompts it as a task.
             let prompt = joined_text(queued.get("prompt"))?;
-            if by_user || by_agent {
-                ("user", typed_text(&prompt).typed?)
-            } else {
-                ("system", prompt)
+            if by_user || origin == Some(Agent) {
+                return Some(prompt_records([prompt.as_str()], origin));
             }
+            let origin =
+                if queued.get("origin").is_some_and(|value| !value.is_null()) && origin.is_none() {
+                    None
+                } else {
+                    Some(Injected)
+                };
+            ("system", origin, prompt)
         }
         "system" => {
             let subtype = object.get("subtype").and_then(|value| value.as_str());
             let content = || joined_text(object.get("content"));
             match subtype? {
-                "away_summary" => ("assistant", format!("recap: {}", content()?.trim())),
+                "away_summary" => (
+                    "assistant",
+                    Some(Model),
+                    format!("recap: {}", content()?.trim()),
+                ),
                 "api_error" => {
                     let error = object.get("error")?;
                     let text = error
@@ -270,20 +317,21 @@ fn side_entry(
                         .or_else(|| error.get("message"))
                         .and_then(|text| text.as_str())
                         .or_else(|| error.as_str())?;
-                    ("system", format!("API error: {text}"))
+                    ("system", Some(Injected), format!("API error: {text}"))
                 }
                 // Other informational notices (idle compaction, auto mode) are not part of the
                 // conversation.
                 "informational" => (
                     "system",
+                    Some(Injected),
                     content().filter(|text| text.contains("safeguards"))?,
                 ),
                 "local_command" => {
                     let text = content()?;
                     if text.trim_start().starts_with("<command-") {
-                        ("user", typed_text(&text).typed?)
+                        return Some(prompt_records([text.as_str()], Some(Human)));
                     } else {
-                        ("system", text)
+                        ("system", Some(Injected), text)
                     }
                 }
                 _ => return None,
@@ -292,7 +340,7 @@ fn side_entry(
         _ => return None,
     };
     let text = text.trim().to_string();
-    (!text.is_empty()).then_some((role, text))
+    (!text.is_empty()).then_some(vec![(role, origin, text)])
 }
 
 /// The session a `/branch` fork was copied from. `/branch` writes the copied history first, each
@@ -1289,28 +1337,39 @@ fn parse_index_bytes(
             .get("type")
             .and_then(|value| value.as_str())
             .unwrap_or("");
+        let flag = |key: &str| object.get(key).and_then(|value| value.as_bool()) == Some(true);
+        let worker = is_agent_file || flag("isSidechain") || is_background;
         if entry_type != "user" && entry_type != "assistant" {
-            if let Some((role, text)) = side_entry(object, entry_type) {
+            if let Some(records) = side_entry(object, entry_type, worker) {
                 // Newly retained lines never held a legacy ordinal; keeping them off the
                 // ordinals keeps the identities of later legacy records stable.
-                let mut links = links_for(object);
-                links.source_record_offset = Some(source_record_offset);
-                emit(Record {
-                    source: SourceKind::Claude,
-                    doc_id: next_doc_id.fetch_add(1, Ordering::SeqCst),
-                    ts: timestamp_of(object),
-                    project: project.clone(),
-                    session_id: session_id.clone(),
-                    turn_id,
-                    role: role.to_string(),
-                    text,
-                    tool_name: None,
-                    tool_input: None,
-                    tool_output: None,
-                    links,
-                    source_path: source_path.clone(),
-                })?;
-                turn_id += 1;
+                for (index, (role, origin, text)) in records.into_iter().enumerate() {
+                    let mut links = links_for(object);
+                    links.message_origin = origin;
+                    if index > 0
+                        && let Some(uuid) = links.event_id.take()
+                    {
+                        links.event_id = Some(format!("{uuid}:context"));
+                        links.parent_event_id = Some(uuid);
+                    }
+                    links.source_record_offset = Some(source_record_offset);
+                    emit(Record {
+                        source: SourceKind::Claude,
+                        doc_id: next_doc_id.fetch_add(1, Ordering::SeqCst),
+                        ts: timestamp_of(object),
+                        project: project.clone(),
+                        session_id: session_id.clone(),
+                        turn_id,
+                        role: role.to_string(),
+                        text,
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        links,
+                        source_path: source_path.clone(),
+                    })?;
+                    turn_id += 1;
+                }
                 continue;
             }
             // An `api-request-blob` logs a message of an API request, repeating the
@@ -1379,6 +1438,7 @@ fn parse_index_bytes(
                                 .and_then(|value| value.as_str())
                                 .map(str::to_string);
                             let mut links = entry_links.clone();
+                            links.message_origin = Some(MessageOrigin::Model);
                             if let Some(tool_id) = &tool_id {
                                 links.event_id = Some(tool_id.clone());
                                 links.parent_event_id = entry_uuid.clone();
@@ -1427,6 +1487,7 @@ fn parse_index_bytes(
                             if let Some(thinking) = thinking {
                                 if include_reasoning {
                                     let mut links = entry_links.clone();
+                                    links.message_origin = Some(MessageOrigin::Model);
                                     links.event_id = entry_uuid
                                         .as_ref()
                                         .map(|uuid| format!("{uuid}:reasoning:{content_index}"));
@@ -1489,6 +1550,7 @@ fn parse_index_bytes(
                 }
                 let tool_name = pending.and_then(|call| call.tool_name);
                 let mut links = entry_links.clone();
+                links.message_origin = Some(MessageOrigin::Tool);
                 links.tool_result_is_error = block_object.get("is_error").and_then(|v| v.as_bool());
                 if let Some(tool_use_id) = &tool_use_id {
                     links.event_id = entry_uuid
@@ -1518,61 +1580,92 @@ fn parse_index_bytes(
 
         // The line's text records, the first carrying the line's own id. Harness-written user
         // text stays searchable as system context but is never the user's prompt.
-        let mut text_records: Vec<(&str, String)> = Vec::new();
+        use MessageOrigin::*;
+        let mut text_records: Vec<TextRecord> = Vec::new();
         let mut feedback_only = false;
-        let flag = |key: &str| object.get(key).and_then(|value| value.as_bool()) == Some(true);
         let joined = text_parts.join(" ").trim().to_string();
-        if flag("isCompactSummary") {
+        let task = (is_agent_file || flag("isSidechain"))
+            && object
+                .get("parentUuid")
+                .is_none_or(|parent| parent.is_null());
+        let origin = prompt_origin(object.get("origin"), worker, task);
+        let injected = entry_type == "user" && injected_user_line(object, task, &joined);
+        if flag("isCompactSummary")
+            || (entry_type == "user"
+                && object.get("origin").is_none_or(|origin| origin.is_null())
+                && has_compact_envelope(&joined))
+        {
             let summary = compact_summary(&text_parts.join("\n")).to_string();
             if !summary.is_empty() {
-                text_records.push(("assistant", format!("compaction: {summary}")));
+                text_records.push(("assistant", Some(Model), format!("compaction: {summary}")));
             }
         } else if entry_type == "assistant" {
             // Claude Code writes failed API calls as synthetic assistant lines.
-            let role = if flag("isApiErrorMessage") {
-                "system"
+            let (role, origin) = if flag("isApiErrorMessage") {
+                ("system", Injected)
             } else {
-                "assistant"
+                ("assistant", Model)
             };
             if !joined.is_empty() {
-                text_records.push((role, joined));
+                text_records.push((role, Some(origin), joined));
             }
-        } else if injected_user_line(object) {
+        } else if injected {
             if !joined.is_empty() {
-                text_records.push(("system", joined));
+                let origin = if joined.starts_with("<teammate-message") {
+                    Some(Agent)
+                } else if object.get("origin").is_some_and(|value| !value.is_null())
+                    && origin != Some(Human)
+                {
+                    origin
+                } else {
+                    Some(Injected)
+                };
+                text_records.push(("system", origin, joined));
             }
         } else {
-            let mut typed = Vec::new();
-            let mut context = Vec::new();
-            for part in &text_parts {
-                let split = typed_text(part);
-                typed.extend(split.typed);
-                context.extend(split.context);
-            }
-            // What the user typed when rejecting a tool call is their own turn. A line with
-            // nothing else to index produced no record before, so it takes no legacy ordinal.
-            feedback_only = typed.is_empty();
-            if let Some(feedback) = object
+            text_records = prompt_records(text_parts, origin);
+        }
+        // Rejection feedback is the human's, even when the surrounding line was
+        // produced by a tool or agent. Feedback alone never held a legacy ordinal.
+        if entry_type == "user"
+            && let Some(feedback) = object
                 .get("userFeedback")
                 .and_then(|value| value.as_str())
                 .map(str::trim)
-                .filter(|feedback| !feedback.is_empty())
-            {
-                typed.push(feedback.to_string());
-            } else {
-                feedback_only = false;
-            }
-            if !typed.is_empty() {
-                text_records.push(("user", typed.join(" ")));
-            }
-            if !context.is_empty() {
-                text_records.push(("system", context.join("\n")));
+                .filter(|text| !text.is_empty())
+        {
+            match text_records.first_mut() {
+                Some(("user", Some(Human), text)) => {
+                    text.push(' ');
+                    text.push_str(feedback);
+                }
+                None => {
+                    feedback_only = true;
+                    text_records.push(("user", Some(Human), feedback.to_string()));
+                }
+                Some(("system", _, _)) if !injected => {
+                    feedback_only = true;
+                    text_records.insert(0, ("user", Some(Human), feedback.to_string()));
+                }
+                Some(_) => text_records.push(("user", Some(Human), feedback.to_string())),
             }
         }
         let mut text_records = text_records.into_iter();
-        let (role, text) = text_records.next().unwrap_or((entry_type, String::new()));
+        let (role, origin, text) = text_records.next().unwrap_or_else(|| {
+            if entry_type == "assistant" {
+                ("assistant", Some(Model), String::new())
+            } else if flag("isMeta") && !task {
+                ("user", Some(Injected), String::new())
+            } else {
+                ("user", origin, String::new())
+            }
+        });
         let context_links = entry_links.clone();
         let mut entry_links = entry_links;
+        entry_links.message_origin = origin;
+        if entry_type == "user" && role == "assistant" && !flag("isCompactSummary") {
+            entry_links.legacy_role = Some(if injected { "system" } else { "user" }.into());
+        }
         if let Some(array) = content.and_then(|v| v.as_array())
             && array.iter().any(|block| {
                 matches!(
@@ -1592,7 +1685,18 @@ fn parse_index_bytes(
                     )
                 })
                 .collect::<Vec<_>>();
-            entry_links.source_content = Some(serde_json::to_string(&display_blocks)?);
+            if !text_records.as_slice().is_empty() {
+                // Keep the display payload scoped to the primary projection too.
+                let mut display = vec![serde_json::json!({"type":"text", "text":text})];
+                for block in display_blocks {
+                    if block.get("type").and_then(|v| v.as_str()) != Some("text") {
+                        display.push(serde_json::to_value(block)?);
+                    }
+                }
+                entry_links.source_content = Some(serde_json::to_string(&display)?);
+            } else {
+                entry_links.source_content = Some(serde_json::to_string(&display_blocks)?);
+            }
         }
         if !text.is_empty() || entry_links.source_content.is_some() {
             if text.is_empty() || feedback_only {
@@ -1615,9 +1719,18 @@ fn parse_index_bytes(
             })?;
             turn_id += 1;
         }
-        for (context_role, context) in text_records {
+        for (context_role, origin, context) in text_records {
             let mut links = context_links.clone();
-            links.event_id = entry_uuid.as_ref().map(|uuid| format!("{uuid}:context"));
+            links.message_origin = origin;
+            if let Some(uuid) = &entry_uuid {
+                let suffix = if context_role == "user" {
+                    "feedback"
+                } else {
+                    "context"
+                };
+                links.event_id = Some(format!("{uuid}:{suffix}"));
+                links.parent_event_id = Some(uuid.clone());
+            }
             links.source_record_offset = Some(source_record_offset);
             emit(Record {
                 source: SourceKind::Claude,
@@ -2455,6 +2568,8 @@ mod tests {
         assert_eq!(records[1].text, "second block");
         assert_eq!(records[2].role, "tool_use");
         assert_eq!(records[3].role, "tool_result");
+        assert_eq!(records[2].links.message_origin, Some(MessageOrigin::Model));
+        assert_eq!(records[3].links.message_origin, Some(MessageOrigin::Tool));
         assert_eq!(records[3].tool_name.as_deref(), Some("Read"));
         assert!(
             records
@@ -2976,6 +3091,7 @@ mod tests {
 
     #[test]
     fn harness_written_user_text_is_system_context_and_side_lines_are_kept() {
+        use MessageOrigin::*;
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("s1.jsonl");
         fs::write(
@@ -3051,7 +3167,14 @@ mod tests {
         // The prompt and the reminder attached to it keep distinct ids.
         assert_eq!(records[3].links.event_id.as_deref(), Some("u04"));
         assert_eq!(records[4].links.event_id.as_deref(), Some("u04:context"));
+        assert_eq!(records[4].links.parent_event_id.as_deref(), Some("u04"));
         assert_eq!(records[7].links.event_id.as_deref(), Some("q07"));
+        assert_eq!(records[3].links.message_origin, Some(Human));
+        assert_eq!(records[4].links.message_origin, Some(Injected));
+        assert_eq!(records[7].links.message_origin, Some(Human));
+        assert_eq!(records[13].links.message_origin, Some(Model));
+        assert_eq!(records[14].links.message_origin, Some(Injected));
+        assert_eq!(records[19].links.message_origin, Some(Human));
         // Records the parser did not emit before take no legacy ordinal, so the identities
         // of later legacy records do not shift.
         let newly_retained = records
@@ -3071,7 +3194,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forked_skill_subagent_task_stays_the_users_prompt() {
+    fn a_forked_skill_task_keeps_the_user_role_but_is_agent_authored() {
         let temp = tempfile::tempdir().unwrap();
         let subagents = temp.path().join("project/s1/subagents");
         fs::create_dir_all(&subagents).unwrap();
@@ -3094,6 +3217,83 @@ mod tests {
                 ("system", "Base directory for this skill"),
             ]
         );
+        assert_eq!(records[0].links.message_origin, Some(MessageOrigin::Agent));
+        assert_eq!(
+            records[1].links.message_origin,
+            Some(MessageOrigin::Injected)
+        );
+    }
+
+    #[test]
+    fn queued_tasks_and_rejection_feedback_keep_their_actual_senders() {
+        use MessageOrigin::*;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s1.jsonl");
+        fs::write(&path, r#"{"type":"attachment","uuid":"p","attachment":{"type":"queued_command","isMeta":true,"origin":{"kind":"peer"},"prompt":"check it<system-reminder>context</system-reminder>"}}
+{"type":"attachment","uuid":"c","attachment":{"type":"queued_command","isMeta":true,"origin":{"kind":"coordinator"},"prompt":"review it"}}
+{"type":"user","uuid":"x","origin":{"kind":"unrecognized"},"message":{"content":"unknown"}}
+{"type":"user","uuid":"u","origin":{"kind":"peer"},"message":{"content":"a request"},"userFeedback":"no thanks"}
+{"type":"user","uuid":"m","message":{"content":[{"type":"text","text":"please<system-reminder>metadata</system-reminder>"},{"type":"image","source":{"data":"AAAA"}}]}}"#).unwrap();
+        let (records, parsed) = parse_all(&path);
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| (r.role.as_str(), r.links.message_origin, r.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("user", Some(Agent), "check it"),
+                (
+                    "system",
+                    Some(Injected),
+                    "<system-reminder>context</system-reminder>"
+                ),
+                ("user", Some(Agent), "review it"),
+                ("system", None, "unknown"),
+                ("system", Some(Agent), "a request"),
+                ("user", Some(Human), "no thanks"),
+                ("user", Some(Human), "please"),
+                (
+                    "system",
+                    Some(Injected),
+                    "<system-reminder>metadata</system-reminder>"
+                ),
+            ]
+        );
+        assert_eq!(records[1].links.parent_event_id.as_deref(), Some("p"));
+        assert_eq!(records[5].links.parent_event_id.as_deref(), Some("u"));
+        assert_eq!(parsed.legacy_turn_id, Some(3));
+        let content = records[6].links.source_content.as_deref().unwrap();
+        assert!(
+            content.contains("please") && content.contains("AAAA") && !content.contains("metadata")
+        );
+    }
+
+    #[test]
+    fn unflagged_compaction_requires_a_full_wrapper_without_a_human_sender() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s1.jsonl");
+        let intro = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.";
+        let summary = format!(
+            "{intro}\n\nSummary:\nProgress made.\n\nIf you need specific details from before compaction, read the transcript."
+        );
+        fs::write(&path, [
+            serde_json::json!({"type":"user","message":{"content":summary}}),
+            serde_json::json!({"type":"user","message":{"content":intro}}),
+            serde_json::json!({"type":"user","origin":{"kind":"human"},"message":{"content":summary}}),
+        ].iter().map(|line| format!("{line}\n")).collect::<String>()).unwrap();
+        let (records, _) = parse_all(&path);
+        assert_eq!(
+            roles_and_texts(&records),
+            [
+                ("assistant", "compaction: Progress made."),
+                ("user", intro),
+                ("user", summary.as_str()),
+            ]
+        );
+        assert_eq!(records[0].links.message_origin, Some(MessageOrigin::Model));
+        assert_eq!(records[0].links.legacy_role.as_deref(), Some("user"));
+        assert_eq!(records[1].links.message_origin, Some(MessageOrigin::Human));
+        assert_eq!(records[2].links.message_origin, Some(MessageOrigin::Human));
     }
 
     #[test]

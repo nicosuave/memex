@@ -3,7 +3,7 @@ use super::{
     ConversationKind, IndexParseOutput, IndexParseState, ParseDiagnostics, ParserVersions,
     SessionIdentity, SourceFile, SourceMetadata, UsageDependency, UsageParseOutput,
 };
-use crate::types::{Record, RecordLinks, SourceKind};
+use crate::types::{MessageOrigin, Record, RecordLinks, SourceKind};
 use crate::usage::{TokenBuckets, UsageEvent};
 use anyhow::Result;
 use memchr::{memchr, memmem};
@@ -21,9 +21,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const VERSIONS: ParserVersions = ParserVersions {
     // Recompute ownership after excluding copied parent session metadata.
     identity: 4,
-    // Index injected user context as system text, compaction summaries, messages between
-    // agents and voice transcripts, and skip history a forked subagent copied.
-    index: 10,
+    // Attribute message authors and separate injected context from bundled prompts.
+    index: 11,
     usage: 6,
 };
 
@@ -750,6 +749,7 @@ pub(crate) fn parse_index_records_with_metadata_offsets(
                     .or_else(|| metadata.source_turn_id.clone());
                 links.event_id = super::common::borrowed_string(payload, "id");
                 links.lifecycle_event = Some(event_type.to_string());
+                links.message_origin = Some(MessageOrigin::Injected);
                 links.source_record_type = Some(format!("event_msg/{event_type}"));
                 links.source_record_offset = Some(source_record_offset);
                 emit(Record {
@@ -791,6 +791,7 @@ pub(crate) fn parse_index_records_with_metadata_offsets(
                 links.event_id = super::common::borrowed_string(payload, "id");
                 links.source_turn_id = metadata.source_turn_id.clone();
                 links.source_record_type = Some("event_msg/agent_reasoning".to_string());
+                links.message_origin = Some(MessageOrigin::Model);
                 emit(Record {
                     source: SourceKind::Codex,
                     doc_id: next_doc_id.fetch_add(1, Ordering::SeqCst),
@@ -851,6 +852,16 @@ pub(crate) fn parse_index_records_with_metadata_offsets(
                     payload.and_then(|payload| super::common::borrowed_string(payload, "id"));
                 links.source_turn_id = metadata.source_turn_id.clone();
                 links.source_record_type = Some(entry_type.to_string());
+                links.message_origin = match entry_type {
+                    "compacted" => Some(MessageOrigin::Model),
+                    "inter_agent_communication" => Some(MessageOrigin::Agent),
+                    "realtime_item" => match payload.and_then(|p| p.get("role")?.as_str()) {
+                        Some("user") => Some(MessageOrigin::Human),
+                        Some("assistant") => Some(MessageOrigin::Model),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 // Newly retained items never held a legacy ordinal; keeping them off the
                 // ordinals keeps the identities of later legacy records stable.
                 links.source_record_offset = Some(source_record_offset);
@@ -895,119 +906,139 @@ pub(crate) fn parse_index_records_with_metadata_offsets(
             .or_else(|| metadata.source_turn_id.clone());
         links.assistant_phase = super::common::borrowed_string(payload, "phase");
         links.source_record_type = Some(format!("response_item/{payload_type}"));
+        links.message_origin = match payload_type {
+            "function_call" | "custom_tool_call" | "web_search_call" | "tool_search_call" => {
+                Some(MessageOrigin::Model)
+            }
+            "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
+                Some(MessageOrigin::Tool)
+            }
+            "agent_message" => Some(MessageOrigin::Agent),
+            _ => None,
+        };
         match payload_type {
             "message" => {
                 let role = payload
                     .get("role")
                     .and_then(|value| value.as_str())
                     .unwrap_or("");
-                let mut text_parts = Vec::new();
-                if let Some(content) = payload.get("content") {
-                    if let Some(text) = content.as_str() {
-                        text_parts.push(text);
-                    } else if let Some(array) = content.as_array() {
-                        if array.iter().any(|block| {
-                            matches!(
-                                block.get("type").and_then(|v| v.as_str()),
-                                Some(
-                                    "image"
-                                        | "input_image"
-                                        | "local_image"
-                                        | "localImage"
-                                        | "file"
-                                        | "input_file"
-                                        | "document"
-                                        | "attachment"
-                                )
-                            )
-                        }) {
-                            let display_blocks = array
-                                .iter()
-                                .filter(|block| {
-                                    matches!(
-                                        block.get("type").and_then(|v| v.as_str()),
-                                        Some(
-                                            "text"
-                                                | "input_text"
-                                                | "output_text"
-                                                | "image"
-                                                | "input_image"
-                                                | "local_image"
-                                                | "localImage"
-                                                | "file"
-                                                | "input_file"
-                                                | "document"
-                                                | "attachment"
-                                        )
-                                    )
-                                })
-                                .collect::<Vec<_>>();
-                            links.source_content = Some(serde_json::to_string(&display_blocks)?);
+                let content = payload.get("content");
+                let blocks = content.and_then(|value| value.as_array());
+                let has_attachments = blocks.is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|block| is_attachment(block.get("type").and_then(|v| v.as_str())))
+                });
+                let mut display_blocks = Vec::new();
+                let mut message = MessageText::default();
+                if let Some(text) = content.and_then(|value| value.as_str()) {
+                    message.push(role, text);
+                } else if let Some(blocks) = blocks {
+                    for block in blocks {
+                        let kind = block.get("type").and_then(|value| value.as_str());
+                        let text = block.get("text").and_then(|value| value.as_str());
+                        let projected = match text {
+                            Some(text) => message.push(role, text),
+                            None => "",
+                        };
+                        if !has_attachments {
+                            continue;
                         }
-                        for block in array {
-                            if let Some(text) = block
-                                .as_object()
-                                .and_then(|object| object.get("text"))
-                                .and_then(|value| value.as_str())
-                            {
-                                text_parts.push(text);
-                            }
+                        if is_attachment(kind) {
+                            display_blocks.push(serde_json::to_value(block)?);
+                        } else if matches!(kind, Some("text" | "input_text" | "output_text"))
+                            && !projected.is_empty()
+                        {
+                            // A display block must not put stripped context (or the output of
+                            // a user-entered shell command) back into the user's record.
+                            let mut display = serde_json::to_value(block)?;
+                            display["text"] = serde_json::Value::String(projected.to_string());
+                            display_blocks.push(display);
                         }
                     }
                 }
-                // Codex injects context (AGENTS.md, the environment, skills, notifications) as
-                // user messages; any such fragment makes the message context, not a prompt.
-                let contextual = role == "user"
-                    && text_parts.iter().any(|text| {
-                        is_contextual_user_text(text) && user_shell_command(text).is_none()
-                    });
-                // A command the user ran from the prompt is kept as they typed it.
-                let text = text_parts
-                    .iter()
-                    .map(|text| match user_shell_command(text) {
-                        Some(command) if role == "user" => format!("! {command}"),
-                        _ => text.to_string(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .trim()
-                    .to_string();
-                if text.is_empty() && links.source_content.is_none() {
+                let text = message.prompt.join("\n").trim().to_string();
+                let context = message.context.join("\n").trim().to_string();
+                let has_prompt = !text.is_empty() || has_attachments;
+                if !has_prompt && context.is_empty() {
                     continue;
                 }
-                // The old parser skipped every message with either prefix,
-                // including bundled requests and non-user roles. These records
-                // must not consume another source record's legacy identity.
-                if text.is_empty()
-                    || text.starts_with("<system_instruction>")
-                    || text.starts_with("<system-instruction>")
-                {
+                // The pre-reader parser skipped empty messages and both instruction
+                // prefixes. Keep that decision tied to the unsplit source line.
+                if message.offset_identity.unwrap_or(true) {
                     links.source_record_offset = Some(source_record_offset);
                 }
-                // Keep injected instructions inspectable in raw transcripts. Only a
-                // standalone wrapper changes role; a bundled user request stays a user record.
-                let role =
-                    if role == "user" && (contextual || is_standalone_system_instruction(&text)) {
-                        "system"
-                    } else {
-                        role
+
+                let mut emit_message =
+                    |role: &str, text: String, links: RecordLinks| -> Result<()> {
+                        emit(Record {
+                            source: SourceKind::Codex,
+                            doc_id: next_doc_id.fetch_add(1, Ordering::SeqCst),
+                            ts: timestamp,
+                            project: metadata.project.clone(),
+                            session_id: metadata.session_id.clone(),
+                            turn_id,
+                            role: role.to_string(),
+                            text,
+                            tool_name: None,
+                            tool_input: None,
+                            tool_output: None,
+                            links,
+                            source_path: source_path.clone(),
+                        })?;
+                        turn_id += 1;
+                        Ok(())
                     };
-                emit(Record {
-                    source: SourceKind::Codex,
-                    doc_id: next_doc_id.fetch_add(1, Ordering::SeqCst),
-                    ts: timestamp,
-                    project: metadata.project.clone(),
-                    session_id: metadata.session_id.clone(),
-                    turn_id,
-                    role: role.to_string(),
-                    text,
-                    tool_name: None,
-                    tool_input: None,
-                    tool_output: None,
-                    links,
-                    source_path: source_path.clone(),
-                })?;
-                turn_id += 1;
+                // The old parser called the whole line "system" if any block was
+                // contextual. Keep that ID on the context in that case, otherwise
+                // on the prompt. A new sibling must never take a legacy ordinal.
+                let context_links = if context.is_empty() {
+                    None
+                } else {
+                    let mut context_links = links.clone();
+                    context_links.message_origin = Some(MessageOrigin::Injected);
+                    if has_prompt {
+                        let (sibling, suffix) = if message.was_system {
+                            (&mut links, "prompt")
+                        } else {
+                            (&mut context_links, "context")
+                        };
+                        sibling.parent_event_id = sibling.event_id.take();
+                        sibling.event_id = sibling
+                            .parent_event_id
+                            .as_ref()
+                            .map(|id| format!("{id}:{suffix}"));
+                        sibling.source_record_offset = Some(source_record_offset);
+                    } else if !message.was_system && context.starts_with("<earlier_conversation>") {
+                        // Older parsers retained standalone prior history as a user turn.
+                        context_links.legacy_role = Some("user".into());
+                    }
+                    Some(context_links)
+                };
+                if has_prompt {
+                    links.message_origin = match role {
+                        "user"
+                            if message.shell_only
+                                || !matches!(
+                                    links.conversation_kind.as_deref(),
+                                    Some("subagent" | "guardian_review")
+                                ) =>
+                        {
+                            Some(MessageOrigin::Human)
+                        }
+                        "assistant" => Some(MessageOrigin::Model),
+                        "system" | "developer" => Some(MessageOrigin::Injected),
+                        "tool" => Some(MessageOrigin::Tool),
+                        _ => None,
+                    };
+                    if has_attachments {
+                        links.source_content = Some(serde_json::to_string(&display_blocks)?);
+                    }
+                    emit_message(role, text, links)?;
+                }
+                if let Some(context_links) = context_links {
+                    emit_message("system", context, context_links)?;
+                }
             }
             "function_call" => {
                 let tool_name = payload
@@ -1382,6 +1413,7 @@ pub(crate) fn parse_history_records(
             tool_output: None,
             links: RecordLinks {
                 conversation_kind: Some(ConversationKind::Main.as_str().to_string()),
+                message_origin: Some(MessageOrigin::Human),
                 ..RecordLinks::default()
             },
             source_path: source_path.clone(),
@@ -2196,18 +2228,90 @@ fn compaction_summary(message: &str) -> &str {
         .trim()
 }
 
-fn is_standalone_system_instruction(text: &str) -> bool {
+fn is_attachment(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some(
+            "image"
+                | "input_image"
+                | "local_image"
+                | "localImage"
+                | "file"
+                | "input_file"
+                | "document"
+                | "attachment"
+        )
+    )
+}
+
+#[derive(Default)]
+struct MessageText<'a> {
+    prompt: Vec<String>,
+    context: Vec<&'a str>,
+    shell_only: bool,
+    // Identity decisions must use the original blocks, before any splitting.
+    was_system: bool,
+    offset_identity: Option<bool>,
+}
+
+impl<'a> MessageText<'a> {
+    /// Return only the portion that belongs in an attachment's display blocks.
+    fn push(&mut self, role: &str, text: &'a str) -> &str {
+        let trimmed = text.trim_start();
+        if !trimmed.is_empty() && self.offset_identity.is_none() {
+            self.offset_identity = Some(
+                trimmed.starts_with("<system_instruction>")
+                    || trimmed.starts_with("<system-instruction>"),
+            );
+        }
+        let mut remaining = text;
+        if role == "user" {
+            self.was_system |= is_contextual_user_text(text) && user_shell_command(text).is_none();
+            // Consume complete leading envelopes only. Incidental mentions in a
+            // prompt and unterminated tags must not discard subsequent user text.
+            while let Some((context, rest)) = split_context_prefix(remaining) {
+                self.context.push(context);
+                remaining = rest;
+            }
+            if remaining.is_empty() {
+                return "";
+            }
+        }
+        let command = (role == "user")
+            .then(|| user_shell_command(remaining))
+            .flatten();
+        self.shell_only = command.is_some() && (self.prompt.is_empty() || self.shell_only);
+        self.prompt.push(match command {
+            Some(command) => format!("! {command}"),
+            None => remaining.to_string(),
+        });
+        self.prompt.last().unwrap()
+    }
+}
+
+fn split_context_prefix(text: &str) -> Option<(&str, &str)> {
     let text = text.trim();
-    ["system_instruction", "system-instruction"]
-        .iter()
-        .any(|tag| {
-            let open = format!("<{tag}>");
-            let close = format!("</{tag}>");
-            text.strip_prefix(&open).is_some_and(|rest| {
-                rest.find(&close)
-                    .is_some_and(|end| rest[end + close.len()..].trim().is_empty())
-            })
-        })
+    if user_shell_command(text).is_some() {
+        return None;
+    }
+    // Codex also sends prior history and instructions as a separate input_text
+    // block or as an envelope immediately before the user's actual request.
+    let envelopes = [
+        ("<earlier_conversation>", "</earlier_conversation>"),
+        ("<system_instruction>", "</system_instruction>"),
+        ("<system-instruction>", "</system-instruction>"),
+    ];
+    for &(start, end) in envelopes.iter().chain(CONTEXTUAL_USER_MARKERS) {
+        if let Some(after) = text.strip_prefix(start)
+            // A history block can itself quote an example of the closing tag.
+            && let Some(close) = after.rfind(end)
+        {
+            let (context, rest) = text.split_at(start.len() + close + end.len());
+            return Some((context, rest.trim_start()));
+        }
+    }
+    // Preserve Codex's case-insensitive matching, warnings and external context.
+    is_contextual_user_text(text).then_some((text, ""))
 }
 
 #[cfg(test)]
@@ -2494,7 +2598,8 @@ mod tests {
                     .collect::<Vec<_>>()
             );
             assert_eq!(output.legacy_turn_id, Some(baseline.len() as u32));
-            assert_eq!(full.len(), baseline.len() + added.len());
+            // One bundled instruction and request now produce two linked records.
+            assert_eq!(full.len(), baseline.len() + added.len() + 1);
             let full_ids = full.iter().map(canonical_record_id).collect::<Vec<_>>();
             assert_eq!(full_ids.iter().collect::<HashSet<_>>().len(), full.len());
 
@@ -2682,6 +2787,79 @@ mod tests {
     }
 
     #[test]
+    fn mixed_user_input_separates_history_and_context_without_moving_legacy_ids() {
+        use crate::retrieval::canonical_record_id;
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let history = "<earlier_conversation>quoted </earlier_conversation> private history</earlier_conversation>";
+        let env = "<environment_context>private environment</environment_context>";
+        let image = json!({"type":"input_image","image_url":"/tmp/image.png"});
+        let request = json!({"type":"input_text","text":"describe this"});
+        let lines = [
+            json!({"type":"response_item","payload":{"type":"message","role":"user","id":"u1","content":[
+                {"type":"input_text","text":history}, request, image
+            ]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","id":"u2","content":[
+                {"type":"input_text","text":"run tests"}, {"type":"input_text","text":env}
+            ]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"follow up"}}),
+        ];
+        fs::write(
+            &path,
+            lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let (records, output) = parse_transcript(&path, IndexParseState::default());
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| (r.role.as_str(), r.text.as_str(), r.links.message_origin))
+                .collect::<Vec<_>>(),
+            [
+                ("user", "describe this", Some(MessageOrigin::Human)),
+                ("system", history, Some(MessageOrigin::Injected)),
+                ("user", "run tests", Some(MessageOrigin::Human)),
+                ("system", env, Some(MessageOrigin::Injected)),
+                ("user", "follow up", Some(MessageOrigin::Human)),
+            ]
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                records[0].links.source_content.as_deref().unwrap()
+            )
+            .unwrap(),
+            json!([request, image])
+        );
+        assert!(records[1].links.source_content.is_none());
+        for (original, sibling, event_id) in [(0, 1, "u1"), (3, 2, "u2")] {
+            assert_eq!(records[original].links.event_id.as_deref(), Some(event_id));
+            assert_eq!(
+                records[sibling].links.parent_event_id.as_deref(),
+                Some(event_id)
+            );
+            assert_ne!(
+                records[sibling].links.event_id,
+                records[original].links.event_id
+            );
+            assert!(records[sibling].links.source_record_offset.is_some());
+        }
+        assert_eq!(records[4].links.legacy_turn_id, Some(2));
+        assert_eq!(output.legacy_turn_id, Some(3));
+        assert_eq!(
+            records
+                .iter()
+                .map(canonical_record_id)
+                .collect::<HashSet<_>>()
+                .len(),
+            records.len()
+        );
+    }
+
+    #[test]
     fn standalone_injected_instructions_are_preserved_without_hiding_bundled_requests() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("session.jsonl");
@@ -2695,11 +2873,17 @@ mod tests {
         let (records, _) = parse_transcript(&path, IndexParseState::default());
         assert_eq!(
             records.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
-            texts
+            [
+                texts[0],
+                texts[1],
+                "Actual request",
+                "<system_instruction>Context</system_instruction>",
+                texts[3]
+            ]
         );
         assert_eq!(
             records.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(),
-            ["system", "system", "user", "user"]
+            ["system", "system", "user", "system", "user"]
         );
         assert!(
             records
@@ -3976,6 +4160,25 @@ not json
         // History the subagent copied from its parent, compaction output and ciphertext are
         // not indexed.
         assert_eq!(roles_and_texts(&records), expected);
+        use MessageOrigin::{Agent, Human, Injected, Model};
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r.links.message_origin)
+                .collect::<Vec<_>>(),
+            [
+                Some(Injected),
+                Some(Injected),
+                Some(Human),
+                Some(Agent),
+                // A plain user-role message in a subagent session lacks author metadata.
+                None,
+                Some(Model),
+                Some(Agent),
+                Some(Human),
+                Some(Agent)
+            ]
+        );
         assert!(records.iter().all(|record| {
             record.links.conversation_kind.as_deref() == Some("subagent")
                 && record.links.parent_session_id.as_deref()

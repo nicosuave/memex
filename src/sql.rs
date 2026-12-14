@@ -184,18 +184,28 @@ impl Connection {
             // so even case-distinct IDs have distinct DuckDB registrations.
             let suffix = format!("_{n}");
             scan::register(session.connection.raw(), binding, pushdown, &suffix)?;
-            let select = |call: String| {
+            // Keep the same columns across machines without asking older peers
+            // to decode a projection they don't recognize.
+            let events_projection = if binding.source.supports_message_origin() {
+                "*"
+            } else {
+                "* REPLACE (NULL::VARCHAR AS message_origin)"
+            };
+            let select = |projection: &str, call: String| {
                 format!(
-                    "SELECT *, '{}'::VARCHAR AS machine, {} AS origin_machine FROM {call}",
+                    "SELECT {projection}, '{}'::VARCHAR AS machine, {} AS origin_machine FROM {call}",
                     binding.machine, binding.origin_expression
                 )
             };
-            events.push(select(format!("memex_events{suffix}()")));
-            searches.push(select(format!("memex_search{suffix}(search_query)")));
+            events.push(select(events_projection, format!("memex_events{suffix}()")));
+            searches.push(select(
+                events_projection,
+                format!("memex_search{suffix}(search_query)"),
+            ));
             if catalog {
                 let name = format!("memex_session_catalog{suffix}");
                 catalog::register(session.connection.raw(), binding, pushdown, &name)?;
-                sessions.push(select(format!("{name}()")));
+                sessions.push(select("*", format!("{name}()")));
             }
         }
         session.configure(&format!(
