@@ -20,7 +20,8 @@ pub const VERSIONS: ParserVersions = ParserVersions {
     identity: 3,
     // Index harness-injected user text as system context, keep queued prompts, recaps,
     // compaction summaries and API errors, and skip history a `/branch` fork copied.
-    index: 9,
+    // Replace inline base64 tool result blocks with placeholders.
+    index: 10,
     // Reconcile content blocks and divergent workflow copies as one logical agent.
     usage: 6,
 };
@@ -1474,15 +1475,8 @@ fn parse_index_bytes(
                 {
                     continue;
                 }
-                let tool_output = block_object
-                    .get("content")
-                    .and_then(super::common::tool_value_text);
-                let mut text = super::common::tool_result_text(block).unwrap_or_default();
-                if text.is_empty()
-                    && let Some(content) = block_object.get("content")
-                {
-                    text = super::common::tool_value_text(content).unwrap_or_default();
-                }
+                let (text, tool_output) =
+                    super::common::tool_result_fields(block_object.get("content"));
                 let tool_use_id = block_object
                     .get("tool_use_id")
                     .and_then(|value| value.as_str())
@@ -2723,6 +2717,98 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    fn parse_tool_result_content(content: serde_json::Value) -> Record {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let entry = serde_json::json!({
+            "type":"user", "sessionId":"session", "message":{"content":[
+                {"type":"tool_result", "tool_use_id":"call", "content":content}
+            ]}
+        });
+        fs::write(&path, format!("{entry}\n")).unwrap();
+        let (mut records, _) = parse_all(&path);
+        assert_eq!(records.len(), 1);
+        records.remove(0)
+    }
+
+    #[test]
+    fn tool_result_image_is_not_stored_as_base64_in_tool_output() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        // The encoded image exceeds the default 256 KiB output limit.
+        let data = STANDARD.encode(vec![42; 256 * 1024]);
+        let image = serde_json::json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":data}});
+        let caption = serde_json::json!({"type":"text", "text":"shot", "extra":42});
+        let record = parse_tool_result_content(serde_json::json!([image, caption]));
+        assert_eq!(record.text, "shot");
+        assert!(record.links.source_content.is_none());
+        let output: serde_json::Value =
+            serde_json::from_str(record.tool_output.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            output,
+            serde_json::json!([{"type":"text", "text":"[image: image/png, 256 KiB]"}, caption])
+        );
+    }
+
+    #[test]
+    fn tool_result_image_is_not_indexed_as_base64_text() {
+        let data = "iVBORw0KGgo".repeat(400);
+        let image = serde_json::json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":data}});
+        let only = parse_tool_result_content(serde_json::json!([image.clone()]));
+        assert_eq!(only.text, "[image: image/png, 4 KiB]");
+        let mixed =
+            parse_tool_result_content(serde_json::json!([{"type":"text", "text":"shot"}, image]));
+        assert_eq!(mixed.text, "shot");
+        for record in [only, mixed] {
+            assert!(!record.text.contains("iVBOR"));
+            assert!(!record.tool_output.unwrap().contains("iVBOR"));
+        }
+    }
+
+    #[test]
+    fn tool_result_documents_get_a_placeholder_and_other_blocks_are_untouched() {
+        let document = serde_json::json!({"type":"document", "source":{"type":"base64", "media_type":"application/pdf", "data":"AAAA"}});
+        let url_image = serde_json::json!({"type":"image", "source":{"type":"url", "url":"https://example.com/a.png"}});
+        let record = parse_tool_result_content(serde_json::json!([document, url_image.clone()]));
+        let output: serde_json::Value =
+            serde_json::from_str(record.tool_output.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            output,
+            serde_json::json!([{"type":"text", "text":"[document: application/pdf, 1 KiB]"}, url_image])
+        );
+    }
+
+    #[test]
+    fn tool_result_sizes_exclude_padding_for_any_base64_source() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use serde_json::json;
+
+        let audio = |bytes| {
+            json!({"type":"audio", "source":{
+                "type":"base64", "media_type":"audio/wav", "data":STANDARD.encode(vec![42; bytes])
+            }})
+        };
+        let single = parse_tool_result_content(audio(1024));
+        assert_eq!(single.text, "[audio: audio/wav, 1 KiB]");
+        assert_eq!(
+            serde_json::from_str::<Value>(single.tool_output.as_deref().unwrap()).unwrap(),
+            json!({"type":"text","text":"[audio: audio/wav, 1 KiB]"})
+        );
+        let record = parse_tool_result_content(json!([audio(1024), audio(1025), audio(2048)]));
+        assert_eq!(
+            record.text,
+            "[audio: audio/wav, 1 KiB]\n[audio: audio/wav, 2 KiB]\n[audio: audio/wav, 2 KiB]"
+        );
+        let output: Value = serde_json::from_str(record.tool_output.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            output,
+            json!([
+                {"type":"text","text":"[audio: audio/wav, 1 KiB]"},
+                {"type":"text","text":"[audio: audio/wav, 2 KiB]"},
+                {"type":"text","text":"[audio: audio/wav, 2 KiB]"}
+            ])
+        );
     }
 
     #[test]

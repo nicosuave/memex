@@ -194,21 +194,70 @@ pub(crate) fn tool_value_text(value: &simd_json::BorrowedValue<'_>) -> Option<St
         .or_else(|| serde_json::to_string(value).ok())
 }
 
-pub(crate) fn tool_result_text(block: &simd_json::BorrowedValue<'_>) -> Option<String> {
+/// Identify binary blocks by their source, including media types added by new tools.
+fn binary_block_placeholder(item: &simd_json::BorrowedValue<'_>) -> Option<String> {
     use simd_json::prelude::*;
-    let object = block.as_object()?;
-    let content = object.get("content")?;
-    if let Some(text) = content.as_str() {
-        return Some(text.to_string());
+    let object = item.as_object()?;
+    let source = object.get("source")?.as_object()?;
+    if source.get("type")?.as_str()? != "base64" {
+        return None;
     }
-    let array = content.as_array()?;
-    let parts = array
-        .iter()
-        .filter_map(|item| {
-            item.as_object()
-                .and_then(|object| object.get("text"))
-                .and_then(|value| value.as_str())
-        })
-        .collect::<Vec<_>>();
-    (!parts.is_empty()).then(|| parts.join("\n"))
+    let kind = object
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("attachment");
+    let media_type = source
+        .get("media_type")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
+    let Some(data) = source.get("data").and_then(|v| v.as_str()) else {
+        return Some(format!("[{kind}: {media_type}]"));
+    };
+    // Each non-padding symbol contributes six bits. Count full bytes without decoding.
+    let bytes = data.trim_end_matches('=').len() * 3 / 4;
+    Some(format!(
+        "[{kind}: {media_type}, {} KiB]",
+        bytes.div_ceil(1024)
+    ))
+}
+
+/// Keep captions searchable as written. For media-only results use the labels
+/// as search text, and always replace binary blocks before serializing output.
+pub(crate) fn tool_result_fields(
+    content: Option<&simd_json::BorrowedValue<'_>>,
+) -> (String, Option<String>) {
+    use simd_json::prelude::*;
+    let Some(content) = content else {
+        return (String::new(), None);
+    };
+    let Some(blocks) = content.as_array() else {
+        if let Some(label) = binary_block_placeholder(content) {
+            let output = serde_json::json!({"type":"text", "text":label});
+            return (label, Some(output.to_string()));
+        }
+        let output = tool_value_text(content);
+        return (output.clone().unwrap_or_default(), output);
+    };
+    let mut texts = Vec::new();
+    let mut labels = Vec::new();
+    let mut projected = None;
+    for (i, block) in blocks.iter().enumerate() {
+        if let Some(label) = binary_block_placeholder(block) {
+            // Strings in the cloned blocks still borrow the input line.
+            let output = projected.get_or_insert_with(|| blocks.clone());
+            output[i] = simd_json::json_typed!(borrowed, {"type":"text", "text": &label});
+            labels.push(label);
+        } else if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+            texts.push(text);
+        }
+    }
+    let projected = projected.map(simd_json::BorrowedValue::Array);
+    let output = tool_value_text(projected.as_ref().unwrap_or(content));
+    let mut text = texts.join("\n");
+    if !labels.is_empty() && text.trim().is_empty() {
+        text = labels.join("\n");
+    } else if text.is_empty() {
+        text = output.clone().unwrap_or_default();
+    }
+    (text, output)
 }

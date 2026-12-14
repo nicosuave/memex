@@ -19,7 +19,8 @@ pub const VERSIONS: ParserVersions = ParserVersions {
     // Bumped for per-event subagent origin flags: already-indexed
     // transcripts must reparse so historical inline subagent events
     // classify by event flags instead of path-only logic.
-    index: 3,
+    // Replace inline base64 tool result blocks with placeholders.
+    index: 4,
     usage: 3,
 };
 
@@ -225,12 +226,8 @@ pub(crate) fn parse_index_records(
                             turn_id += 1;
                         }
                         "tool_result" => {
-                            let tool_output = block_object.get("content").map(ToString::to_string);
-                            let mut text =
-                                super::common::tool_result_text(block).unwrap_or_default();
-                            if text.is_empty() {
-                                text = tool_output.clone().unwrap_or_default();
-                            }
+                            let (text, tool_output) =
+                                super::common::tool_result_fields(block_object.get("content"));
                             if text.is_empty() {
                                 continue;
                             }
@@ -688,6 +685,44 @@ mod tests {
             53
         );
         assert_eq!(events[0].project.as_deref(), Some("memex"));
+    }
+
+    #[test]
+    fn tool_result_image_is_replaced_by_a_placeholder() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("transcript.jsonl");
+        let image = serde_json::json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"iVBORw0KGgo".repeat(400)}});
+        let line = serde_json::json!({"role":"user", "message":{"content":[
+            {"type":"tool_result", "tool_use_id":"call", "content":[image]},
+            {"type":"tool_result", "tool_use_id":"mixed", "content":[
+                {"type":"text","text":"first"}, image, {"type":"text","text":"last"}
+            ]},
+            {"type":"tool_result", "tool_use_id":"plain", "content":"plain\noutput"}
+        ]}});
+        std::fs::write(&path, line.to_string()).unwrap();
+
+        let mut records = Vec::new();
+        parse_index_records(
+            &path,
+            0,
+            IndexParseState::default(),
+            &AtomicU64::new(1),
+            |record| {
+                records.push(record);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].text, "[image: image/png, 4 KiB]");
+        assert_eq!(
+            records[0].tool_output.as_deref(),
+            Some(r#"[{"type":"text","text":"[image: image/png, 4 KiB]"}]"#)
+        );
+        assert_eq!(records[1].text, "first\nlast");
+        assert!(!records[1].tool_output.as_deref().unwrap().contains("iVBOR"));
+        assert_eq!(records[2].tool_output.as_deref(), Some("plain\noutput"));
     }
 
     #[test]
