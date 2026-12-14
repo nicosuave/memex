@@ -19,7 +19,7 @@ pub const VERSIONS: ParserVersions = ParserVersions {
     // Bumped for per-event subagent origin flags: already-indexed
     // transcripts must reparse so historical inline subagent events
     // classify by event flags instead of path-only logic.
-    // Replace base64 image/document blocks of a tool_result with a placeholder.
+    // Replace inline base64 tool result blocks with placeholders.
     index: 4,
     usage: 3,
 };
@@ -226,14 +226,8 @@ pub(crate) fn parse_index_records(
                             turn_id += 1;
                         }
                         "tool_result" => {
-                            let tool_output = block_object
-                                .get("content")
-                                .and_then(super::common::tool_result_content_text);
-                            let mut text =
-                                super::common::tool_result_text(block).unwrap_or_default();
-                            if text.is_empty() {
-                                text = tool_output.clone().unwrap_or_default();
-                            }
+                            let (text, tool_output) =
+                                super::common::tool_result_fields(block_object.get("content"));
                             if text.is_empty() {
                                 continue;
                             }
@@ -698,7 +692,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("transcript.jsonl");
         let image = serde_json::json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"iVBORw0KGgo".repeat(400)}});
-        let line = serde_json::json!({"role":"user", "message":{"content":[{"type":"tool_result", "tool_use_id":"call", "content":[image]}]}});
+        let line = serde_json::json!({"role":"user", "message":{"content":[
+            {"type":"tool_result", "tool_use_id":"call", "content":[image]},
+            {"type":"tool_result", "tool_use_id":"mixed", "content":[
+                {"type":"text","text":"first"}, image, {"type":"text","text":"last"}
+            ]},
+            {"type":"tool_result", "tool_use_id":"plain", "content":"plain\noutput"}
+        ]}});
         std::fs::write(&path, line.to_string()).unwrap();
 
         let mut records = Vec::new();
@@ -714,12 +714,15 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].text, "[image: image/png, 4 KB]");
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].text, "[image: image/png, 4 KiB]");
         assert_eq!(
             records[0].tool_output.as_deref(),
-            Some(r#"[{"type":"text","text":"[image: image/png, 4 KB]"}]"#)
+            Some(r#"[{"type":"text","text":"[image: image/png, 4 KiB]"}]"#)
         );
+        assert_eq!(records[1].text, "first\nlast");
+        assert!(!records[1].tool_output.as_deref().unwrap().contains("iVBOR"));
+        assert_eq!(records[2].tool_output.as_deref(), Some("plain\noutput"));
     }
 
     #[test]
