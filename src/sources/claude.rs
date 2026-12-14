@@ -18,9 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const VERSIONS: ParserVersions = ParserVersions {
     // Name an agent transcript's project from its session's directory, not `subagents`.
     identity: 3,
-    // Index harness-injected user text as system context, keep queued prompts, recaps,
-    // compaction summaries and API errors, and skip history a `/branch` fork copied.
-    index: 9,
+    // Replace inline binary tool results before storing or indexing their content.
+    index: 10,
     // Reconcile content blocks and divergent workflow copies as one logical agent.
     usage: 6,
 };
@@ -190,6 +189,44 @@ fn joined_text(content: Option<&simd_json::BorrowedValue<'_>>) -> Option<String>
         .filter_map(|block| block.get("text").and_then(|text| text.as_str()))
         .collect::<Vec<_>>();
     (!texts.is_empty()).then(|| texts.join("\n"))
+}
+
+/// Keep the original text of mixed results searchable. Only use the media
+/// descriptions as search text when there is no accompanying text.
+fn tool_result_fields(content: Option<&simd_json::BorrowedValue<'_>>) -> (String, Option<String>) {
+    let Some(content) = content else {
+        return (String::new(), None);
+    };
+    let mut projected = None;
+    if let Some(blocks) = content.as_array() {
+        for (i, block) in blocks.iter().enumerate() {
+            let Some(source) = block.get("source") else {
+                continue;
+            };
+            if source.get("type").and_then(|v| v.as_str()) != Some("base64") {
+                continue;
+            }
+            let kind = block
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("attachment");
+            let label = match source.get("media_type").and_then(|v| v.as_str()) {
+                Some(mime) => format!("[{kind}: {mime}]"),
+                None => format!("[{kind}]"),
+            };
+            // Borrowed strings still point into the input line. Never serialize the base64.
+            let output = projected.get_or_insert_with(|| blocks.clone());
+            output[i] = simd_json::json_typed!(borrowed, {"type": "text", "text": label});
+        }
+    }
+    let projected = projected.map(simd_json::BorrowedValue::Array);
+    let output = super::common::tool_value_text(projected.as_ref().unwrap_or(content));
+    let text = joined_text(Some(content))
+        .filter(|text| !text.is_empty())
+        .or_else(|| joined_text(projected.as_ref()))
+        .or_else(|| output.clone())
+        .unwrap_or_default();
+    (text, output)
 }
 
 /// A user line Claude Code wrote itself: `isMeta` (skill prompts, caveats), a non-human
@@ -1474,15 +1511,7 @@ fn parse_index_bytes(
                 {
                     continue;
                 }
-                let tool_output = block_object
-                    .get("content")
-                    .and_then(super::common::tool_value_text);
-                let mut text = super::common::tool_result_text(block).unwrap_or_default();
-                if text.is_empty()
-                    && let Some(content) = block_object.get("content")
-                {
-                    text = super::common::tool_value_text(content).unwrap_or_default();
-                }
+                let (text, tool_output) = tool_result_fields(block_object.get("content"));
                 let tool_use_id = block_object
                     .get("tool_use_id")
                     .and_then(|value| value.as_str())
@@ -2538,6 +2567,50 @@ mod tests {
         let events = parse_usage_file(&path).unwrap();
         assert_eq!(events[0].timestamp_ms, 1_776_386_452_000);
         assert_eq!(events[1].timestamp_ms, 1_776_386_452_437);
+    }
+
+    #[test]
+    fn tool_media_is_summarized_before_serializing_or_falling_back_to_text() {
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let image = json!({"type":"image", "source":{
+            "type":"base64", "media_type":"image/png", "data":"AAAA".repeat(70_000)
+        }});
+        let document = json!({"type":"document", "source":{
+            "type":"base64", "media_type":"application/pdf", "data":"QUJDRA=="
+        }});
+        let caption = json!({"type":"text", "text":"after the image", "extra":42});
+        let link =
+            json!({"type":"image", "source":{"type":"url", "url":"https://example.org/a.png"}});
+        let results = json!([
+            {"type":"tool_result", "tool_use_id":"one", "content":[image]},
+            {"type":"tool_result", "tool_use_id":"two", "content":[image, caption, document, link]},
+            {"type":"tool_result", "tool_use_id":"three", "content":[document, image]},
+        ]);
+        let entry = json!({"type":"user", "sessionId":"session", "message":{"content":results}});
+        fs::write(&path, format!("{entry}\n")).unwrap();
+
+        let (records, _) = parse_all(&path);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].text, "[image: image/png]");
+        assert_eq!(records[1].text, "after the image");
+        assert_eq!(
+            records[2].text,
+            "[document: application/pdf]\n[image: image/png]"
+        );
+        let output = |i: usize| {
+            let raw = records[i].tool_output.as_deref().unwrap();
+            assert!(raw.len() < 512);
+            serde_json::from_str::<Value>(raw).unwrap()
+        };
+        let png = json!({"type":"text", "text":"[image: image/png]"});
+        let pdf = json!({"type":"text", "text":"[document: application/pdf]"});
+        assert_eq!(output(0), json!([png]));
+        assert_eq!(output(1), json!([png, caption, pdf, link]));
+        assert_eq!(output(2), json!([pdf, png]));
+        assert!(records.iter().all(|r| r.links.source_content.is_none()));
     }
 
     #[test]

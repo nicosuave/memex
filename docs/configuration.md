@@ -134,8 +134,8 @@ agents' own logins (`~/.claude/.credentials.json`, `~/.codex/auth.json`, OpenCod
 (`*.pub`). `sensitive_files` adds globs: one without `/` matches a file name anywhere, one with
 `/` matches a path (`~/` is the home directory). A write or patch to a sensitive file keeps the
 path and replaces the written content; a shell command that itself contains a credential, or
-writes into a sensitive file, has its input replaced. All other tool output stays fully
-indexed and searchable.
+writes into a sensitive file, has its input replaced. Other tool output follows the usual
+indexing rules and size limits.
 
 A field whose redaction takes longer than a second is replaced with `[redaction timed out]`.
 `memex index` reports `redacted_secrets`, `withheld_tool_inputs`, `withheld_tool_outputs`, and
@@ -257,6 +257,9 @@ and redacted reasoning payloads are always excluded.
 unchanged. memex keeps roughly the first three quarters and final quarter, with a marker reporting
 the omitted middle. Each value must be at least 1024 bytes. Run `memex index rebuild` to apply
 new limits to records that are already indexed.
+Before applying these limits, memex replaces base64 blocks in Claude Code tool results
+with labels such as `[image: image/png]`. Accompanying text remains searchable. The
+original bytes stay in the source transcript.
 `exclude_paths` takes glob patterns matched against transcript source paths at index time, so
 matched transcripts never enter the index (a leading `~/` is expanded to your home directory).
 Adding a pattern also removes records previously indexed from matched paths — no rebuild
