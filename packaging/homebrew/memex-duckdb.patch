@@ -1,7 +1,6 @@
 --- a/Formula/m/memex.rb
 +++ b/Formula/m/memex.rb
-@@ -15,11 +15,13 @@
-     sha256 cellar: :any,                 x86_64_linux:      "2a9a4bd614466992bda2ba59d4598a3ea3fd6404123439cc60b29c26eca6ba7c"
+@@ -16,10 +16,12 @@
    end
 
 +  depends_on "cmake" => :build
