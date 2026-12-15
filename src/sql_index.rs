@@ -88,6 +88,7 @@ pub enum Column {
     SourcePath,
     ParentEvent,
     ConversationKind,
+    MessageOrigin,
 }
 
 pub const COLUMNS: &[(&str, Column)] = &[
@@ -108,6 +109,7 @@ pub const COLUMNS: &[(&str, Column)] = &[
     ("source_path", Column::SourcePath),
     ("parent_event_id", Column::ParentEvent),
     ("conversation_kind", Column::ConversationKind),
+    ("message_origin", Column::MessageOrigin),
 ];
 
 impl Column {
@@ -152,6 +154,7 @@ impl Column {
             Self::SourcePath => fields.source_path,
             Self::ParentEvent => fields.parent_event_id,
             Self::ConversationKind => fields.conversation_kind,
+            Self::MessageOrigin => fields.reader_metadata?,
         })
     }
 
@@ -385,7 +388,19 @@ impl ScanPlan {
                             .field(&self.snapshot.index.fields)
                             .and_then(|field| doc.get_first(field))
                             .and_then(|value| value.as_str());
-                        if *column == Column::Record && value.is_none() {
+                        if *column == Column::MessageOrigin {
+                            // Borrow just the requested field. The rest of the metadata
+                            // can include large attachments.
+                            #[derive(serde::Deserialize)]
+                            struct Origin<'a> {
+                                message_origin: Option<&'a str>,
+                            }
+                            let origin = value
+                                .map(serde_json::from_str::<Origin>)
+                                .transpose()?
+                                .and_then(|links| links.message_origin);
+                            write(row, index, Cell::Text(origin))?;
+                        } else if *column == Column::Record && value.is_none() {
                             let id = canonical_record_id(&record_from_doc(
                                 &self.snapshot.index.fields,
                                 doc,

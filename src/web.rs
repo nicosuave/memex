@@ -1,7 +1,7 @@
 use crate::analytics::{AnalyticsStore, ProjectGrouping, SessionKindFilter, analytics_path};
 use crate::config::{Paths, UserConfig};
 use crate::index::{QueryOptions, SearchIndex, SessionScopeKey, TimestampOrder};
-use crate::types::SourceFilter;
+use crate::types::{MessageOrigin, SourceFilter};
 use crate::usage::{CostMode, UsageQuery, scan_usage, visit_usage_activity};
 use crate::web_auth::WebAuth;
 use anyhow::{Context, Result, anyhow};
@@ -1510,6 +1510,8 @@ struct SessionSummary {
     tags: Vec<String>,
     source: String,
     role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_origin: Option<MessageOrigin>,
     ts: u64,
     score: Option<f32>,
     snippet: String,
@@ -1877,6 +1879,7 @@ fn session_summary(
         tags: Vec::new(),
         source: record.source.label().to_string(),
         role: record.role,
+        message_origin: record.links.message_origin,
         ts: record.ts,
         score,
         snippet,
@@ -1968,6 +1971,8 @@ struct SessionPayload {
 struct MessagePayload {
     record_id: String,
     role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_origin: Option<MessageOrigin>,
     content: String,
     content_bytes: usize,
     truncated: bool,
@@ -2219,6 +2224,7 @@ fn session_payload(paths: &Paths, params: &SessionRequest) -> Result<Option<Sess
             MessagePayload {
                 record_id: crate::retrieval::canonical_record_id(&record),
                 role: record.role,
+                message_origin: record.links.message_origin,
                 truncated: content.len() < content_bytes,
                 content,
                 content_bytes,

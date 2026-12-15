@@ -40,7 +40,15 @@ Use `order by` whenever the row order matters.
 | `record_id`, `event_id`, `parent_event_id`, `parent_tool_use_id` | Memex evidence ID, provider event ID, and available event and tool-call links |
 | `source`, `source_path`, `session_id`, `project`, `conversation_kind` | Indexed transcript identity and metadata |
 | `role`, `tool`, `text`, `tool_input`, `tool_output` | Indexed content and optional tool fields |
+| `message_origin` | [Who supplied the text](search.md#finding-human-prompts), or NULL for unknown origins and older peers |
 | `machine`, `origin_machine` | Serving index ID and original execution machine when explicitly mapped |
+
+To find the most recent human prompts matching a term across selected machines, run
+
+```sh
+memex sql "select ts_ms, machine, session_id, text from memex_search('migration')
+  where message_origin = 'human' order by ts_ms desc limit 20"
+```
 
 Filter on `ts_ms` to restrict an exact time range at the index. Equality,
 constant string `IN` lists, and disjunctions of equalities on the same indexed

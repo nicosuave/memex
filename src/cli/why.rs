@@ -6,7 +6,7 @@ use crate::machine::{
 };
 use crate::read_budget::ReadField;
 use crate::retrieval::{ContextSelector, canonical_record_id};
-use crate::types::{Record, SourceKind};
+use crate::types::{MessageOrigin, Record, SourceKind};
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use regex::Regex;
@@ -627,6 +627,8 @@ fn session_evidence(
         };
         let prompt = records[..call_index].iter().rev().find(|record| {
             record.role == "user"
+                // Older indexes lack origin. Preserve their role-based behavior.
+                && matches!(record.links.message_origin, None | Some(MessageOrigin::Human))
                 && record.source == call.source
                 && record.session_id == call.session_id
                 && record.source_path == call.source_path
@@ -1073,6 +1075,7 @@ mod tests {
             vec![
                 json!({"type":"user","sessionId":"s","uuid":"u","message":{"content":"Fix the crash"}}),
                 json!({"type":"user","sessionId":"s","uuid":"meta","isMeta":true,"message":{"content":"Injected skill instructions"}}),
+                json!({"type":"attachment","sessionId":"s","uuid":"peer","attachment":{"type":"queued_command","prompt":"Agent assignment","origin":{"kind":"peer"}}}),
                 json!({"type":"assistant","sessionId":"s","uuid":"a","message":{"content":[{"type":"tool_use","id":"c","name":"Bash","input":{"command":"git commit -m fix"}}]}}),
                 json!({"type":"user","sessionId":"s","uuid":"r","message":{"content":[{"type":"tool_result","tool_use_id":"c","content":"[main abcdef0] fix"}]}}),
             ],

@@ -409,7 +409,7 @@ TIMESTAMP FORMAT:
     Unix milliseconds: 1705315800000
 
 OUTPUT FIELDS (--fields):
-    kind, machine, score, ts, doc_id, record_id, project, role, session_id, source, source_path, text, snippet, matches, rolled_up_to
+    kind, machine, score, ts, doc_id, record_id, project, role, message_origin, session_id, source, source_path, text, snippet, matches, rolled_up_to
     memory_id, content_version, section_ref, title, heading, cwd, mtime_ms, event_dates, start_line, end_line, document_kind, refs, freshness, changed_since_search
     dream_id, dream_kind, status, evidence, generation, reinforced, supersedes, superseded_by, citation_count, citations (--content dreams)
     event_id, parent_event_id, logical_parent_event_id, parent_session_id, thread_source, conversation_kind
@@ -4109,7 +4109,7 @@ pub(crate) fn native_request(paths: &Paths, operation: crate::native::Operation)
                     unique_session: true,
                     fields: search_fields(
                         Some(
-                            "source,session_id,source_path,project,snippet,ts,machine,record_id,conversation_kind"
+                            "source,session_id,source_path,project,snippet,ts,machine,record_id,conversation_kind,message_origin"
                                 .into(),
                         ),
                         false,
@@ -4498,6 +4498,11 @@ fn project_located_results(
             }
             if fields.contains("role") {
                 map.insert("role".to_string(), Value::from(record.role));
+            }
+            if fields.contains("message_origin")
+                && let Some(origin) = record.links.message_origin
+            {
+                map.insert("message_origin".to_string(), serde_json::to_value(origin)?);
             }
             if fields.contains("session_id") {
                 map.insert("session_id".to_string(), Value::from(record.session_id));
@@ -8530,7 +8535,7 @@ enum SortBy {
     Ts,
 }
 
-const DEFAULT_SEARCH_FIELDS: &str = "kind,machine,score,ts,doc_id,record_id,project,role,session_id,source,source_path,snippet,matches,rolled_up_to,memory_id,content_version,section_ref,title,heading,cwd,mtime_ms,event_dates,start_line,end_line,document_kind,refs,freshness,changed_since_search,dream_id,dream_kind,status,evidence,generation,reinforced,supersedes,superseded_by,citation_count,citations";
+const DEFAULT_SEARCH_FIELDS: &str = "kind,machine,score,ts,doc_id,record_id,project,role,message_origin,session_id,source,source_path,snippet,matches,rolled_up_to,memory_id,content_version,section_ref,title,heading,cwd,mtime_ms,event_dates,start_line,end_line,document_kind,refs,freshness,changed_since_search,dream_id,dream_kind,status,evidence,generation,reinforced,supersedes,superseded_by,citation_count,citations";
 
 fn search_fields(fields: Option<String>, full: bool) -> Result<Option<HashSet<String>>> {
     if full {

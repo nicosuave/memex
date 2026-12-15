@@ -23,7 +23,7 @@
 //! pairs it with atomic delete-first re-parses.
 
 use super::{IndexParseOutput, IndexParseState, ParseDiagnostics, ParserVersions, SourceFile};
-use crate::types::{Record, RecordLinks, SourceKind};
+use crate::types::{MessageOrigin, Record, RecordLinks, SourceKind};
 use crate::usage::UsageEvent;
 use anyhow::{Context, Result};
 use rusqlite::Connection;
@@ -35,8 +35,8 @@ use walkdir::WalkDir;
 pub const VERSIONS: ParserVersions = ParserVersions {
     // Rebuild analytics metadata with normalized overview IDs and reliable CWDs.
     identity: 5,
-    // Bumped whenever record extraction logic changes; forces a full re-parse.
-    index: 5,
+    // Separate ACP instructions from requests and retain who supplied each record.
+    index: 6,
     usage: 1,
 };
 
@@ -237,7 +237,53 @@ pub(crate) fn parse_index_records(
     // re-parses, so `state.offset` is intentionally ignored below.
     let source_path = path.to_string_lossy().to_string();
     let mut diagnostics = ParseDiagnostics::default();
-    let (session_id, turn_id, offset, session_cwd) = if is_db_path(path) {
+    // All three projections are whole-session reads. Keep their original ordinals for
+    // fallback IDs (including transcript step IDs), even after inserting context records.
+    let database = is_db_path(path);
+    let mut delegation = Delegation::Unmarked;
+    let mut added = 0;
+    let mut emit = |mut record: Record| {
+        let original_turn = record.turn_id;
+        record.turn_id += added;
+        if added > 0 && record.links.event_id.is_none() {
+            record.links.legacy_turn_id = Some(original_turn);
+        }
+        if record.role == "user" {
+            if let Some(instructions) = split_instructions(&mut record, &mut delegation, database) {
+                let context_id = match &record.links.event_id {
+                    Some(id) => format!("{id}:context"),
+                    None => format!("{}:turn:{original_turn}:context", record.session_id),
+                };
+                let context = Record {
+                    doc_id: next_doc_id.fetch_add(1, Ordering::SeqCst),
+                    turn_id: record.turn_id + 1,
+                    role: "system".into(),
+                    text: instructions,
+                    links: RecordLinks {
+                        event_id: Some(context_id),
+                        parent_event_id: record.links.event_id.clone(),
+                        message_origin: Some(MessageOrigin::Injected),
+                        ..Default::default()
+                    },
+                    ..record.clone()
+                };
+                added += 1;
+                emit(record)?;
+                return emit(context);
+            }
+            if record.role == "system" {
+                record.links.legacy_role = Some("user".into());
+            }
+        } else {
+            record.links.message_origin = match record.role.as_str() {
+                "assistant" | "reasoning" | "tool_use" => Some(MessageOrigin::Model),
+                "tool" => record.links.message_origin.or(Some(MessageOrigin::Tool)),
+                _ => None,
+            };
+        }
+        emit(record)
+    };
+    let (session_id, turn_id, offset, session_cwd) = if database {
         index_db_file(
             path,
             include_reasoning,
@@ -274,8 +320,8 @@ pub(crate) fn parse_index_records(
     };
     Ok(IndexParseOutput {
         offset,
-        turn_id,
-        legacy_turn_id: None,
+        turn_id: turn_id + added,
+        legacy_turn_id: Some(turn_id),
         pending_tool_calls: state.pending_tool_calls,
         session_id: Some(session_id),
         diagnostics,
@@ -372,7 +418,7 @@ fn index_db_file(
                     session_id: session_id.clone(),
                     turn_id,
                     role: "user".to_string(),
-                    text,
+                    text: extract_user_request(&text).to_string(),
                     tool_name: None,
                     tool_input: None,
                     tool_output: None,
@@ -538,11 +584,14 @@ fn index_overview_file(
                     session_id: session_id.clone(),
                     turn_id,
                     role: "user".to_string(),
-                    text: content,
+                    text: extract_user_request(&content).to_string(),
                     tool_name: None,
                     tool_input: None,
                     tool_output: None,
-                    links: RecordLinks::default(),
+                    links: RecordLinks {
+                        message_origin: input_origin(&value),
+                        ..Default::default()
+                    },
                     source_path: source_path.to_string(),
                 })?;
                 turn_id += 1;
@@ -618,13 +667,76 @@ fn session_id_from_brain_path(path: &Path) -> String {
 }
 
 fn extract_user_request(text: &str) -> &str {
-    if let Some(start) = text.find("<USER_REQUEST>") {
-        let after = &text[start + "<USER_REQUEST>".len()..];
-        if let Some(end) = after.find("</USER_REQUEST>") {
-            return after[..end].trim();
+    let text = text.trim();
+    if let Some(after) = text.strip_prefix("<USER_REQUEST>") {
+        return after
+            .rsplit_once("</USER_REQUEST>")
+            .map_or(after, |(body, _)| body)
+            .trim();
+    }
+    text
+}
+
+fn input_origin(step: &Value) -> Option<MessageOrigin> {
+    match step.get("source")?.as_str()? {
+        "USER_EXPLICIT" => Some(MessageOrigin::Human),
+        "SYSTEM" => Some(MessageOrigin::Injected),
+        "MODEL" => Some(MessageOrigin::Model),
+        _ => None,
+    }
+}
+
+enum Delegation {
+    Unmarked,
+    Truncated,
+    Confirmed,
+}
+
+/// Comradex sends ACP session instructions in the first prompt. Antigravity marks even
+/// delegated prompts USER_EXPLICIT. Only recognize the delegation header inside that
+/// leading envelope, never a mention of delegation in a user's own request.
+fn split_instructions(
+    record: &mut Record,
+    delegation: &mut Delegation,
+    database: bool,
+) -> Option<String> {
+    const DELEGATION: &str = "The Codex client supplied these session instructions. Follow them for this session.\n\nYou are a delegated child agent.";
+    const CLOSE: &str = "</codex-instructions>";
+    let body = record.text.strip_prefix("<codex-instructions>");
+    if let Some(body) = body
+        && !matches!(delegation, Delegation::Confirmed)
+    {
+        if body.trim_start().starts_with(DELEGATION) {
+            *delegation = Delegation::Confirmed;
+        } else if !body.contains(CLOSE) || record.links.source_content.is_some() {
+            *delegation = Delegation::Truncated;
         }
     }
-    text.trim()
+    // Database step 14 has no sender field. In logs, override only the
+    // USER_EXPLICIT channel used for ACP prompts, never an unknown sender.
+    if database || record.links.message_origin == Some(MessageOrigin::Human) {
+        match delegation {
+            Delegation::Confirmed => record.links.message_origin = Some(MessageOrigin::Agent),
+            Delegation::Truncated => record.links.message_origin = None,
+            Delegation::Unmarked => {}
+        }
+    }
+    let body = body?;
+    let Some((_, prompt)) = body.split_once(CLOSE) else {
+        // The short transcript can truncate through the boundary. Preserve the mixed
+        // text but do not attribute any of it to a person or a specific agent.
+        record.role = "system".into();
+        record.links.message_origin = None;
+        return None;
+    };
+    if prompt.trim().is_empty() {
+        record.role = "system".into();
+        record.links.message_origin = Some(MessageOrigin::Injected);
+        return None;
+    }
+    let instructions = record.text[..record.text.len() - prompt.len()].to_string();
+    record.text = prompt.trim().to_string();
+    Some(instructions)
 }
 
 fn cwd_path(text: &str) -> Option<PathBuf> {
@@ -749,10 +861,13 @@ fn index_transcript_file(
             {
                 record.links.source_content =
                     Some(serde_json::json!({"truncated_fields": fields}).to_string());
-                record.text.push_str(&format!(
-                    "\n[Antigravity truncated fields: {}]",
-                    Value::Array(fields.clone())
-                ));
+                // Keep the truncation metadata out of the person's prompt.
+                if record.role != "user" {
+                    record.text.push_str(&format!(
+                        "\n[Antigravity truncated fields: {}]",
+                        Value::Array(fields.clone())
+                    ));
+                }
             }
             emit(record)
         };
@@ -764,13 +879,15 @@ fn index_transcript_file(
                 if text.is_empty() {
                     continue;
                 }
-                emit(text_record(
+                let mut record = text_record(
                     ts,
                     turn_id,
                     "user",
                     text,
                     format!("{session_id}:{step_index}"),
-                ))?;
+                );
+                record.links.message_origin = input_origin(&value);
+                emit(record)?;
                 turn_id += 1;
             }
             "PLANNER_RESPONSE" => {
@@ -875,6 +992,7 @@ fn index_transcript_file(
                     };
                     let links = RecordLinks {
                         event_id: Some(format!("{session_id}:{step_index}:error")),
+                        message_origin: Some(MessageOrigin::Injected),
                         ..Default::default()
                     };
                     emit(Record {
@@ -1309,14 +1427,18 @@ mod tests {
         assert_eq!(records.len(), 3); // user, model, tool; reasoning skipped
         let user = &records[0];
         assert_eq!(user.role, "user");
+        // Step 14 alone does not distinguish a typed prompt from an ACP task.
+        assert_eq!(user.links.message_origin, None);
         assert_eq!(user.text, "@[file:///Users/x/src/repo-api/README.md] do it");
         assert_eq!(user.ts, 1_780_894_247_226);
         // Project from the `file://` project root at 19.4.<i>.2.<i>.13;
         // this fixture has no _13 root field, so it falls back to "antigravity".
         assert_eq!(user.project, "antigravity");
         assert_eq!(records[1].role, "assistant");
+        assert_eq!(records[1].links.message_origin, Some(MessageOrigin::Model));
         assert_eq!(records[1].text, "response text");
         assert_eq!(records[2].role, "tool_use");
+        assert_eq!(records[2].links.message_origin, Some(MessageOrigin::Model));
         assert_eq!(records[2].tool_name.as_deref(), Some("bash"));
         assert!(
             records[2]
@@ -1333,6 +1455,7 @@ mod tests {
             .find(|record| record.role == "reasoning")
             .expect("reasoning record");
         assert_eq!(reasoning.text, "thinking hard");
+        assert_eq!(reasoning.links.message_origin, Some(MessageOrigin::Model));
         assert_eq!(reasoning.ts, 1_780_894_249_100);
     }
 
@@ -1506,7 +1629,8 @@ mod tests {
         let (records, output) = emit_collect(&overview, false);
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].role, "user");
-        assert!(records[0].text.contains("hello"));
+        assert_eq!(records[0].text, "hello");
+        assert_eq!(records[0].links.message_origin, Some(MessageOrigin::Human));
         assert_eq!(records[1].role, "assistant");
         assert_eq!(records[1].text, "hi there");
         assert_eq!(records[0].ts, 1_779_194_148_000);
@@ -1582,6 +1706,7 @@ mod tests {
         assert_eq!(records.len(), 5);
         assert_eq!(records[0].role, "user");
         assert_eq!(records[0].text, "fix the bug");
+        assert_eq!(records[0].links.message_origin, Some(MessageOrigin::Human));
         assert_eq!(records[0].project, "myproj");
 
         assert_eq!(records[1].role, "reasoning");
@@ -1592,9 +1717,156 @@ mod tests {
 
         assert_eq!(records[3].role, "tool");
         assert_eq!(records[3].text, "test passed");
+        assert_eq!(records[3].links.message_origin, Some(MessageOrigin::Tool));
 
         assert_eq!(records[4].role, "assistant");
         assert_eq!(records[4].text, "Done fixing!");
+    }
+
+    #[test]
+    fn delegated_acp_input_is_split_and_followups_remain_agent_prompts() {
+        let temp = tempfile::tempdir().unwrap();
+        let logs = temp.path().join("brain/demo/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript_full.jsonl");
+        fs::write(&path, r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n<codex-instructions>\nThe Codex client supplied these session instructions. Follow them for this session.\n\nYou are a delegated child agent. Complete the supplied task within its scope.\n</codex-instructions>Review the parser\n</USER_REQUEST>\n<ADDITIONAL_METADATA>workspace</ADDITIONAL_METADATA>"}
+{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Done."}
+{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Now run tests."}
+{"type":"USER_INPUT","source":"SYSTEM","status":"DONE","content":"<codex-instructions>Reminder.</codex-instructions>"}
+{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Next assignment."}
+{"type":"USER_INPUT","source":"OTHER","status":"DONE","content":"Unknown sender."}"#).unwrap();
+        let (records, output) = emit_collect(&path, false);
+        assert_eq!(output.turn_id, 7);
+        assert_eq!(output.legacy_turn_id, Some(6));
+        assert_eq!(
+            records.iter().map(|r| r.turn_id).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(records[0].role, "user");
+        assert_eq!(records[0].text, "Review the parser");
+        assert_eq!(records[0].links.message_origin, Some(MessageOrigin::Agent));
+        assert_eq!(records[0].links.event_id.as_deref(), Some("demo:0"));
+        assert_eq!(records[1].role, "system");
+        assert_eq!(
+            records[1].links.message_origin,
+            Some(MessageOrigin::Injected)
+        );
+        assert_eq!(records[1].links.event_id.as_deref(), Some("demo:0:context"));
+        assert_eq!(records[1].links.parent_event_id, records[0].links.event_id);
+        assert!(records[1].text.ends_with("</codex-instructions>"));
+        assert!(!records.iter().any(|r| r.text.contains("workspace")));
+        // No step_index on these lines: the pre-split ordinal is still the fallback.
+        assert_eq!(
+            records[2].links.event_id.as_deref(),
+            Some("demo:1:response")
+        );
+        assert_eq!(records[3].links.message_origin, Some(MessageOrigin::Agent));
+        assert_eq!(records[5].links.message_origin, Some(MessageOrigin::Agent));
+        assert_eq!(records[6].links.message_origin, None);
+        assert_eq!(
+            records[4].links.message_origin,
+            Some(MessageOrigin::Injected)
+        );
+    }
+
+    #[test]
+    fn clipped_delegation_header_leaves_current_and_future_prompts_unattributed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("transcript.jsonl");
+        fs::write(&path, r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<codex-instructions>The Codex client supplied ...</codex-instructions>Review","truncated_fields":["content"]}
+{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Continue"}"#).unwrap();
+        let (records, _) = emit_collect(&path, false);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].text, "Review");
+        assert_eq!(records[0].links.message_origin, None);
+        assert_eq!(
+            records[1].links.message_origin,
+            Some(MessageOrigin::Injected)
+        );
+        assert_eq!(records[2].links.message_origin, None);
+    }
+
+    #[test]
+    fn split_preserves_overview_and_database_record_ids() {
+        use crate::retrieval::canonical_record_id;
+        let temp = tempfile::tempdir().unwrap();
+        let db = write_store(temp.path());
+        let overview = temp.path().join("overview.txt");
+        let set_prompt = |prompt: &str| {
+            Connection::open(&db)
+                .unwrap()
+                .execute(
+                    "update steps set step_payload = ?1 where idx = 0",
+                    rusqlite::params![user_step(prompt)],
+                )
+                .unwrap();
+            let input = serde_json::json!({"type":"USER_INPUT", "source":"USER_EXPLICIT",
+                "status":"DONE", "content": format!("<USER_REQUEST>{prompt}</USER_REQUEST>")});
+            fs::write(
+                &overview,
+                format!(
+                    "{input}\n{}\n",
+                    r#"{"type":"PLANNER_RESPONSE","content":"Done."}"#
+                ),
+            )
+            .unwrap();
+        };
+        for path in [&db, &overview] {
+            set_prompt("hello");
+            let (before, _) = emit_collect(path, false);
+            set_prompt("<codex-instructions>Use the repo's formatter.</codex-instructions>hello");
+            let (after, _) = emit_collect(path, false);
+            assert_eq!(after[0].text, "hello");
+            assert_eq!(
+                after[0].links.message_origin,
+                before[0].links.message_origin
+            );
+            assert_eq!(after[1].links.message_origin, Some(MessageOrigin::Injected));
+            assert_ne!(
+                canonical_record_id(&after[1]),
+                canonical_record_id(&after[0])
+            );
+            assert_eq!(
+                after
+                    .iter()
+                    .filter(|record| record.role != "system")
+                    .map(canonical_record_id)
+                    .collect::<Vec<_>>(),
+                before.iter().map(canonical_record_id).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_truncated_inputs_are_not_labeled_human() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("transcript.jsonl");
+        fs::write(&path, r#"{"type":"USER_INPUT","status":"DONE","content":"Unknown source."}
+{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Explain <codex-instructions>You are a delegated child agent.</codex-instructions>"}
+{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST><codex-instructions>Use the formatter.</codex-instructions></USER_REQUEST>"}
+{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST><codex-instructions>Use the formatter. <truncated> ... tests</USER_REQUEST>","truncated_fields":["content"]}"#).unwrap();
+        let (records, _) = emit_collect(&path, false);
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0].links.message_origin, None);
+        assert_eq!(records[1].links.message_origin, Some(MessageOrigin::Human));
+        assert!(records[1].text.starts_with("Explain <codex-instructions>"));
+        assert_eq!(records[2].role, "system");
+        assert_eq!(
+            records[2].links.message_origin,
+            Some(MessageOrigin::Injected)
+        );
+        assert_eq!(records[3].role, "system");
+        assert_eq!(records[3].links.message_origin, None);
+        assert!(records[3].links.source_content.is_some());
+        for record in &records[2..] {
+            let mut original = record.clone();
+            original.links.legacy_role = None;
+            original.role = "user".into();
+            assert_eq!(
+                crate::retrieval::canonical_record_id(record),
+                crate::retrieval::canonical_record_id(&original)
+            );
+        }
     }
 
     #[test]
@@ -1711,6 +1983,7 @@ mod tests {
         // The malformed line is skipped and the stream error is indexed.
         let error = &records[13];
         assert_eq!(error.role, "tool");
+        assert_eq!(error.links.message_origin, Some(MessageOrigin::Injected));
         assert_eq!(
             error.tool_output.as_deref(),
             Some(

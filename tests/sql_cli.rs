@@ -106,6 +106,7 @@ fn seed_fixture(index: &SearchIndex, decoys: usize) -> String {
             tool_input: (role == "tool_use").then(|| r#"{"kind":"orchid"}"#.into()),
             tool_output: (role == "tool_result").then(|| format!("output for {event}")),
             links: RecordLinks {
+                message_origin: (role == "tool_use").then_some(memex::types::MessageOrigin::Model),
                 event_id: Some(event.into()),
                 parent_tool_use_id: parent.map(String::from),
                 conversation_kind: (session_id == "other-session").then(|| "subagent".into()),
@@ -149,6 +150,18 @@ fn event_metadata_queries_work_with_fast_and_stored_fields() {
 
     for runtime in runtimes() {
         for path in [root.path(), legacy.path()] {
+            compare(
+                path,
+                &runtime,
+                "select message_origin, count(*) as n from memex.events group by all order by message_origin nulls last",
+                json!([{"message_origin":"model","n":2},{"message_origin":null,"n":3}]),
+            );
+            compare(
+                path,
+                &runtime,
+                "select event_id from memex_search('orchid') where message_origin = 'model'",
+                json!([{"event_id":"call-a"}]),
+            );
             compare(
                 path,
                 &runtime,

@@ -51,6 +51,7 @@ fn one_peer_query_keeps_both_snapshots_across_ingestion() {
     };
     let pinned = exchange(json!({"Pin":{"version":2,"pushdown":true}}));
     assert_eq!(pinned["Pinned"]["events"], 5);
+    assert_eq!(pinned["Pinned"]["message_origin"], true);
     append_events(root.path(), &[(99, "later", "new body")], None);
     db.execute("update sessions set label='after'", []).unwrap();
     let counts = exchange(
@@ -140,6 +141,15 @@ case "$MEMEX_PEER_MODE" in
     old) exit 2 ;;
     stall) exec sleep 10 ;;
     replies) cat "$MEMEX_PEER_ROOT/replies"; exec cat >/dev/null ;;
+    legacy)
+        # Capture each short, uncompressed request before sending its reply.
+        tee "$MEMEX_PEER_ROOT/requests" | (for frame in pinned page; do
+            set -- $(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+            [ "$#" -eq 4 ] && [ "$3" = 0 ] && [ "$4" = 0 ] || exit 113
+            dd bs=1 count=$(( $1 + 256 * $2 )) >/dev/null 2>&1
+            cat "$MEMEX_PEER_ROOT/$frame"
+        done)
+        exit $? ;;
     trace) tee "$MEMEX_PEER_ROOT/requests" | "$MEMEX_BIN" rpc --sql-stream --root "$MEMEX_PEER_ROOT"; exit $? ;;
 esac
 exec "$MEMEX_BIN" rpc --sql-stream --root "$MEMEX_PEER_ROOT"
@@ -253,6 +263,58 @@ fn long_keys_and_large_filter_plans_keep_duckdb_residuals() {
             json!([])
         );
         assert_eq!(machines.requests().len(), 1);
+    }
+}
+
+#[test]
+fn older_peers_return_null_for_message_origin() {
+    for runtime in runtimes() {
+        let machines = Machines::new();
+        for (name, frame) in [
+            (
+                "pinned",
+                json!({"Pinned":{"version":2,"events":1,"sessions":{"Ok":1},"trigrams":false,"indexed":[]}}),
+            ),
+            // Older peers only understand the requested text column.
+            ("page", json!({"Page":{"next":null,"cells":["old prompt"]}})),
+        ] {
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            let mut reply = (bytes.len() as u32).to_le_bytes().to_vec();
+            reply.extend(bytes);
+            std::fs::write(machines.peer.path().join(name), reply).unwrap();
+        }
+        let run = |query: &str| {
+            let output = machines
+                .sql(machines.local.path(), &runtime)
+                .env("MEMEX_PEER_MODE", "legacy")
+                .args(["--machine", "mini", query])
+                .output()
+                .unwrap();
+            let rows = success(output);
+            assert_eq!(
+                machines.requests()[1]["Events"]["projection"],
+                json!(["Text"])
+            );
+            rows
+        };
+        assert_eq!(
+            run("select text, message_origin from memex.events"),
+            json!([{"text":"old prompt","message_origin":null}])
+        );
+        assert_eq!(
+            run(
+                "select sum(length(message_origin)) as n, sum(length(text)) as chars from memex.events"
+            ),
+            json!([{"n":null,"chars":"10"}])
+        );
+        let measures = (0..18)
+            .map(|i| format!("sum(length(text)) as n{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            run(&format!("select {measures} from memex.events"))[0]["n17"],
+            "10"
+        );
     }
 }
 
@@ -435,6 +497,18 @@ fn global_joins_search_and_aggregates_keep_machine_identity() {
                    {"machine":"mini","repo_project":"there","start_ms":-42,"n":3}])
         );
         assert_eq!(std::fs::read_to_string(&calls).unwrap(), "connected\n");
+        assert_eq!(
+            success(
+                sql()
+                    .arg(
+                        "select machine, count(*) as n from memex.events
+                      where message_origin = 'model' group by machine order by machine"
+                    )
+                    .output()
+                    .unwrap()
+            ),
+            json!([{"machine":"local","n":2},{"machine":"mini","n":2}])
+        );
         assert_eq!(
             success(
                 sql()
