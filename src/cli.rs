@@ -3230,13 +3230,8 @@ fn remove_generated_path(path: &Path) -> Result<()> {
     result.with_context(|| format!("remove reindex artifact {}", path.display()))
 }
 
-/// Refreshes append without merging; this folds the accumulated small segments into one
-/// while leaving the largest untouched, so a compaction costs the small segments' size, not
-/// the corpus's.
-///
-/// The ingest lease is held only to stage from the current generation and to publish; the
-/// merge itself runs unleased so search refreshes never wait on it. Publication is skipped
-/// when another writer published in between, leaving the next compaction to fold again.
+/// Merge one tier outside the ingest lease so refreshes can continue.
+/// Reuse the merged segment if those refreshes left its inputs intact.
 fn run_index_compact(root: Option<PathBuf>) -> Result<()> {
     let paths = Paths::new(root)?;
     if !SearchIndex::exists(&paths.index) {
@@ -3249,27 +3244,19 @@ fn run_index_compact(root: Option<PathBuf>) -> Result<()> {
     };
     let (index, base) = {
         let _lease = IngestLease::acquire(&paths, "compaction", INGEST_LEASE_TIMEOUT)?;
-        let base = SearchIndex::open_or_create(&paths.index)?
-            .snapshot_version()
-            .to_string();
+        let base = SearchIndex::open_existing(&paths.index)?;
         (SearchIndex::open_or_create_for_ingest(&paths.index)?, base)
     };
     let merged = index.compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)?;
     if merged > 0 {
         let _lease = IngestLease::acquire(&paths, "compaction", INGEST_LEASE_TIMEOUT)?;
-        let current = SearchIndex::open_or_create(&paths.index)?
-            .snapshot_version()
-            .to_string();
-        if current != base {
-            println!("compaction skipped: the index moved while merging");
+        if !index.publish_compaction(&base)? {
+            println!("compaction skipped: merge inputs changed");
             crate::machine::note_compaction_pending(&paths)?;
             return Ok(());
         }
-        index.publish_generation()?;
-        crate::machine::clear_compaction_pending(&paths)?;
-    } else {
-        crate::machine::clear_compaction_pending(&paths)?;
     }
+    crate::machine::clear_compaction_pending(&paths)?;
     println!(
         "compacted {merged} segments; {} remain",
         SearchIndex::open_or_create(&paths.index)?.segment_count()?

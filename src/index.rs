@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod cleanup_tests;
+mod compaction;
 mod passage;
 mod proximity;
 mod storage;
@@ -104,10 +105,10 @@ const MAX_INGEST_WRITER_THREADS: usize = 8;
 const CONTINUOUS_MAX_SEGMENTS: usize = 4096;
 /// Small-segment count above which a refresh that added records schedules background compaction.
 pub const SEARCH_REFRESH_COMPACTION_SMALL_SEGMENTS: usize = 8;
-/// Largest segments a background compaction leaves alone; everything smaller merges into one.
+/// Largest segments that background compaction always leaves alone.
 pub const COMPACTION_RETAINED_SEGMENTS: usize = 3;
 /// A segment holding at least this share of the corpus is never folded by background
-/// compaction, so each compaction costs a bounded slice of the corpus, not a rewrite of it.
+/// compaction. Among the remaining segments, only similarly sized peers merge.
 const COMPACTION_SMALL_SEGMENT_SHARE: f64 = 0.05;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -784,42 +785,6 @@ impl SearchIndex {
 
     pub fn segment_count(&self) -> Result<usize> {
         Ok(self.index.searchable_segment_metas()?.len())
-    }
-
-    /// Segments background compaction would fold: not among the `keep_largest` biggest and
-    /// below [`COMPACTION_SMALL_SEGMENT_SHARE`] of the corpus.
-    fn small_segment_ids(&self, keep_largest: usize) -> Result<Vec<SegmentId>> {
-        let mut segments = self.index.searchable_segment_metas()?;
-        segments.sort_by_key(|segment| std::cmp::Reverse(segment.num_docs()));
-        let total = segments
-            .iter()
-            .map(|segment| u64::from(segment.num_docs()))
-            .sum::<u64>();
-        let ceiling = (total as f64 * COMPACTION_SMALL_SEGMENT_SHARE).ceil() as u64;
-        Ok(segments
-            .iter()
-            .skip(keep_largest)
-            .filter(|segment| u64::from(segment.num_docs()) < ceiling.max(1))
-            .map(|segment| segment.id())
-            .collect())
-    }
-
-    pub fn small_segment_count(&self, keep_largest: usize) -> Result<usize> {
-        Ok(self.small_segment_ids(keep_largest)?.len())
-    }
-
-    /// Merge the small segments (see [`Self::small_segment_ids`]) into one segment. Returns
-    /// how many were merged; fewer than two candidates is a no-op.
-    pub fn compact_small_segments(&self, keep_largest: usize) -> Result<usize> {
-        let remainder = self.small_segment_ids(keep_largest)?;
-        if remainder.len() < 2 {
-            return Ok(0);
-        }
-        let mut writer: IndexWriter = self.index.writer_with_num_threads(1, 64_000_000)?;
-        writer.set_merge_policy(Box::new(NoMergePolicy));
-        writer.merge(&remainder).wait()?;
-        writer.wait_merging_threads()?;
-        Ok(remainder.len())
     }
 
     pub fn open_or_create_for_ingest(dir: &Path) -> Result<Self> {
@@ -3708,6 +3673,150 @@ mod tests {
         assert_eq!(index.segment_count().unwrap(), 2);
         assert_eq!(index.doc_count().unwrap(), 46);
         assert_eq!(index.compact_small_segments(1).unwrap(), 0);
+    }
+
+    fn seed_compaction(dir: &Path) -> SearchIndex {
+        let index = SearchIndex::open_or_create_for_continuous_ingest(dir).unwrap();
+        let mut writer = index.writer_for_ingest(Some(1024)).unwrap();
+        for id in 1..=318 {
+            index
+                .add_record(&mut writer, &test_record(id, "seed"))
+                .unwrap();
+            if id % 100 == 0 || (id > 300 && id % 2 == 0) {
+                writer.commit().unwrap();
+            }
+        }
+        writer.wait_merging_threads().unwrap();
+        index.publish_generation().unwrap();
+        SearchIndex::open_existing(dir).unwrap()
+    }
+
+    #[test]
+    fn compaction_leaves_a_byte_heavy_peer_in_place_even_with_the_same_doc_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = seed_compaction(tmp.path());
+        let ids = seed.index.searchable_segment_ids().unwrap();
+        let append = SearchIndex::open_or_create_for_continuous_ingest(tmp.path()).unwrap();
+        let mut writer = append.writer_for_ingest(Some(1024)).unwrap();
+        for id in 319..=320 {
+            let mut record = test_record(id, "seed");
+            record.tool_output = Some((0..8192).map(|i| format!("{i:08x}")).collect());
+            append.add_record(&mut writer, &record).unwrap();
+        }
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        let heavy = append
+            .index
+            .searchable_segment_ids()
+            .unwrap()
+            .into_iter()
+            .find(|s| !ids.contains(s))
+            .unwrap();
+        append.publish_generation().unwrap();
+        let base = SearchIndex::open_existing(tmp.path()).unwrap();
+        assert!(base.needs_compaction().unwrap());
+        let merge = SearchIndex::open_or_create_for_ingest(tmp.path()).unwrap();
+        assert_eq!(
+            merge
+                .compact_small_segments(COMPACTION_RETAINED_SEGMENTS)
+                .unwrap(),
+            9
+        );
+        assert!(merge.publish_compaction(&base).unwrap());
+        let current = SearchIndex::open_existing(tmp.path()).unwrap();
+        assert!(
+            current
+                .index
+                .searchable_segment_ids()
+                .unwrap()
+                .contains(&heavy)
+        );
+        assert_eq!(current.doc_count().unwrap(), 320);
+        assert!(!current.needs_compaction().unwrap());
+    }
+
+    #[test]
+    fn compaction_preserves_concurrent_appends_and_unrelated_deletes_after_gc() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let base = seed_compaction(tmp.path());
+            let merge = SearchIndex::open_or_create_for_ingest(tmp.path()).unwrap();
+            assert_eq!(
+                merge
+                    .compact_small_segments(COMPACTION_RETAINED_SEGMENTS)
+                    .unwrap(),
+                9
+            );
+            let merged = merge
+                .index
+                .searchable_segment_metas()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.num_docs() == 18)
+                .unwrap()
+                .id();
+            let append = SearchIndex::open_or_create_for_continuous_ingest(tmp.path()).unwrap();
+            let mut writer = append.writer_for_ingest(Some(1024)).unwrap();
+            writer.delete_term(Term::from_field_u64(append.fields.doc_id, 1));
+            append
+                .add_record(&mut writer, &test_record(319, "concurrent"))
+                .unwrap();
+            writer.commit().unwrap();
+            writer.wait_merging_threads().unwrap();
+            append.publish_generation().unwrap();
+            let latest = append.index.load_metas().unwrap();
+            assert!(merge.publish_compaction(&base).unwrap());
+            let current = SearchIndex::open_existing(tmp.path()).unwrap();
+            assert_eq!(current.index.load_metas().unwrap().opstamp, latest.opstamp);
+            assert!(
+                current
+                    .index
+                    .searchable_segment_ids()
+                    .unwrap()
+                    .contains(&merged)
+            );
+            assert_eq!(current.segment_count().unwrap(), 5);
+        }
+        SearchIndex::garbage_collect_generations_offline(tmp.path(), false).unwrap();
+        let current = SearchIndex::open_existing(tmp.path()).unwrap();
+        assert_eq!(current.doc_count().unwrap(), 318);
+        assert!(current.get_by_doc_id(1).unwrap().is_none());
+        for id in [2, 301, 318, 319] {
+            assert_eq!(current.get_by_doc_id(id).unwrap().unwrap().doc_id, id);
+        }
+        let next = SearchIndex::open_or_create_for_continuous_ingest(tmp.path()).unwrap();
+        let mut writer = next.writer_for_ingest(Some(1024)).unwrap();
+        writer.delete_term(Term::from_field_u64(next.fields.doc_id, 301));
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        next.publish_generation().unwrap();
+        let latest = SearchIndex::open_existing(tmp.path()).unwrap();
+        assert!(latest.get_by_doc_id(301).unwrap().is_none());
+        assert_eq!(latest.doc_count().unwrap(), 317);
+    }
+
+    #[test]
+    fn compaction_rejects_deletions_from_merged_segments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = seed_compaction(tmp.path());
+        let merge = SearchIndex::open_or_create_for_ingest(tmp.path()).unwrap();
+        assert_eq!(
+            merge
+                .compact_small_segments(COMPACTION_RETAINED_SEGMENTS)
+                .unwrap(),
+            9
+        );
+        let update = SearchIndex::open_or_create_for_continuous_ingest(tmp.path()).unwrap();
+        let mut writer = update.writer_for_ingest(Some(1024)).unwrap();
+        writer.delete_term(Term::from_field_u64(update.fields.doc_id, 301));
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        update.publish_generation().unwrap();
+        assert!(!merge.publish_compaction(&base).unwrap());
+        let current = SearchIndex::open_existing(tmp.path()).unwrap();
+        assert_eq!(current.snapshot_version(), update.snapshot_version());
+        assert!(current.get_by_doc_id(301).unwrap().is_none());
+        assert_eq!(current.doc_count().unwrap(), 317);
     }
 
     #[test]

@@ -3409,16 +3409,15 @@ fn refresh_index(paths: &Paths) -> Result<SearchIndex> {
 }
 
 /// Refreshes append without merging; once segments accumulate, one detached
-/// `memex index compact` process folds the small ones into one segment and exits. The spawn
+/// `memex index compact` process folds one group of similarly sized segments and exits. The spawn
 /// is skipped while an ingest holds the lease, and the child takes a compaction lock, so a
 /// second child started in the gap exits instead of merging the same segments again.
 /// A pending marker left by a discarded run counts like fragmentation, and spawning
 /// itself is best effort: the detached child is reaped on exit, and a spawn failure
 /// records the outstanding work instead of failing the triggering request.
 pub(crate) fn schedule_compaction_if_fragmented(paths: &Paths) -> Result<()> {
-    let small = SearchIndex::open_or_create(&paths.index)?
-        .small_segment_count(crate::index::COMPACTION_RETAINED_SEGMENTS)?;
-    if !compaction_pending(paths) && small <= crate::index::SEARCH_REFRESH_COMPACTION_SMALL_SEGMENTS
+    if !compaction_pending(paths)
+        && !SearchIndex::open_existing(&paths.index)?.needs_compaction()?
     {
         return Ok(());
     }
