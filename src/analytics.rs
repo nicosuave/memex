@@ -592,6 +592,14 @@ impl AnalyticsStore {
         Ok(())
     }
 
+    pub(crate) fn paths_for_source(&self, source: SourceKind) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("select distinct source_path from sessions where source = ?1")?;
+        let rows = stmt.query_map([source.storage_label()], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn source_paths(&self, candidates: &HashSet<String>) -> Result<HashSet<String>> {
         crate::profiling::span!("analytics.source_inventory");
         let candidates = candidates.iter().collect::<Vec<_>>();

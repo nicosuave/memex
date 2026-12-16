@@ -75,6 +75,74 @@ fn rows(output: &Output) -> Vec<Value> {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn setup_peer(bin: &Path) {
+    std::fs::create_dir(bin).unwrap();
+    let ssh = bin.join("ssh");
+    // The target follows `--`, after transport options whose count depends on the root path.
+    std::fs::write(&ssh, "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\ncase \"$2\" in peer) cd \"$PEER_ROOT\" || exit 1; exec \"$TEST_MEMEX\" --no-update-check rpc --root \"$PEER_ROOT\";; *) echo unavailable >&2; exit 1;; esac\n").unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn antigravity_resume_policy_comes_from_the_machine_that_indexed_the_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let local = temp.path().join("local");
+    let peer = temp.path().join("peer");
+    let bin = temp.path().join("bin");
+    setup_peer(&bin);
+    let store = temp.path().join("profile");
+    let logs = store.join("brain/shared/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("transcript.jsonl"),
+        r#"{"type":"USER_INPUT","status":"DONE","content":"shared transcript"}"#,
+    )
+    .unwrap();
+    // Identical paths on both hosts, with opposite policies.
+    for (root, resume) in [(&local, true), (&peer, false)] {
+        std::fs::create_dir(root).unwrap();
+        std::fs::write(
+            root.join("config.toml"),
+            format!(
+                "auto_index_on_search = false\nantigravity_resume_cmd = 'resume {{session_id}}'\n\
+             [[antigravity_paths]]\npath = '{}'\nresume = {resume}\n\
+             [[machines]]\nid = 'peer'\nssh = 'peer'\n",
+                store.display()
+            ),
+        )
+        .unwrap();
+        let indexed = Command::new(env!("CARGO_BIN_EXE_memex"))
+            .args([
+                "--no-update-check",
+                "index",
+                "--only-source",
+                "antigravity",
+                "--no-embeddings",
+                "--root",
+            ])
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(
+            indexed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&indexed.stderr)
+        );
+    }
+    let listed = rows(&run(
+        &local,
+        &bin,
+        &peer,
+        &["--machine", "local", "--machine", "peer"],
+    ));
+    assert_eq!(listed.len(), 2);
+    let local = listed.iter().find(|row| row["machine"] == "local").unwrap();
+    let peer = listed.iter().find(|row| row["machine"] == "peer").unwrap();
+    assert_eq!(local["resume_cmd"], "resume shared");
+    assert!(peer.get("resume_cmd").is_none());
+    assert!(peer.get("resume_cwd").is_none());
+}
+
 #[test]
 fn sessions_federate_exact_identities_and_keep_results_when_a_peer_fails() {
     let temp = tempfile::tempdir().unwrap();
@@ -89,11 +157,7 @@ fn sessions_federate_exact_identities_and_keep_results_when_a_peer_fails() {
         "auto_index_on_search = false\ncodex_resume_cmd = 'peer-resume {session_id}'\n",
     )
     .unwrap();
-    std::fs::create_dir(&bin).unwrap();
-    let ssh = bin.join("ssh");
-    // The target follows `--`, after transport options whose count depends on the root path.
-    std::fs::write(&ssh, "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\ncase \"$2\" in peer) cd \"$PEER_ROOT\" || exit 1; exec \"$TEST_MEMEX\" --no-update-check rpc --root \"$PEER_ROOT\";; *) echo unavailable >&2; exit 1;; esac\n").unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    setup_peer(&bin);
 
     let exact = [
         "--session-id",

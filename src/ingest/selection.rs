@@ -33,6 +33,7 @@ enum Shape {
     Jcode,
     Muse,
     Antigravity,
+    AntigravityWatch,
     Bob,
     Zcode,
     Kiro,
@@ -140,10 +141,18 @@ fn roots(options: &IngestOptions) -> Vec<Root> {
         roots.push(Root::new(sources::muse::sessions_root(), Shape::Muse));
     }
     if options.include_antigravity {
-        roots.push(Root::new(
-            sources::antigravity::sessions_root(),
-            Shape::Antigravity,
-        ));
+        roots.extend(
+            sources::antigravity::profile_roots_for(options.antigravity_paths.as_deref())
+                .into_iter()
+                .map(|root| Root::new(root, Shape::Antigravity)),
+        );
+        // A vanished glob match is absent from the expansion above. Keep its
+        // watch parent for the same tombstone check as any other deleted tree.
+        for entry in options.antigravity_paths.iter().flatten() {
+            if crate::config::path_has_glob(&entry.pattern()) {
+                roots.push(Root::new(entry.watch_root(), Shape::AntigravityWatch));
+            }
+        }
     }
     if options.include_bob {
         roots.extend(
@@ -311,29 +320,9 @@ fn classify(root: &Root, path: &Path) -> Match {
                 Match::Ignore
             };
         }
-        Shape::Antigravity => {
-            let in_profile = parts.first().is_some_and(|part| {
-                *part == "antigravity-cli"
-                    || *part == "antigravity-ide"
-                    || *part == "antigravity"
-                    || *part == "antigravity-backup"
-            });
-            if !in_profile {
-                None
-            } else if (name.ends_with(".db")
-                && !name.ends_with("-wal.db")
-                && !name.ends_with("-shm.db")
-                && parts.get(1).is_some_and(|part| *part == "conversations"))
-                || ((name == "overview.txt"
-                    || name == "transcript.jsonl"
-                    || name == "transcript_full.jsonl")
-                    && path.to_string_lossy().contains(".system_generated/logs/"))
-            {
-                Some(SourceKind::Antigravity)
-            } else {
-                None
-            }
-        }
+        Shape::Antigravity => sources::antigravity::is_source_file_in_profile(&root.lexical, path)
+            .then_some(SourceKind::Antigravity),
+        Shape::AntigravityWatch => None,
     };
     source.map_or(Match::Ignore, Match::File)
 }
@@ -371,6 +360,14 @@ fn resolve(
         let mut matches = Vec::new();
         let mut known_unmatched = false;
         for root in roots {
+            // A populated profile can arrive by a single rename of its parent.
+            if matches!(root.shape, Shape::Antigravity)
+                && (root.lexical.starts_with(hint) || root.canonical.starts_with(hint))
+                && root.lexical.is_dir()
+                && !excluder.is_excluded(hint)
+            {
+                return Ok(DirtySelection::Resync);
+            }
             // Normalize before remapping: a configured root can be the database
             // file itself, with the WAL beside it rather than beneath it.
             let lookup = if matches!(root.shape, Shape::Hermes) {
@@ -465,6 +462,9 @@ fn resolve(
             let classification = classify(root, &path);
             let metadata = std::fs::symlink_metadata(&path);
             if matches!(classification, Match::Ignore) {
+                if matches!(root.shape, Shape::AntigravityWatch) && metadata.is_ok() {
+                    continue;
+                }
                 // These broad watches only own a specific file (history or
                 // settings), or OpenCode's direct DB files and storage tree.
                 // A build/worktree/cache directory elsewhere under an agent
@@ -629,6 +629,7 @@ mod tests {
             include_jcode: false,
             include_muse: false,
             include_antigravity: false,
+            antigravity_paths: None,
             include_bob: false,
             include_zcode: false,
             include_kilocode: false,
@@ -662,6 +663,51 @@ mod tests {
             &PathExcluder::build(&[]).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn antigravity_glob_picks_up_new_profiles_wal_and_directory_renames() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("profiles");
+        let mut options = options();
+        options.include_antigravity = true;
+        options.antigravity_paths = Some(vec![crate::config::AntigravityPath {
+            path: parent.join("*/store").to_string_lossy().into_owned(),
+            resume: false,
+        }]);
+        let state = checkpoint(&temp, &IngestState::default());
+        let account = parent.join("account");
+        let database = account.join("store/conversations/abc.db");
+        let unrelated = account.join("other/conversations/abc.db");
+        write(&unrelated);
+        let hints = HashSet::from([unrelated.clone(), unrelated.parent().unwrap().to_path_buf()]);
+        assert!(matches!(
+            resolve_dirty(&options, &hints, &state).unwrap(),
+            DirtySelection::Paths { files, databases } if files.is_empty() && databases.is_empty()
+        ));
+        write(&database);
+        let wal = database
+            .canonicalize()
+            .unwrap()
+            .with_file_name("abc.db-wal");
+        let DirtySelection::Paths { files, databases } =
+            resolve_dirty(&options, &HashSet::from([wal, unrelated]), &state).unwrap()
+        else {
+            panic!("expected targeted selection");
+        };
+        assert!(databases.is_empty());
+        assert_eq!(
+            files,
+            vec![SourceFile {
+                source: SourceKind::Antigravity,
+                path: database
+            }]
+        );
+        assert!(matches!(
+            resolve_dirty(&options, &HashSet::from([account]), &state).unwrap(),
+            DirtySelection::Resync
+        ));
     }
 
     #[test]
@@ -862,27 +908,22 @@ mod tests {
             ),
             (
                 Shape::Antigravity,
-                "antigravity-ide/conversations/abc.db",
+                "conversations/abc.db",
                 SourceKind::Antigravity,
             ),
             (
                 Shape::Antigravity,
-                "antigravity-cli/conversations/abc.db",
+                "brain/comp/.system_generated/logs/overview.txt",
                 SourceKind::Antigravity,
             ),
             (
                 Shape::Antigravity,
-                "antigravity-ide/brain/comp/.system_generated/logs/overview.txt",
+                "brain/comp/.system_generated/logs/transcript.jsonl",
                 SourceKind::Antigravity,
             ),
             (
                 Shape::Antigravity,
-                "antigravity-cli/brain/comp/.system_generated/logs/transcript.jsonl",
-                SourceKind::Antigravity,
-            ),
-            (
-                Shape::Antigravity,
-                "antigravity-cli/brain/comp/.system_generated/logs/transcript_full.jsonl",
+                "brain/comp/.system_generated/logs/transcript_full.jsonl",
                 SourceKind::Antigravity,
             ),
         ];
@@ -939,6 +980,12 @@ mod tests {
             (Shape::Hermes, "request.json"),
             (Shape::Jcode, "notes.json"),
             (Shape::Muse, "notes.jsonl"),
+            (Shape::Antigravity, "notes/abc.db"),
+            (Shape::Antigravity, "conversations/backup/abc.db"),
+            (
+                Shape::Antigravity,
+                "notes/.system_generated/logs/transcript.jsonl",
+            ),
             (Shape::Kiro, "project/id/snapshots/messages.jsonl"),
             (Shape::Kiro, "project/id/session.json"),
             (Shape::Kimi, "project/session/wire.jsonl"),

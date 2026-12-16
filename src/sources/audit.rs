@@ -23,7 +23,7 @@ pub struct SourceAudit {
 
 pub fn audit_installed_sources(
     source: Option<SourceFilter>,
-    claude_sources: &[PathBuf],
+    config: &crate::config::UserConfig,
 ) -> Result<Vec<SourceAudit>> {
     let mut groups = Vec::new();
     let mut push = |kind: SourceKind, files: Vec<PathBuf>| {
@@ -34,7 +34,7 @@ pub fn audit_installed_sources(
 
     push(
         SourceKind::Claude,
-        super::claude::usage_files(claude_sources),
+        super::claude::usage_files(&config.claude_sources()),
     );
     push(
         SourceKind::Codex,
@@ -117,10 +117,12 @@ pub fn audit_installed_sources(
     );
     push(
         SourceKind::Antigravity,
-        super::antigravity::discover()
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
+        super::antigravity::discover_in(&super::antigravity::profile_roots_for(
+            config.antigravity_paths.as_deref(),
+        ))
+        .into_iter()
+        .map(|file| file.path)
+        .collect(),
     );
     push(SourceKind::Bob, super::bob::usage_files());
     push(SourceKind::Zcode, super::zcode::usage_files());

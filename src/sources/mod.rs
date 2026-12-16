@@ -346,22 +346,22 @@ pub fn session_cwd(source: SourceKind, path: &Path, session_id: &str) -> Option<
 /// True when a directory lies inside a transcript store owned by a supported
 /// source rather than in a user workspace. Resume commands must never treat
 /// such a directory as a session cwd: CLIs such as antigravity would ask the
-/// user to trust an agent's own state store as a project. `claude_sources` adds the
-/// configured Claude roots to the environment's.
-pub fn is_state_store_dir(dir: &Path, claude_sources: &[PathBuf]) -> bool {
+/// user to trust an agent's own state store as a project. Configured stores
+/// supplement the roots derived from the environment.
+pub fn is_state_store_dir(dir: &Path, configured_stores: &[PathBuf]) -> bool {
     let home = common::home();
-    state_store_roots(claude_sources)
-        .into_iter()
+    state_store_roots()
+        .iter()
+        .chain(configured_stores)
         // A source configured to keep transcripts directly in `$HOME` (pi's
         // `sessionDir = "~"`) must not make the whole home directory internal.
-        .filter(|root| root != &home && root.as_os_str() != "/")
+        .filter(|root| *root != &home && root.as_os_str() != "/")
         .any(|root| dir.starts_with(root))
 }
 
-fn state_store_roots(claude_sources: &[PathBuf]) -> Vec<PathBuf> {
+fn state_store_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     roots.extend(crate::config::default_claude_sources());
-    roots.extend(claude_sources.iter().cloned());
     // CODEX_HOME also owns real workspaces under worktrees/. Only its
     // transcript directories are unsafe resume destinations.
     roots.extend(

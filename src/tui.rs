@@ -1227,6 +1227,7 @@ impl App {
                     include_jcode: true,
                     include_muse: true,
                     include_antigravity: true,
+                    antigravity_paths: config.antigravity_paths.clone(),
                     include_bob: true,
                     include_zcode: true,
                     include_kilocode: true,
@@ -2654,12 +2655,17 @@ impl App {
             return Ok(());
         };
         let remote = session.machine != LOCAL_MACHINE_ID;
+        if !remote
+            && !crate::resume::resume_enabled(&self.config, session.source, &session.source_path)
+        {
+            self.set_status("resume disabled for this profile");
+            return Ok(());
+        }
         let Some(template) = resume_template(&self.config, session.source, remote) else {
             self.set_status("resume command not configured in config.toml");
             return Ok(());
         };
-        let claude_sources = self.config.claude_sources();
-        let (cwd, recorded_cwd) = if remote {
+        let (cwd, recorded_cwd, claude_config_dir) = if remote {
             let context = match session_context(
                 &self.paths,
                 &self.config,
@@ -2673,33 +2679,32 @@ impl App {
                     return Ok(());
                 }
             };
+            if context.resume_disabled {
+                self.set_status("resume disabled for this profile on the remote machine");
+                return Ok(());
+            }
             let Some(cwd) = context.resume_cwd.filter(|dir| !dir.is_empty()) else {
                 self.set_status(
                     "remote resume directory unavailable; update memex on the remote machine",
                 );
                 return Ok(());
             };
-            (cwd, context.cwd)
+            (cwd, context.cwd, None)
         } else {
+            let roots = crate::resume::ResumeRoots::new(&self.config);
             let recorded_cwd = resolve_session_cwd(&session);
             let cwd = crate::resume::resume_cwd(
                 recorded_cwd.as_deref(),
                 &session.source_dir,
-                &claude_sources,
+                &roots.stores,
             );
-            (cwd, recorded_cwd)
+            let claude_config_dir = crate::resume::claude_config_dir(
+                session.source,
+                &session.source_path,
+                &roots.claude,
+            );
+            (cwd, recorded_cwd, claude_config_dir)
         };
-        // Only this machine's roots locate a config directory; a remote session resumes in the
-        // remote environment's own.
-        let claude_config_dir = (!remote)
-            .then(|| {
-                crate::resume::claude_config_dir(
-                    session.source,
-                    &session.source_path,
-                    &claude_sources,
-                )
-            })
-            .flatten();
         let local_command = crate::resume::expand_resume_template(
             &template,
             &crate::resume::ResumeSession {

@@ -303,10 +303,12 @@ Plaintext reasoning is excluded by default because it is usually low-value searc
 in with `memex index --include-reasoning`; reasoning records remain BM25-only. Encrypted and
 redacted payloads, along with reasoning signature fields, are always excluded.
 
-Antigravity discovers conversations under `~/.gemini/antigravity-cli`,
-`~/.gemini/antigravity-ide`, and `~/.gemini/antigravity` (override the parent with
-`ANTIGRAVITY_HOME`). It prefers full transcript logs, then transcript logs,
-conversation SQLite databases, and finally overview logs. Encrypted `.pb`
+Antigravity discovers `antigravity-cli`, `antigravity-ide`, `antigravity`, and
+`antigravity-acp` under `~/.gemini`. Set `ANTIGRAVITY_HOME` to change the parent
+or [configure multiple profiles](configuration.md#antigravity-profiles).
+Across all profiles, Memex skips excluded paths and picks one copy per conversation.
+It prefers full transcript logs, then transcript logs, conversation SQLite
+databases, and finally overview logs. Encrypted `.pb`
 trajectories are not decrypted. Coverage depends on which projection is available;
 token usage is not yet emitted.
 

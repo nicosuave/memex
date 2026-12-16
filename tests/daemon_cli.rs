@@ -713,6 +713,44 @@ fn daemon_event_mode_indexes_new_transcripts_without_resync() {
 }
 
 #[test]
+fn daemon_event_mode_discovers_new_antigravity_profiles() {
+    let dirs = TestDirs::new();
+    let profiles = dirs.home.path().join("profiles");
+    std::fs::create_dir(&profiles).unwrap();
+    dirs.write_config("[[antigravity_paths]]\npath = '~/profiles/*/store'\n");
+    let mut daemon = ChildGuard::spawn(
+        &dirs,
+        &[
+            "daemon",
+            "run",
+            "--root",
+            dirs.root.path().to_str().unwrap(),
+            "--only-source",
+            "antigravity",
+            "--no-embeddings",
+            "--watch-mode",
+            "events",
+            "--poll-interval",
+            "3600",
+        ],
+    );
+    wait_for_log(&mut daemon, "indexed 0 records", 60);
+
+    // Move in the whole profile. Some watchers report only its parent directory.
+    let account = dirs.home.path().join("new-account");
+    let logs = account.join("store/brain/new/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("transcript.jsonl"),
+        r#"{"type":"USER_INPUT","status":"DONE","content":"new profile"}"#,
+    )
+    .unwrap();
+    std::fs::rename(account, profiles.join("work")).unwrap();
+    wait_for_log(&mut daemon, "indexed 1 records across 1 files", 90);
+    daemon.stop();
+}
+
+#[test]
 fn daemon_poll_mode_still_indexes_on_interval() {
     let dirs = TestDirs::new();
     let mut daemon = spawn_index_daemon(&dirs, &["--watch-mode", "poll", "--poll-interval", "1"]);

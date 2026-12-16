@@ -288,3 +288,31 @@ their unique events into one session, and token usage counts each shared respons
 resuming a tail-only copy preserves the history that exists only in the workflow copy.
 
 The skill definitions are bundled in `skills/`.
+
+### Antigravity profiles
+
+By default Memex looks for `antigravity-cli`, `antigravity-ide`, `antigravity` and
+`antigravity-acp` under `~/.gemini` or the parent set by `ANTIGRAVITY_HOME`.
+To include stores managed by another app, add entries to `config.toml` on the
+machine that holds the transcripts. The list replaces the default and environment
+setting, so include `~/.gemini` to keep the standard profiles.
+
+```toml
+[[antigravity_paths]]
+path = "~/.gemini"
+
+[[antigravity_paths]]
+path = "~/.agent-profiles/*/antigravity-acp"
+resume = false
+```
+
+Each path can point to a profile containing `brain/` or `conversations/`, or
+to a parent of the named profiles. Each wildcard matches one directory level.
+The daemon watches the directory before the first wildcard, so it picks up new
+profiles without a restart. Keep that directory as specific as possible.
+
+When copies are equally complete, earlier entries win and glob matches are
+sorted by path. The first matching entry controls resume. Set `resume = false`
+for sessions that must be reopened in their host app. They remain searchable,
+but Memex omits resume commands even if `antigravity_resume_cmd` is set. This
+also applies when accessing the sessions from another machine.

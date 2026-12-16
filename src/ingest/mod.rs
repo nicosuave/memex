@@ -73,6 +73,7 @@ pub struct IngestOptions {
     pub include_jcode: bool,
     pub include_muse: bool,
     pub include_antigravity: bool,
+    pub antigravity_paths: Option<Vec<crate::config::AntigravityPath>>,
     pub include_bob: bool,
     pub include_zcode: bool,
     pub include_kilocode: bool,
