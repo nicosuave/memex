@@ -227,27 +227,35 @@ pub struct SessionContext {
     /// Absent in responses from older peers; never substitute a client path.
     #[serde(default)]
     pub resume_cwd: Option<String>,
+    /// Profile policy is evaluated by the owner, even when the client has
+    /// different profile paths or resume templates.
+    #[serde(default)]
+    pub resume_disabled: bool,
 }
 
 impl SessionContext {
-    fn new(
-        records: Vec<Record>,
-        source_path: &str,
-        session_id: &str,
-        claude_sources: &[std::path::PathBuf],
-    ) -> Self {
+    fn new(records: Vec<Record>, source_path: &str, session_id: &str, config: &UserConfig) -> Self {
         let path = std::path::Path::new(source_path);
-        let cwd = discover_cwd(path, session_id);
-        let source_dir = path.parent().unwrap_or_else(|| std::path::Path::new(""));
-        let resume_cwd = crate::resume::resume_cwd(
-            cwd.as_deref(),
-            &source_dir.to_string_lossy(),
-            claude_sources,
-        );
+        let source = records
+            .first()
+            .map(|record| record.source)
+            .unwrap_or_else(|| crate::sources::classify_path(source_path));
+        let cwd = crate::sources::session_cwd(source, path, session_id);
+        let resume_disabled = !crate::resume::resume_enabled(config, source, source_path);
+        // Withhold the destination too, so older clients cannot resume a disabled profile.
+        let resume_cwd = (!resume_disabled).then(|| {
+            let source_dir = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+            crate::resume::resume_cwd(
+                cwd.as_deref(),
+                &source_dir.to_string_lossy(),
+                &crate::resume::ResumeRoots::new(config).stores,
+            )
+        });
         Self {
             records,
             cwd,
-            resume_cwd: Some(resume_cwd),
+            resume_cwd,
+            resume_disabled,
         }
     }
 }
@@ -1235,7 +1243,7 @@ pub fn session_context(
             records_for_session(&index, session_id, source_path)?,
             source_path,
             session_id,
-            &config.claude_sources(),
+            config,
         ));
     }
     let machine = config
@@ -1596,13 +1604,18 @@ fn session_page_context_local(
 ) -> Result<SessionPageContext> {
     let index = SearchIndex::open_or_create(&paths.index)?;
     let (records, total) = records_for_session_page(&index, request)?;
+    let source = records
+        .first()
+        .map(|r| r.source)
+        .unwrap_or_else(|| crate::sources::classify_path(&request.source_path));
     let next_offset = (request.offset.saturating_add(records.len()) < total)
         .then_some(request.offset.saturating_add(records.len()));
     Ok(SessionPageContext {
         session_id: request.session_id.clone(),
         source_path: request.source_path.clone(),
         records,
-        cwd: discover_cwd(
+        cwd: crate::sources::session_cwd(
+            source,
             std::path::Path::new(&request.source_path),
             &request.session_id,
         ),
@@ -2586,12 +2599,7 @@ fn handle_rpc(paths: &Paths, config: &UserConfig, request: RpcOperation) -> Resu
             let index = SearchIndex::open_or_create(&paths.index)?;
             let records = records_for_session(&index, &session_id, &source_path)?;
             Ok(RpcPayload::Session {
-                context: SessionContext::new(
-                    records,
-                    &source_path,
-                    &session_id,
-                    &config.claude_sources(),
-                ),
+                context: SessionContext::new(records, &source_path, &session_id, config),
             })
         }
         RpcOperation::Show { doc_id } => {
@@ -2713,7 +2721,7 @@ fn sessions_local(paths: &Paths, spec: &SessionListSpec) -> Result<Vec<SessionLi
         .with_tags(spec.tags.clone())
         .with_selection_grouping(spec.project_grouping.unwrap_or(ProjectGrouping::Repository));
     let config = UserConfig::load(paths)?;
-    let claude_sources = config.claude_sources();
+    let roots = crate::resume::ResumeRoots::new(&config);
     let cwd = crate::cli::canonical_cwd_filter(spec.cwd.as_ref().map(std::path::PathBuf::from));
     let rows = store.query_sessions_detailed_selected(
         spec.source,
@@ -2735,7 +2743,7 @@ fn sessions_local(paths: &Paths, spec: &SessionListSpec) -> Result<Vec<SessionLi
         .into_iter()
         .map(|session| {
             let (resume_cmd, resume_cwd) =
-                crate::cli::session_resume_command(&config, &session, &claude_sources).unzip();
+                crate::cli::session_resume_command(&config, &session, &roots).unzip();
             SessionListing {
                 session,
                 resume_cmd,
@@ -3521,6 +3529,7 @@ fn local_ingest_options(config: &UserConfig) -> Result<IngestOptions> {
         include_jcode: true,
         include_muse: true,
         include_antigravity: true,
+        antigravity_paths: config.antigravity_paths.clone(),
         include_bob: true,
         include_zcode: true,
         include_kilocode: true,
@@ -3567,14 +3576,6 @@ fn records_for_session_page(
         (!request.source_path.is_empty()).then_some(request.source_path.as_str()),
         request.offset,
         request.limit,
-    )
-}
-
-fn discover_cwd(path: &std::path::Path, session_id: &str) -> Option<String> {
-    crate::sources::session_cwd(
-        crate::sources::classify_path(&path.to_string_lossy()),
-        path,
-        session_id,
     )
 }
 
@@ -4136,8 +4137,12 @@ mod tests {
                             .to_string(),
                     )
                     .unwrap();
-                    let context =
-                        SessionContext::new(Vec::new(), path.to_str().unwrap(), "s1", &[]);
+                    let context = SessionContext::new(
+                        Vec::new(),
+                        path.to_str().unwrap(),
+                        "s1",
+                        &UserConfig::default(),
+                    );
                     // Factual cwd stays distinct from the safe fallback.
                     assert_eq!(
                         context.cwd,
@@ -4155,10 +4160,39 @@ mod tests {
     }
 
     #[test]
+    fn session_context_enforces_antigravity_resume_policy_on_the_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("accounts/one/store");
+        let path = root.join("brain/s1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = path.to_str().unwrap();
+        let mut record = test_record(1, "s1", path, 0);
+        record.source = SourceKind::Antigravity;
+        let config = UserConfig {
+            antigravity_paths: Some(vec![crate::config::AntigravityPath {
+                path: temp
+                    .path()
+                    .join("accounts/*/store")
+                    .to_string_lossy()
+                    .into_owned(),
+                resume: false,
+            }]),
+            ..Default::default()
+        };
+        let context = SessionContext::new(vec![record], path, "s1", &config);
+        let wire = serde_json::to_string(&context).unwrap();
+        let received: SessionContext = serde_json::from_str(&wire).unwrap();
+        assert!(received.resume_disabled);
+        assert!(received.resume_cwd.is_none());
+        assert_eq!(received.records.len(), 1);
+    }
+
+    #[test]
     fn legacy_session_context_does_not_claim_a_safe_resume_directory() {
         let context: SessionContext =
             serde_json::from_str(r#"{"records":[],"cwd":"/remote/.codex/sessions"}"#).unwrap();
         assert!(context.resume_cwd.is_none());
+        assert!(!context.resume_disabled);
         assert_eq!(context.cwd.as_deref(), Some("/remote/.codex/sessions"));
     }
     fn activity_progress_child(script: &str) -> std::process::Child {

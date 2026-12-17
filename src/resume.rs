@@ -25,22 +25,43 @@ pub struct ResumeSession<'a> {
     pub claude_config_dir: Option<PathBuf>,
 }
 
+/// Resolve configured stores once for a session listing. Only Claude roots
+/// participate in choosing a CLAUDE_CONFIG_DIR.
+pub(crate) struct ResumeRoots {
+    pub claude: Vec<PathBuf>,
+    pub stores: Vec<PathBuf>,
+}
+
+impl ResumeRoots {
+    pub fn new(config: &UserConfig) -> Self {
+        let claude = config.claude_sources();
+        let mut stores = config.antigravity_state_roots();
+        stores.extend_from_slice(&claude);
+        Self { claude, stores }
+    }
+}
+
+/// Only the machine that owns the transcript can apply its profile policy.
+pub(crate) fn resume_enabled(config: &UserConfig, source: SourceKind, source_path: &str) -> bool {
+    source != SourceKind::Antigravity || config.antigravity_resume_enabled(Path::new(source_path))
+}
+
 /// True for directories inside a supported source's transcript store. A resume
 /// command must never `cd` into one: CLIs such as antigravity would ask the
 /// user to trust an agent's own state store as a project workspace.
-pub fn is_state_store_dir(dir: &str, claude_sources: &[PathBuf]) -> bool {
-    crate::sources::is_state_store_dir(Path::new(dir), claude_sources)
+pub fn is_state_store_dir(dir: &str, configured_stores: &[PathBuf]) -> bool {
+    crate::sources::is_state_store_dir(Path::new(dir), configured_stores)
 }
 
 /// Select a resume directory using the environment of the machine that owns
 /// the session. Deleted workspaces fall back to an existing transcript directory
 /// outside the agent's state store, or to the user's home.
-pub fn resume_cwd(cwd: Option<&str>, source_dir: &str, claude_sources: &[PathBuf]) -> String {
+pub fn resume_cwd(cwd: Option<&str>, source_dir: &str, configured_stores: &[PathBuf]) -> String {
     cwd.into_iter()
         .chain([source_dir])
         .find(|dir| {
             let path = Path::new(dir);
-            path.is_absolute() && path.is_dir() && !is_state_store_dir(dir, claude_sources)
+            path.is_absolute() && path.is_dir() && !is_state_store_dir(dir, configured_stores)
         })
         .map(str::to_string)
         .unwrap_or_else(|| {
@@ -423,6 +444,25 @@ mod tests {
         assert_eq!(
             resume_cwd(None, &workspace, &[temp.path().join("my-repo")]),
             home
+        );
+
+        let profile = temp.path().join("antigravity-acp");
+        std::fs::create_dir(&profile).unwrap();
+        let config = UserConfig {
+            antigravity_paths: Some(vec![crate::config::AntigravityPath {
+                path: temp.path().to_string_lossy().into_owned(),
+                resume: true,
+            }]),
+            ..Default::default()
+        };
+        let roots = ResumeRoots::new(&config);
+        assert_eq!(
+            resume_cwd(profile.to_str(), &brain_logs, &roots.stores),
+            home
+        );
+        assert_eq!(
+            resume_cwd(Some(&workspace), &brain_logs, &roots.stores),
+            workspace
         );
     }
 

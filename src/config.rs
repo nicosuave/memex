@@ -90,11 +90,7 @@ fn expand_claude_paths(patterns: &[String], home: &Path) -> Vec<PathBuf> {
         .map(|pattern| pattern.trim())
         .filter(|pattern| !pattern.is_empty())
     {
-        let path = match pattern.strip_prefix('~') {
-            Some("") => home.to_path_buf(),
-            Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
-            _ => PathBuf::from(pattern),
-        };
+        let path = expand_home(pattern, home);
         if path_has_glob(&path) {
             roots.extend(
                 glob_directories(&path)
@@ -119,7 +115,7 @@ fn claude_projects_dir(root: PathBuf) -> PathBuf {
 
 /// Drop roots that repeat an earlier one. Resolved paths are compared, so a symlinked config
 /// directory is read once.
-fn unique_roots(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn unique_roots(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     roots.retain(|root| seen.insert(fs::canonicalize(root).unwrap_or_else(|_| root.clone())));
     roots
@@ -129,14 +125,21 @@ fn component_has_glob(component: &str) -> bool {
     component.contains(['*', '?', '[', '{'])
 }
 
-fn path_has_glob(path: &Path) -> bool {
+fn expand_home(pattern: &str, home: &Path) -> PathBuf {
+    match Path::new(pattern).strip_prefix("~") {
+        Ok(rest) => home.join(rest),
+        Err(_) => PathBuf::from(pattern),
+    }
+}
+
+pub(crate) fn path_has_glob(path: &Path) -> bool {
     path.components()
         .any(|component| component_has_glob(&component.as_os_str().to_string_lossy()))
 }
 
 /// Directories matching `pattern`, resolving one glob component at a time. Components are
 /// validated when the config loads.
-fn glob_directories(pattern: &Path) -> Vec<PathBuf> {
+pub(crate) fn glob_directories(pattern: &Path) -> Vec<PathBuf> {
     let mut matches = vec![PathBuf::new()];
     for component in pattern.components() {
         let text = component.as_os_str().to_string_lossy();
@@ -273,6 +276,56 @@ impl Default for IndexedToolContentLimits {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityPath {
+    pub path: String,
+    #[serde(default = "resume_by_default")]
+    pub resume: bool,
+}
+
+fn resume_by_default() -> bool {
+    true
+}
+
+impl AntigravityPath {
+    pub(crate) fn pattern(&self) -> PathBuf {
+        expand_home(self.path.trim(), &crate::sources::common::home())
+    }
+
+    pub(crate) fn watch_root(&self) -> PathBuf {
+        self.pattern()
+            .components()
+            .take_while(|part| !component_has_glob(&part.as_os_str().to_string_lossy()))
+            .collect()
+    }
+
+    /// Match the same single-directory globs as discovery without requiring
+    /// the indexed profile to still exist on disk.
+    fn matches(&self, profile: &Path) -> bool {
+        let pattern = self.pattern();
+        let mut parts = profile.iter();
+        for component in pattern.iter() {
+            let Some(part) = parts.next() else {
+                return false;
+            };
+            let text = component.to_string_lossy();
+            if component_has_glob(&text) {
+                if !globset::Glob::new(&text).is_ok_and(|g| g.compile_matcher().is_match(part)) {
+                    return false;
+                }
+            } else if component != part {
+                return false;
+            }
+        }
+        match parts.count() {
+            0 => true,
+            1 => crate::sources::antigravity::is_named_profile(profile),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct UserConfig {
     /// Data root this config was loaded from, by [`UserConfig::load`]; never read from or
@@ -396,6 +449,8 @@ pub struct UserConfig {
     /// and the defaults. Entries may start with `~/` and use one-level globs, such as
     /// `~/.claude-profiles/*`, which every full scan re-expands.
     pub claude_paths: Option<Vec<String>>,
+    /// Profile directories or parents of named profiles, in preference order.
+    pub antigravity_paths: Option<Vec<AntigravityPath>>,
     /// Multi-machine search and control defaults.
     #[serde(default)]
     pub multi_machine: MultiMachineConfig,
@@ -610,18 +665,36 @@ impl UserConfig {
             data_root,
             ..toml::from_str::<UserConfig>(&contents)?
         };
-        for pattern in config.claude_paths.iter().flatten() {
+        let claude = config
+            .claude_paths
+            .iter()
+            .flatten()
+            .map(|p| ("claude_paths", p));
+        let antigravity = config
+            .antigravity_paths
+            .iter()
+            .flatten()
+            .map(|p| ("antigravity_paths", &p.path));
+        for (key, pattern) in claude.chain(antigravity) {
             for component in Path::new(pattern.trim()).components() {
                 let text = component.as_os_str().to_string_lossy();
                 if text.contains("**") {
                     return Err(anyhow!(
-                        "claude_paths entry {pattern:?}: `**` is not supported; each glob component matches one directory"
+                        "{key} entry {pattern:?}: `**` is not supported; each glob component matches one directory"
                     ));
                 }
                 if component_has_glob(&text) {
                     globset::Glob::new(&text)
-                        .map_err(|error| anyhow!("claude_paths entry {pattern:?}: {error}"))?;
+                        .map_err(|error| anyhow!("{key} entry {pattern:?}: {error}"))?;
                 }
+            }
+        }
+        for entry in config.antigravity_paths.iter().flatten() {
+            if entry.watch_root().as_os_str().is_empty() {
+                return Err(anyhow!(
+                    "antigravity_paths entry {:?} needs a directory before any glob",
+                    entry.path
+                ));
             }
         }
         Ok(config)
@@ -635,6 +708,34 @@ impl UserConfig {
             Some(patterns) => expand_claude_paths(patterns, &crate::sources::common::home()),
             None => default_claude_sources(),
         }
+    }
+
+    pub(crate) fn antigravity_resume_enabled(&self, source_path: &Path) -> bool {
+        let Some(profile) = crate::sources::antigravity::source_profile(source_path) else {
+            return true;
+        };
+        self.antigravity_paths
+            .iter()
+            .flatten()
+            .find(|entry| entry.matches(profile))
+            .is_none_or(|entry| entry.resume)
+    }
+
+    pub(crate) fn antigravity_state_roots(&self) -> Vec<PathBuf> {
+        let Some(entries) = &self.antigravity_paths else {
+            return Vec::new();
+        };
+        let mut roots = Vec::new();
+        for profile in crate::sources::antigravity::profile_roots_for(Some(entries)) {
+            // Named profiles are internal throughout. A configured parent may
+            // also contain unrelated workspaces alongside its stores.
+            if crate::sources::antigravity::is_named_profile(&profile) {
+                roots.push(profile);
+            } else {
+                roots.extend([profile.join("brain"), profile.join("conversations")]);
+            }
+        }
+        roots
     }
 
     pub fn embeddings_mode(&self) -> EmbeddingsMode {
@@ -1131,6 +1232,55 @@ mod tests {
                 home.join(".claude-profiles/work/projects"),
             ]
         );
+    }
+
+    #[test]
+    fn antigravity_paths_match_direct_and_named_profiles_in_config_order() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(Some(temp.path().to_path_buf())).unwrap();
+        fs::write(
+            paths.root.join("config.toml"),
+            r#"
+            [[antigravity_paths]]
+            path = "~/profiles/personal"
+            [[antigravity_paths]]
+            path = "~/profiles/*"
+            resume = false
+        "#,
+        )
+        .unwrap();
+        let config = UserConfig::load(&paths).unwrap();
+        let root = crate::sources::common::home().join("profiles");
+        let enabled = |name: &str| {
+            config.antigravity_resume_enabled(
+                &root
+                    .join(name)
+                    .join("brain/session/.system_generated/logs/transcript.jsonl"),
+            )
+        };
+        assert!(enabled("personal"));
+        assert!(enabled("personal/antigravity-acp"));
+        assert!(!enabled("work"));
+        assert!(!enabled("work/antigravity-ide"));
+        assert!(enabled("work/other"));
+        assert!(enabled("work/nested/antigravity-acp"));
+        assert!(!config.antigravity_resume_enabled(&root.join("work/conversations/session.db")));
+    }
+
+    #[test]
+    fn antigravity_paths_reject_invalid_patterns() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(Some(temp.path().to_path_buf())).unwrap();
+        for pattern in ["", "~/profiles/[", "~/profiles/**/store"] {
+            fs::write(
+                paths.root.join("config.toml"),
+                format!("[[antigravity_paths]]\npath = {pattern:?}"),
+            )
+            .unwrap();
+            let error = UserConfig::load(&paths).unwrap_err().to_string();
+            assert!(error.contains("antigravity_paths entry"), "{error}");
+        }
     }
 
     #[test]

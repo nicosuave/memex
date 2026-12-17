@@ -1,4 +1,5 @@
 use super::*;
+use crate::sources::antigravity;
 use crate::state::checkpoint::FileLoadScope;
 
 pub(super) const FILE_IDENTITY_PREFIX_BYTES: usize = 4096;
@@ -11,6 +12,7 @@ pub(super) struct TranscriptDiscovery {
     pub total_bytes: u64,
     pub session_ids: HashSet<String>,
     pub superseded_projections: HashSet<String>,
+    antigravity_profiles: Vec<PathBuf>,
 }
 
 pub(super) fn discover_transcripts(
@@ -84,8 +86,13 @@ pub(super) fn discover_transcripts(
     if options.include_muse && full_scan {
         files.extend(crate::sources::muse::discover(walk));
     }
+    let antigravity_profiles = if options.include_antigravity {
+        antigravity::profile_roots_for(options.antigravity_paths.as_deref())
+    } else {
+        Vec::new()
+    };
     if options.include_antigravity && full_scan {
-        files.extend(crate::sources::antigravity::discover());
+        files.extend(antigravity::discover_in(&antigravity_profiles));
     }
     if options.include_kiro && full_scan {
         files.extend(crate::sources::kiro::discover());
@@ -125,27 +132,27 @@ pub(super) fn discover_transcripts(
         if file.source != SourceKind::Antigravity {
             continue;
         }
-        let Some(session) = crate::sources::antigravity::projection_session_id(&file.path) else {
+        let Some(session) = antigravity::projection_session_id(&file.path) else {
             continue;
         };
-        let projections = crate::sources::antigravity::projection_paths(&session);
+        let projections = antigravity::projection_paths(&session, &antigravity_profiles);
         let mut winner = None;
         for candidate in &projections {
-            if discovered_metadata(candidate)?.is_some_and(|metadata| metadata.is_file()) {
+            if !excluder.is_excluded(candidate)
+                && discovered_metadata(candidate)?.is_some_and(|metadata| metadata.is_file())
+            {
                 winner = Some(candidate.clone());
                 break;
             }
         }
         if let Some(winner) = winner {
             file.path = winner.clone();
-            if !excluder.is_excluded(&winner) {
-                superseded_projections.extend(
-                    projections
-                        .into_iter()
-                        .filter(|path| *path != winner)
-                        .map(|path| path.to_string_lossy().into_owned()),
-                );
-            }
+            superseded_projections.extend(
+                projections
+                    .into_iter()
+                    .filter(|path| *path != winner)
+                    .map(|path| path.to_string_lossy().into_owned()),
+            );
         }
     }
     // Claude workflow runs store each agent transcript twice, and the copies diverge. Index
@@ -327,6 +334,7 @@ pub(super) fn discover_transcripts(
         total_bytes: 0,
         session_ids,
         superseded_projections,
+        antigravity_profiles,
     };
     for observation in observations {
         match observation {
@@ -505,6 +513,15 @@ fn journal_fingerprint(options: &IngestOptions, roots: &[PathBuf]) -> String {
     let mut hash = Sha256::new();
     hash.update(b"memex-journal-v1");
     hash.update(discovery_fingerprint(options).as_bytes());
+    // Different globs and changes in profile priority can share the same watch parent.
+    if options.include_antigravity {
+        hash.update(b"antigravity-profiles");
+        for profile in antigravity::profile_roots_for(options.antigravity_paths.as_deref()) {
+            let bytes = profile.as_os_str().as_encoded_bytes();
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+    }
     for root in roots.iter().filter(|root| root.exists()) {
         let bytes = root.as_os_str().as_encoded_bytes();
         hash.update((bytes.len() as u64).to_le_bytes());
@@ -2159,14 +2176,45 @@ pub(super) fn prepare_refresh(
             superseded_projections.remove(compressed.to_string_lossy().as_ref());
         }
         if task.source == SourceKind::Antigravity
-            && let Some(session) = crate::sources::antigravity::projection_session_id(&task.path)
+            && let Some(session) = antigravity::projection_session_id(&task.path)
         {
-            for projection in crate::sources::antigravity::projection_paths(&session) {
+            for projection in
+                antigravity::projection_paths(&session, &transcripts.antigravity_profiles)
+            {
                 superseded_projections.remove(projection.to_string_lossy().as_ref());
             }
         }
         false
     });
+    // When a profile no longer matches a glob, projection_paths cannot name its
+    // old files. Compare the paths' projection IDs, since a SQLite trajectory ID
+    // can differ from the name shared by the database and its transcript.
+    let new_projections = transcripts
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.source == SourceKind::Antigravity && matches!(task.change, FileChange::New)
+        })
+        .filter_map(|task| {
+            Some((
+                antigravity::projection_session_id(&task.path)?,
+                task.path.as_path(),
+            ))
+        })
+        .collect::<HashMap<_, _>>();
+    if !new_projections.is_empty() && analytics_path(&paths.state).exists() {
+        let analytics = AnalyticsStore::open_read_only(analytics_path(&paths.state))?;
+        for old in analytics.paths_for_source(SourceKind::Antigravity)? {
+            let path = Path::new(&old);
+            if let Some(id) = antigravity::projection_session_id(path)
+                && new_projections
+                    .get(&id)
+                    .is_some_and(|winner| *winner != path)
+            {
+                superseded_projections.insert(old);
+            }
+        }
+    }
     if let Some((walk, fingerprint)) = walk {
         crate::profiling::count!("discovery.directories_reused", walk.counters().reused);
         crate::profiling::count!(

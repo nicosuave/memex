@@ -168,7 +168,9 @@ pub(crate) fn watch_roots(options: &IngestOptions) -> Vec<PathBuf> {
         roots.push(crate::sources::muse::sessions_root());
     }
     if options.include_antigravity {
-        roots.push(crate::sources::antigravity::sessions_root());
+        roots.extend(crate::sources::antigravity::watch_roots(
+            options.antigravity_paths.as_deref(),
+        ));
     }
     if options.include_bob {
         roots.extend(crate::sources::bob::roots());
@@ -234,7 +236,7 @@ fn interesting_event_paths(event: &Event, excluder: &PathExcluder) -> (Vec<PathB
                     || crate::sources::goose::db_paths().contains(&database)
                     || crate::sources::hermes::is_configured_database(&database)
                     || (crate::sources::antigravity::is_db_path(&database)
-                        && crate::sources::antigravity::matches_path(&database.to_string_lossy()))
+                        && crate::sources::antigravity::source_profile(&database).is_some())
             })
         {
             let database = path.with_file_name(name);
@@ -880,6 +882,7 @@ mod tests {
             include_jcode: true,
             include_muse: true,
             include_antigravity: true,
+            antigravity_paths: None,
             include_bob: true,
             include_zcode: true,
             include_kilocode: true,
@@ -950,6 +953,7 @@ mod tests {
             ("GROK_HOME", Some("/tmp/memex-watch-test-grok")),
             ("JCODE_HOME", Some("/tmp/memex-watch-test-jcode")),
             ("MUSE_HOME", Some("/tmp/memex-watch-test-muse")),
+            ("ANTIGRAVITY_HOME", None),
             ("KIRO_SESSIONS_DIR", None),
             ("KIMI_CODE_HOME", None),
             ("XDG_DATA_HOME", None),
@@ -975,6 +979,7 @@ mod tests {
             "memex-watch-test-grok",
             "jcode/sessions",
             "muse/sessions",
+            ".gemini",
             ".kiro/sessions",
             ".kimi-code/sessions",
         ] {
@@ -1121,6 +1126,25 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_watches_glob_prefix_before_profiles_exist() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let mut options = test_options();
+        options.antigravity_paths = Some(
+            ["profiles/*/store", "standalone"]
+                .map(|pattern| crate::config::AntigravityPath {
+                    path: temp.path().join(pattern).to_string_lossy().into_owned(),
+                    resume: false,
+                })
+                .to_vec(),
+        );
+        let roots = watch_roots(&options);
+        assert!(roots.contains(&temp.path().join("profiles")));
+        assert!(roots.contains(&temp.path().join("standalone")));
+        assert!(!roots.contains(&crate::sources::antigravity::sessions_root()));
+    }
+
+    #[test]
     fn wal_events_target_database_and_honor_database_exclusions() {
         let _guard = env_lock();
         let mut options = test_options();
@@ -1128,6 +1152,7 @@ mod tests {
             "opencode.db",
             "opencode-work.db",
             "antigravity-ide/conversations/session.db",
+            "profiles/work/store/conversations/session.db",
         ] {
             let database = PathBuf::from(format!("/tmp/sessions/{name}"));
             let wal = PathBuf::from(format!("/tmp/sessions/{name}-wal"));

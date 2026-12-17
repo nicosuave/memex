@@ -56,6 +56,7 @@ fn ingest_options(embeddings: bool, model: ModelChoice) -> IngestOptions {
         include_jcode: false,
         include_muse: false,
         include_antigravity: false,
+        antigravity_paths: None,
         include_bob: false,
         include_zcode: false,
         include_kilocode: false,
@@ -3044,6 +3045,7 @@ fn ingest_claude_records_preserve_sidechain_and_tool_links() {
         include_jcode: false,
         include_muse: false,
         include_antigravity: false,
+        antigravity_paths: None,
         include_bob: false,
         include_zcode: false,
         include_kilocode: false,
@@ -3944,6 +3946,7 @@ fn ingest_pi_session_records_supported_message_shapes() {
         include_jcode: false,
         include_muse: false,
         include_antigravity: false,
+        antigravity_paths: None,
         include_bob: false,
         include_zcode: false,
         include_kilocode: false,
@@ -5825,6 +5828,98 @@ fn antigravity_cli_transcript_ingests_through_full_scan_and_dirty_selection() {
         indexed_texts(&paths),
         ["find the leak", "patched it", "shipped"]
     );
+}
+
+#[test]
+fn antigravity_glob_promotes_new_profiles_and_falls_back_after_moves_and_exclusions() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let mut options = ingest_options(false, ModelChoice::gemma());
+    options.include_antigravity = true;
+    options.antigravity_paths = Some(
+        ["native", "accounts/*/store"]
+            .map(|pattern| crate::config::AntigravityPath {
+                path: temp.path().join(pattern).to_string_lossy().into_owned(),
+                resume: true,
+            })
+            .to_vec(),
+    );
+    let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+    paths.ensure_dirs().unwrap();
+    let lease = ingest_lease(&paths);
+    let write = |path: &Path, content: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            serde_json::json!({"type": "USER_INPUT", "status": "DONE", "content": content})
+                .to_string(),
+        )
+        .unwrap();
+    };
+    let logs = Path::new("brain/session/.system_generated/logs");
+    let native = temp
+        .path()
+        .join("native/antigravity-acp")
+        .join(logs)
+        .join("transcript.jsonl");
+    write(&native, "native");
+    ingest_all(&paths, &open_search_index(&paths), &options, &lease).unwrap();
+    assert_eq!(indexed_texts(&paths), ["native"]);
+
+    let account = temp.path().join("accounts/one");
+    let full = account
+        .join("store")
+        .join(logs)
+        .join("transcript_full.jsonl");
+    write(&full, "complete");
+    let refresh = |hint: PathBuf| {
+        ingest_dirty(
+            &paths,
+            &open_search_index(&paths),
+            &options,
+            &lease,
+            &HashSet::from([hint]),
+        )
+        .unwrap()
+    };
+    assert!(!refresh(full.clone()).full_scan);
+    assert_eq!(indexed_texts(&paths), ["complete"]);
+
+    // A disappeared wildcard directory no longer participates in projection_paths.
+    let moved = temp.path().join("away");
+    fs::rename(&account, &moved).unwrap();
+    assert!(refresh(account.clone()).full_scan);
+    assert_eq!(indexed_texts(&paths), ["native"]);
+    fs::rename(&moved, &account).unwrap();
+    assert!(refresh(account.clone()).full_scan);
+    assert_eq!(indexed_texts(&paths), ["complete"]);
+
+    options.exclude_patterns = vec!["**/accounts/**".into()];
+    ingest_all(&paths, &open_search_index(&paths), &options, &lease).unwrap();
+    assert_eq!(indexed_texts(&paths), ["native"]);
+
+    // The store's internal trajectory ID need not match the filename.
+    options.exclude_patterns.clear();
+    fs::remove_file(&native).unwrap();
+    let database = account.join("store/conversations/session.db");
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    fs::remove_file(full).unwrap();
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch("create table trajectory_meta (trajectory_id text);
+        insert into trajectory_meta values ('internal-id');
+        create table steps (idx integer primary key, step_type integer, status integer, step_payload blob);").unwrap();
+    db.execute(
+        "insert into steps values (0,14,3,?1)",
+        [b"\x9a\x01\x0a\x12\x08database".as_slice()],
+    )
+    .unwrap();
+    drop(db);
+    ingest_all(&paths, &open_search_index(&paths), &options, &lease).unwrap();
+    assert_eq!(indexed_texts(&paths), ["database"]);
+    fs::rename(&account, &moved).unwrap();
+    write(&native, "restored");
+    ingest_all(&paths, &open_search_index(&paths), &options, &lease).unwrap();
+    assert_eq!(indexed_texts(&paths), ["restored"]);
 }
 
 #[test]

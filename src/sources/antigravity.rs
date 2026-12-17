@@ -1,8 +1,10 @@
 //! Antigravity conversation discovery and indexing.
 //!
-//! Antigravity keeps two human-readable projections alongside the encrypted
-//! `.pb` trajectories, neither of which needs decryption:
+//! Antigravity keeps human-readable projections alongside the encrypted
+//! `.pb` trajectories. None needs decryption:
 //!
+//! * `brain/*/.system_generated/logs/transcript_full.jsonl` and
+//!   `transcript.jsonl` — structured transcripts from CLI and ACP profiles.
 //! * `conversations/<uuid>.db` — per-conversation SQLite stores (default
 //!   `~/.gemini/antigravity-ide`). The `steps` table orders the plaintext
 //!   twin of the encrypted trajectory by `idx`; each `step_payload` is a
@@ -23,6 +25,7 @@
 //! pairs it with atomic delete-first re-parses.
 
 use super::{IndexParseOutput, IndexParseState, ParseDiagnostics, ParserVersions, SourceFile};
+use crate::config::{AntigravityPath, glob_directories, path_has_glob, unique_roots};
 use crate::types::{MessageOrigin, Record, RecordLinks, SourceKind};
 use crate::usage::UsageEvent;
 use anyhow::{Context, Result};
@@ -44,7 +47,12 @@ pub const VERSIONS: ParserVersions = ParserVersions {
 const TOOL_STEP_TYPES: &[u64] = &[5, 7, 8, 9, 17, 21, 101, 132];
 
 /// Profiles searched for `conversations/` stores and `brain/` overview/transcript logs.
-const PROFILES: &[&str] = &["antigravity-cli", "antigravity-ide", "antigravity"];
+const PROFILES: &[&str] = &[
+    "antigravity-cli",
+    "antigravity-ide",
+    "antigravity",
+    "antigravity-acp",
+];
 
 fn is_wal_or_shm(name: &str) -> bool {
     name.ends_with("-wal.db") || name.ends_with("-shm.db") || name.ends_with(".tmp")
@@ -52,17 +60,35 @@ fn is_wal_or_shm(name: &str) -> bool {
 
 pub fn matches_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
-    let in_gemini = normalized.contains(".gemini/") || normalized.contains("antigravity");
-    if !in_gemini {
+    // Compatibility inference for legacy rows without an explicit source.
+    // A directory called conversations alone is not specific to Antigravity.
+    if !normalized.contains(".gemini/") && !normalized.contains("antigravity") {
         return false;
     }
-    if normalized.ends_with(".db") || normalized.ends_with(".pb") {
-        return normalized.contains("conversations/") && !is_wal_or_shm(&normalized);
+    let path = Path::new(&normalized);
+    source_profile(path).is_some()
+        || (path.extension().is_some_and(|ext| ext == "pb")
+            && path.parent().is_some_and(|p| p.ends_with("conversations")))
+}
+
+/// Recover the profile from a supported projection, even if it has since moved.
+pub(crate) fn source_profile(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    if is_db_path(path) && parent.ends_with("conversations") {
+        return parent.parent();
     }
-    (normalized.ends_with("overview.txt")
-        || normalized.ends_with("transcript.jsonl")
-        || normalized.ends_with("transcript_full.jsonl"))
-        && normalized.contains(".system_generated/logs/")
+    if (is_transcript_path(path) || is_overview_path(path))
+        && parent.ends_with(".system_generated/logs")
+        && let Some(brain) = parent.ancestors().nth(3)
+        && brain.ends_with("brain")
+    {
+        return brain.parent();
+    }
+    None
+}
+
+pub(crate) fn is_source_file_in_profile(profile: &Path, path: &Path) -> bool {
+    source_profile(path) == Some(profile)
 }
 
 /// Root of all Antigravity profiles: `~/.gemini` by default.
@@ -76,6 +102,47 @@ pub fn sessions_root() -> PathBuf {
 pub(crate) fn profile_roots() -> Vec<PathBuf> {
     let base = sessions_root();
     PROFILES.iter().map(|profile| base.join(profile)).collect()
+}
+
+/// Watch the literal prefix so a new directory can match an existing glob.
+pub(crate) fn watch_roots(paths: Option<&[AntigravityPath]>) -> Vec<PathBuf> {
+    match paths {
+        None => vec![sessions_root()],
+        Some(entries) => unique_roots(entries.iter().map(AntigravityPath::watch_root).collect()),
+    }
+}
+
+/// Each configured directory can itself hold a store or contain named profiles.
+/// Keep configuration order for ties between equally complete projections.
+pub(crate) fn profile_roots_for(paths: Option<&[AntigravityPath]>) -> Vec<PathBuf> {
+    let Some(entries) = paths else {
+        return profile_roots();
+    };
+    let mut roots = Vec::new();
+    for entry in entries {
+        let pattern = entry.pattern();
+        let glob = path_has_glob(&pattern);
+        for dir in glob_directories(&pattern) {
+            // A literal suffix after the last wildcard may not exist yet.
+            if glob && !dir.is_dir() {
+                continue;
+            }
+            roots.push(dir.clone());
+            roots.extend(
+                PROFILES
+                    .iter()
+                    .map(|profile| dir.join(profile))
+                    .filter(|p| p.is_dir()),
+            );
+        }
+    }
+    unique_roots(roots)
+}
+
+pub(crate) fn is_named_profile(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| PROFILES.contains(&s))
 }
 
 pub(crate) fn is_db_path(path: &Path) -> bool {
@@ -148,8 +215,7 @@ pub(crate) fn projection_session_id(path: &Path) -> Option<String> {
 }
 
 /// All supported locations in canonical preference order, including absent files.
-pub(crate) fn projection_paths(session_id: &str) -> Vec<PathBuf> {
-    let base = sessions_root();
+pub(crate) fn projection_paths(session_id: &str, profiles: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for name in [
         "transcript_full.jsonl",
@@ -157,8 +223,7 @@ pub(crate) fn projection_paths(session_id: &str) -> Vec<PathBuf> {
         "database",
         "overview.txt",
     ] {
-        for profile in PROFILES {
-            let root = base.join(profile);
+        for root in profiles {
             paths.push(if name == "database" {
                 root.join("conversations").join(format!("{session_id}.db"))
             } else {
@@ -173,10 +238,12 @@ pub(crate) fn projection_paths(session_id: &str) -> Vec<PathBuf> {
 }
 
 pub fn discover() -> Vec<SourceFile> {
-    let base = sessions_root();
+    discover_in(&profile_roots())
+}
+
+pub(crate) fn discover_in(profiles: &[PathBuf]) -> Vec<SourceFile> {
     let mut sessions = std::collections::HashSet::new();
-    for profile in PROFILES {
-        let root = base.join(profile);
+    for root in profiles {
         if let Ok(entries) = std::fs::read_dir(root.join("conversations")) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -202,7 +269,7 @@ pub fn discover() -> Vec<SourceFile> {
         }
     }
     let by_session = sessions.into_iter().filter_map(|key| {
-        projection_paths(&key)
+        projection_paths(&key, profiles)
             .into_iter()
             .find(|path| path.is_file())
             .map(|path| SourceFile {
@@ -1679,6 +1746,7 @@ mod tests {
             "/Users/x/.gemini/antigravity-ide/conversations/abc.db-wal"
         ));
         assert!(!matches_path("/Users/x/.claude/projects/abc.jsonl"));
+        assert!(!matches_path("/Users/x/unrelated/conversations/abc.db"));
     }
 
     #[test]
@@ -1867,6 +1935,45 @@ mod tests {
                 crate::retrieval::canonical_record_id(&original)
             );
         }
+    }
+
+    #[test]
+    fn antigravity_acp_and_configured_profiles_are_discovered_in_order() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _env = EnvVarGuard::set_os(&[("ANTIGRAVITY_HOME", Some(temp.path().as_os_str()))]);
+        let write = |profile: &str| {
+            let path = temp
+                .path()
+                .join(profile)
+                .join("brain/s/.system_generated/logs/transcript.jsonl");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "{}").unwrap();
+            path
+        };
+        let native = write("antigravity-acp");
+        assert_eq!(discover()[0].path, native);
+        let entries = ["hosts/*/store", "hosts/a/store", "."].map(|name| AntigravityPath {
+            path: temp.path().join(name).to_string_lossy().into_owned(),
+            resume: true,
+        });
+        let profiles = || profile_roots_for(Some(&entries));
+        assert_eq!(discover_in(&profiles())[0].path, native);
+        write("hosts/b/store");
+        let first = write("hosts/a/store");
+        write("hosts/a/unrelated");
+        let roots = profiles();
+        assert_eq!(
+            roots
+                .iter()
+                .filter(|p| p.ends_with("hosts/a/store"))
+                .count(),
+            1
+        );
+        let files = discover_in(&roots);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, first);
+        assert!(discover_in(&profile_roots_for(Some(&[]))).is_empty());
     }
 
     #[test]

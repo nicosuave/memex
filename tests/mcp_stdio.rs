@@ -410,24 +410,7 @@ fn search_reuses_cli_fusion_projection_and_observes_new_generations() {
     let indexed = Command::new(env!("CARGO_BIN_EXE_memex"))
         .args(["--no-update-check", "index", "--source"])
         .arg(root.path().join("source"))
-        .args([
-            "--no-codex",
-            "--no-opencode",
-            "--no-cursor",
-            "--no-pi",
-            "--no-omp",
-            "--no-openclaw",
-            "--no-copilot",
-            "--no-grok",
-            "--no-jcode",
-            "--no-muse",
-            "--no-kiro",
-            "--no-kilocode",
-            "--no-kimi",
-            "--no-goose",
-            "--no-embeddings",
-            "--root",
-        ])
+        .args(["--only-source", "claude", "--no-embeddings", "--root"])
         .arg(root.path())
         .output()
         .unwrap();
@@ -516,6 +499,90 @@ fn permission_reviews_are_opt_in_in_cli_and_mcp_discovery() {
         }
     }
     client.stop();
+}
+
+#[test]
+fn antigravity_profile_controls_resume_in_cli_and_mcp() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(
+        root.join("config.toml"),
+        format!(
+            r#"auto_index_on_search = false
+antigravity_resume_cmd = "echo {{session_id}}"
+[[antigravity_paths]]
+path = '{}'
+[[antigravity_paths]]
+path = '{}'
+resume = false
+"#,
+            root.join("native").display(),
+            root.join("accounts/*/store").display(),
+        ),
+    )
+    .unwrap();
+    for (profile, session) in [
+        ("native/antigravity-acp", "direct"),
+        ("accounts/work/store", "hosted"),
+    ] {
+        let logs = root
+            .join(profile)
+            .join(format!("brain/{session}/.system_generated/logs"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript.jsonl"),
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-09-15T23:44:54Z","content":"find the leak"}"#,
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_memex"))
+            .env_remove("HERDR_ENV")
+            .arg("--no-update-check")
+            .args(args)
+            .arg("--root")
+            .arg(root)
+            .output()
+            .unwrap()
+    };
+    let indexed = run(&["index", "--only-source", "antigravity", "--no-embeddings"]);
+    assert!(
+        indexed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&indexed.stderr)
+    );
+    let cli = run(&["sessions", "--source", "antigravity", "--json-array"]);
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let mut client = Client::start(root);
+    let mcp = client.call("sessions", json!({"source":"antigravity"}));
+    client.stop();
+    let cli: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    for rows in [&cli, &mcp["results"]] {
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let direct = rows
+            .iter()
+            .find(|row| row["session_id"] == "direct")
+            .unwrap();
+        assert_eq!(direct["resume_cmd"], "echo direct");
+        assert_eq!(
+            direct["resume_cwd"],
+            memex::sources::common::home().to_string_lossy().as_ref()
+        );
+        let hosted = rows
+            .iter()
+            .find(|row| row["session_id"] == "hosted")
+            .unwrap();
+        assert!(hosted.get("resume_cmd").is_none());
+        assert!(hosted.get("resume_cwd").is_none());
+    }
+    let blocked = run(&["herdr", "resume", "hosted"]);
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("no resumable session"));
 }
 
 #[test]

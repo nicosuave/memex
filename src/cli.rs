@@ -180,7 +180,7 @@ struct IndexArgs {
     /// Skip indexing Muse sessions
     #[arg(long = "no-muse", default_value_t = false, hide = true)]
     no_muse: bool,
-    /// Index Antigravity conversations from ~/.gemini [default: true]
+    /// Index Antigravity conversations from configured profiles [default: true]
     #[arg(long, default_value_t = true, hide = true)]
     antigravity: bool,
     /// Skip indexing Antigravity conversations
@@ -2191,8 +2191,8 @@ pub fn run() -> Result<()> {
             run_analytics_backfill(root)?;
         }
         Commands::SourceAudit { source } => {
-            let claude_sources = UserConfig::load(&Paths::new(None)?)?.claude_sources();
-            let audits = crate::sources::audit::audit_installed_sources(source, &claude_sources)?;
+            let config = UserConfig::load(&Paths::new(None)?)?;
+            let audits = crate::sources::audit::audit_installed_sources(source, &config)?;
             println!("{}", serde_json::to_string_pretty(&audits)?);
         }
         Commands::Skill { command } => {
@@ -3015,6 +3015,7 @@ fn build_ingest_options(index: &IndexArgs, config: &UserConfig) -> Result<Ingest
         include_jcode: index.source_enabled(IndexSource::Jcode),
         include_muse: index.source_enabled(IndexSource::Muse),
         include_antigravity: index.source_enabled(IndexSource::Antigravity),
+        antigravity_paths: config.antigravity_paths.clone(),
         include_bob: index.source_enabled(IndexSource::Bob),
         include_zcode: index.source_enabled(IndexSource::Zcode),
         include_kilocode: index.source_enabled(IndexSource::Kilocode),
@@ -5883,13 +5884,16 @@ fn source_dir_of(source_path: &str) -> String {
 pub(crate) fn session_resume_command(
     config: &UserConfig,
     row: &crate::analytics::SessionDetailRow,
-    claude_sources: &[PathBuf],
+    roots: &crate::resume::ResumeRoots,
 ) -> Option<(String, String)> {
+    if !crate::resume::resume_enabled(config, row.source, &row.source_path) {
+        return None;
+    }
     let template = crate::resume::resume_template(config, row.source, false)?;
     let source_dir = source_dir_of(&row.source_path);
     // Transcript stores are never workspaces: falling back into one makes the
     // resumed CLI ask the user to trust an agent's internal state directory.
-    let cwd = crate::resume::resume_cwd(row.cwd.as_deref(), &source_dir, claude_sources);
+    let cwd = crate::resume::resume_cwd(row.cwd.as_deref(), &source_dir, &roots.stores);
     let command = crate::resume::expand_resume_template(
         &template,
         &crate::resume::ResumeSession {
@@ -5902,7 +5906,7 @@ pub(crate) fn session_resume_command(
             claude_config_dir: crate::resume::claude_config_dir(
                 row.source,
                 &row.source_path,
-                claude_sources,
+                &roots.claude,
             ),
         },
         &cwd,
@@ -6004,7 +6008,7 @@ pub(crate) fn collect_sessions(
 ) -> Result<Vec<Value>> {
     let paths = Paths::new(root)?;
     let config = UserConfig::load(&paths)?;
-    let claude_sources = config.claude_sources();
+    let roots = crate::resume::ResumeRoots::new(&config);
     let store = open_analytics_read_only(&paths)?.with_tags(normalize_tags(&tags)?);
     let since_ms = parse_ts_millis(since)?;
     let cwd_filter = canonical_cwd_filter(cwd);
@@ -6035,9 +6039,7 @@ pub(crate) fn collect_sessions(
             Value::String(format_ts(row.started_at)),
         );
         object.insert("last_at".into(), Value::String(format_ts(row.last_at)));
-        if let Some((resume_cmd, resume_cwd)) =
-            session_resume_command(&config, row, &claude_sources)
-        {
+        if let Some((resume_cmd, resume_cwd)) = session_resume_command(&config, row, &roots) {
             object.insert("resume_cmd".into(), Value::String(resume_cmd));
             object.insert("resume_cwd".into(), Value::String(resume_cwd));
         }
@@ -6186,7 +6188,7 @@ fn resume_target(
     strict_cwd: bool,
     source: Option<SourceFilter>,
 ) -> Result<ResumeTarget> {
-    let claude_sources = config.claude_sources();
+    let roots = crate::resume::ResumeRoots::new(config);
     // Resuming needs the session's identity and directory, never its title.
     let store = open_analytics_read_only(paths)?.without_titles();
     let cwd_filter = canonical_cwd_filter(cwd);
@@ -6220,7 +6222,7 @@ fn resume_target(
 
     rows.into_iter()
         .find_map(|row| {
-            let (command, cwd) = session_resume_command(config, &row, &claude_sources)?;
+            let (command, cwd) = session_resume_command(config, &row, &roots)?;
             Some(ResumeTarget { row, command, cwd })
         })
         .ok_or_else(|| anyhow!("no resumable session found"))
