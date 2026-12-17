@@ -275,6 +275,28 @@ impl SharedDirectory {
         Self::open(root, destination, false)?.ok_or_else(|| anyhow!("missing staging manifest"))
     }
 
+    /// The ingest lease pins CURRENT through publication. A matching filename
+    /// alone is insufficient: independent generations can create the same
+    /// deletion filename with different contents.
+    pub(super) fn inherit_compaction_files(
+        &self,
+        current: &Path,
+        inputs: &[&tantivy::SegmentMeta],
+    ) -> Result<bool> {
+        let Some(latest) = Manifest::read(current)? else {
+            return Ok(false);
+        };
+        let mut view = self.view.write().unwrap();
+        for file in inputs.iter().flat_map(|s| s.list_files()) {
+            let name = checked_name(&file)?;
+            if view.manifest.files.get(name) != latest.files.get(name) {
+                return Ok(false);
+            }
+        }
+        view.manifest = latest;
+        Ok(true)
+    }
+
     pub fn prepare_publication(
         &self,
         root: &Path,

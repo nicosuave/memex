@@ -18,6 +18,12 @@ index/
 
 `.segments.json` is versioned and maps logical Tantivy filenames to their creating generation. Owner IDs namespace files so independent staging branches cannot collide when they generate the same logical deletion filename. References never form chains.
 
+## Background compaction
+
+Incremental indexing appends segments. Background compaction excludes the three largest by live document count and every segment containing at least 5% of live documents. Once more than eight candidates remain, it looks for at least four whose sizes fall within a factor of two. It merges the group with the most segments, preferring smaller files on ties. This keeps small updates from repeatedly rewriting a much larger previous merge.
+
+The merge runs outside the ingest lease. Before publication, the compactor takes the lease again and checks the inputs against the latest generation. If a refresh only appended segments or changed other segments, the compactor keeps those changes and publishes the completed merge. If a merge input changed, it discards the stale output and marks compaction for retry.
+
 ## Publication
 
 A writable directory reads inherited files from the shared store and writes new files locally. Deleting an inherited logical file does not delete its shared physical file. Published views reject writes.
