@@ -166,10 +166,14 @@ pub fn db_paths() -> Vec<PathBuf> {
     db_paths_for(&roots())
 }
 
-fn db_paths_for(roots: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn database_path(root: &Path) -> PathBuf {
+    root.join("cli/db/db.sqlite")
+}
+
+pub(crate) fn db_paths_for(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = roots
         .iter()
-        .map(|root| root.join("cli").join("db").join("db.sqlite"))
+        .map(|root| database_path(root))
         .filter(|path| path.is_file())
         .collect();
     paths.sort();

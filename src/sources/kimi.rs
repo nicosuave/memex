@@ -26,7 +26,8 @@ use walkdir::WalkDir;
 pub const VERSIONS: ParserVersions = ParserVersions {
     identity: 1,
     index: 1,
-    usage: 1,
+    // Track project attribution in current and legacy session metadata.
+    usage: 2,
 };
 
 const WIRE_FILE: &str = "wire.jsonl";
@@ -53,11 +54,15 @@ pub fn matches_path(path: &str) -> bool {
 }
 
 pub fn discover() -> Vec<SourceFile> {
-    discover_from_root(&sessions_root())
+    discover_in(&[sessions_root()])
+}
+
+pub(crate) fn discover_in(roots: &[PathBuf]) -> Vec<SourceFile> {
+    super::common::discover_in_roots(roots, discover_from_root)
 }
 
 fn discover_from_root(root: &Path) -> Vec<SourceFile> {
-    let mut files = WalkDir::new(root)
+    WalkDir::new(root)
         .min_depth(5)
         .max_depth(5)
         .into_iter()
@@ -71,9 +76,7 @@ fn discover_from_root(root: &Path) -> Vec<SourceFile> {
             source: SourceKind::Kimi,
             path: entry.into_path(),
         })
-        .collect::<Vec<_>>();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    files
+        .collect()
 }
 
 pub fn usage_files() -> Vec<PathBuf> {
@@ -951,9 +954,14 @@ pub(crate) fn parse_index_records(
 
 /// One `usage.record` per model request, including the compaction requests journaled
 /// with a `session` scope. Subagent journals count as sidechains of their session.
-pub(crate) fn parse_usage_file(path: &Path) -> Result<Vec<UsageEvent>> {
+pub(crate) fn parse_usage_file(path: &Path) -> Result<super::UsageParseOutput> {
     let file = File::open(path)?;
     let mmap = super::common::map_sequential(&file)?;
+    let session_dir = layout(path).session_dir;
+    let deps = METADATA_FILES
+        .iter()
+        .map(|name| super::UsageDependency::from_path_or_absent(&session_dir.join(name)))
+        .collect();
     let identity = identity(path);
     let source_path: Arc<str> = Arc::from(path.to_string_lossy());
     let inherited = inherited_prefix_end(&mmap);
@@ -1028,7 +1036,11 @@ pub(crate) fn parse_usage_file(path: &Path) -> Result<Vec<UsageEvent>> {
             source_order: order,
         });
     }
-    Ok(events)
+    Ok(super::UsageParseOutput {
+        events,
+        cacheable: true,
+        deps,
+    })
 }
 
 #[cfg(test)]
@@ -1103,7 +1115,7 @@ mod tests {
             fs::write(dir.join(relative), "").unwrap();
         }
         fs::write(temp.path().join(".index-cache/scan.json"), "{}").unwrap();
-        let paths = discover_from_root(temp.path())
+        let paths = discover_in(&[temp.path().to_path_buf()])
             .into_iter()
             .map(|file| {
                 assert_eq!(file.source, SourceKind::Kimi);
@@ -1356,7 +1368,7 @@ mod tests {
             assert_eq!(record.links.thread_source.as_deref(), Some("subagent"));
             assert_eq!(record.project, "repo");
         }
-        let events = parse_usage_file(&path).unwrap();
+        let events = parse_usage_file(&path).unwrap().events;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].session_id.as_deref(), Some("session_a:agent-0"));
         assert!(events[0].sidechain);
@@ -1516,7 +1528,7 @@ mod tests {
             records[0].links.parent_session_id.as_deref(),
             Some("session_a")
         );
-        let events = parse_usage_file(&path).unwrap();
+        let events = parse_usage_file(&path).unwrap().events;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].tokens.output, 7);
         assert_eq!(events[0].source_record_id.as_deref(), Some("line:8"));
@@ -1527,7 +1539,7 @@ mod tests {
             inherited.clone() + r#"{"type":"forked","agentId":"main","time":6}"#,
         )
         .unwrap();
-        assert_eq!(parse_usage_file(&path).unwrap().len(), 1);
+        assert_eq!(parse_usage_file(&path).unwrap().events.len(), 1);
         assert_eq!(inherited_prefix_end(&fs::read(&path).unwrap()), 0);
     }
 
@@ -1874,7 +1886,7 @@ mod tests {
                 + "{torn",
         )
         .unwrap();
-        let events = parse_usage_file(&path).unwrap();
+        let events = parse_usage_file(&path).unwrap().events;
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].source, "kimi");
         assert_eq!(events[0].source_record_id.as_deref(), Some("line:1"));

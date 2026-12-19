@@ -27,8 +27,13 @@ pub(super) fn discover_transcripts(
     selected: Option<&[crate::sources::SourceFile]>,
     mut walk: Option<&mut directories::StampedWalk>,
 ) -> Result<TranscriptDiscovery> {
+    use crate::sources;
+
     let full_scan = selected.is_none();
     let mut files = selected.unwrap_or_default().to_vec();
+    let roots = options
+        .extra_paths
+        .resolver(options.include_pi && options.include_omp);
     // Browser acquisition is explicit; normal indexing only reads durable snapshots.
     if full_scan {
         files.extend(crate::browser_history::discover(
@@ -39,7 +44,7 @@ pub(super) fn discover_transcripts(
     }
     for root in options.claude_sources.iter().filter(|_| full_scan) {
         if root.exists() {
-            files.extend(crate::sources::claude::discover(
+            files.extend(sources::claude::discover(
                 root,
                 options.include_agents,
                 walk.as_deref_mut(),
@@ -49,45 +54,53 @@ pub(super) fn discover_transcripts(
     // Compressed rollouts whose plain original is still on disk and owns the session.
     let mut shadowed_rollouts = Vec::new();
     if options.include_codex && full_scan {
+        let homes = roots(SourceKind::Codex);
         let (rollouts, shadowed) =
-            crate::sources::codex::discover_rollouts_with_shadowed(walk.as_deref_mut());
+            sources::codex::discover_rollouts_with_shadowed(&homes, walk.as_deref_mut());
         files.extend(rollouts);
         shadowed_rollouts = shadowed;
         files.extend(
-            crate::sources::codex::history_paths()
+            sources::codex::history_paths(&homes)
                 .into_iter()
-                .map(|path| crate::sources::SourceFile {
+                .map(|path| sources::SourceFile {
                     source: SourceKind::Codex,
                     path,
                 }),
         );
     }
     if options.include_cursor && full_scan {
-        files.extend(crate::sources::cursor::discover_transcripts());
+        files.extend(sources::cursor::discover_in(&roots(SourceKind::Cursor)));
     }
     if options.include_pi && full_scan {
-        files.extend(crate::sources::pi::discover(walk.as_deref_mut()));
+        files.extend(sources::pi::discover(
+            &roots(SourceKind::Pi),
+            walk.as_deref_mut(),
+        ));
     }
     if options.include_omp && full_scan {
-        files.extend(crate::sources::omp::discover(walk.as_deref_mut()));
+        files.extend(sources::omp::discover_in(
+            &roots(SourceKind::Omp),
+            walk.as_deref_mut(),
+        ));
     }
     if options.include_openclaw && full_scan {
-        files.extend(crate::sources::openclaw::discover());
+        files.extend(sources::openclaw::discover_in(&roots(SourceKind::OpenClaw)));
     }
     if options.include_copilot && full_scan {
-        files.extend(crate::sources::copilot::discover_sessions());
+        files.extend(sources::copilot::discover_in(&roots(SourceKind::Copilot)));
     }
     if options.include_grok && full_scan {
-        files.extend(crate::sources::grok::discover_sessions());
+        files.extend(sources::grok::discover_in(&roots(SourceKind::Grok)));
     }
     if options.include_hermes && full_scan {
-        files.extend(crate::sources::hermes::discover());
+        let profiles = roots(SourceKind::Hermes);
+        files.extend(sources::hermes::discover_from_roots(&profiles));
     }
     if options.include_jcode && full_scan {
-        files.extend(crate::sources::jcode::discover());
+        files.extend(sources::jcode::discover_in(&roots(SourceKind::Jcode)));
     }
     if options.include_muse && full_scan {
-        files.extend(crate::sources::muse::discover(walk));
+        files.extend(sources::muse::discover_in(&roots(SourceKind::Muse), walk));
     }
     let antigravity_profiles = if options.include_antigravity {
         antigravity::profile_roots_for(options.antigravity_paths.as_deref())
@@ -98,24 +111,22 @@ pub(super) fn discover_transcripts(
         files.extend(antigravity::discover_in(&antigravity_profiles));
     }
     if options.include_kiro && full_scan {
-        files.extend(crate::sources::kiro::discover());
+        files.extend(sources::kiro::discover_in(&roots(SourceKind::Kiro)));
     }
     if options.include_kimi && full_scan {
-        files.extend(crate::sources::kimi::discover());
+        files.extend(sources::kimi::discover_in(&roots(SourceKind::Kimi)));
     }
 
     // A hint can name a compressed rollout while Codex is still writing it beside the plain
     // original, which keeps ownership until it is removed.
     if !full_scan {
         for file in &mut files {
-            if file.source != SourceKind::Codex
-                || crate::sources::codex::is_history_path(&file.path)
-            {
+            if file.source != SourceKind::Codex || sources::codex::is_history_path(&file.path) {
                 continue;
             }
-            file.path = crate::sources::codex::preferred_rollout(std::mem::take(&mut file.path));
-            let compressed = crate::sources::codex::compressed_rollout(&file.path);
-            if !crate::sources::codex::is_compressed_rollout(&file.path) && compressed.is_file() {
+            file.path = sources::codex::preferred_rollout(std::mem::take(&mut file.path));
+            let compressed = sources::codex::compressed_rollout(&file.path);
+            if !sources::codex::is_compressed_rollout(&file.path) && compressed.is_file() {
                 shadowed_rollouts.push(compressed);
             }
         }
@@ -380,22 +391,35 @@ fn discovery_fingerprint(options: &IngestOptions) -> String {
     for root in &options.claude_sources {
         feed(root.as_os_str().as_encoded_bytes());
     }
-    for root in crate::sources::codex::rollout_roots() {
-        feed(root.as_os_str().as_encoded_bytes());
+    // Only these sources reuse directory listings. Preserve existing stamps without
+    // extra paths and distinguish source boundaries when configured.
+    let resolve = options
+        .extra_paths
+        .resolver(options.include_pi && options.include_omp);
+    for (source, enabled) in [
+        (SourceKind::Codex, options.include_codex),
+        (SourceKind::Pi, options.include_pi),
+        (SourceKind::Omp, options.include_omp),
+        (SourceKind::Muse, options.include_muse),
+    ] {
+        let configured = !options.extra_paths.patterns(source).is_empty();
+        if configured && !enabled {
+            continue;
+        }
+        let roots = resolve(source);
+        let directories = if source == SourceKind::Codex {
+            crate::sources::codex::rollout_roots(&roots)
+        } else {
+            roots
+        };
+        if configured {
+            feed(source.label().as_bytes());
+            feed(&(directories.len() as u64).to_le_bytes());
+        }
+        for root in directories {
+            feed(root.as_os_str().as_encoded_bytes());
+        }
     }
-    feed(
-        crate::sources::pi::sessions_root()
-            .as_os_str()
-            .as_encoded_bytes(),
-    );
-    for root in crate::sources::omp::session_roots() {
-        feed(root.as_os_str().as_encoded_bytes());
-    }
-    feed(
-        crate::sources::muse::sessions_root()
-            .as_os_str()
-            .as_encoded_bytes(),
-    );
     for flag in [
         options.include_agents,
         options.include_codex,
@@ -422,11 +446,7 @@ pub(crate) fn start_journal_replay(
     paths: &Paths,
     options: &IngestOptions,
 ) -> journal::ReplayHandle {
-    let roots = crate::watch::watch_roots(options)
-        .into_iter()
-        .filter(|root| root.exists())
-        .collect::<Vec<_>>();
-    let fingerprint = journal_fingerprint(options, &roots);
+    let (roots, fingerprint) = journal_targets(options);
     let state_path = paths.state.join("ingest.json");
     journal::ReplayHandle::spawn(roots, fingerprint, move |fingerprint| {
         CheckpointReader::open(&state_path)
@@ -469,7 +489,9 @@ fn journal_hints(
             // its first WAL-only commits still need a look on every journal refresh.
             if options.include_bob {
                 paths.extend(
-                    crate::sources::bob::database_paths()
+                    options
+                        .extra_paths
+                        .roots(SourceKind::Bob)
                         .into_iter()
                         .filter(|database| database.is_file()),
                 );
@@ -477,27 +499,21 @@ fn journal_hints(
             // The zcode store is in the same position: WAL-only commits leave no
             // checkpoint to sweep from until the first full index sees it.
             if options.include_zcode {
-                paths.extend(
-                    crate::sources::zcode::db_paths()
-                        .into_iter()
-                        .filter(|database| database.is_file()),
-                );
+                paths.extend(crate::sources::zcode::db_paths_for(
+                    &options.extra_paths.roots(SourceKind::Zcode),
+                ));
             }
             // KiloCode writes the same way: WAL-only commits leave no checkpoint
             // to sweep from until the first full index sees the store.
             if options.include_kilocode {
-                paths.extend(
-                    crate::sources::kilocode::db_paths()
-                        .into_iter()
-                        .filter(|database| database.is_file()),
-                );
+                paths.extend(crate::sources::kilocode::db_paths_for(
+                    &options.extra_paths.roots(SourceKind::Kilocode),
+                ));
             }
             if options.include_goose {
-                paths.extend(
-                    crate::sources::goose::db_paths()
-                        .into_iter()
-                        .filter(|database| database.is_file()),
-                );
+                paths.extend(crate::sources::goose::db_paths_for(
+                    &options.extra_paths.roots(SourceKind::Goose),
+                ));
             }
             crate::profiling::count!("journal.hints", paths.len());
             Some(paths)
@@ -510,13 +526,20 @@ fn journal_hints(
     Ok((cursor, hints))
 }
 
-/// A cursor is only meaningful for the roots that existed when it was captured: a root that
-/// appears later was never watched and needs a walk.
-fn journal_fingerprint(options: &IngestOptions, roots: &[PathBuf]) -> String {
+/// FSEvents needs canonical directories, but checkpoints use the configured spelling.
+/// A new root or a symlink retargeted to an existing archive must invalidate the cursor.
+fn journal_targets(options: &IngestOptions) -> (Vec<PathBuf>, String) {
     let mut hash = Sha256::new();
-    hash.update(b"memex-journal-v1");
+    hash.update(b"memex-journal-v2");
     hash.update(discovery_fingerprint(options).as_bytes());
     // Different globs and changes in profile priority can share the same watch parent.
+    for source in options.enabled_session_sources() {
+        for pattern in options.extra_paths.patterns(source) {
+            hash.update(source.label().as_bytes());
+            hash.update((pattern.len() as u64).to_le_bytes());
+            hash.update(pattern.as_bytes());
+        }
+    }
     if options.include_antigravity {
         hash.update(b"antigravity-profiles");
         for profile in antigravity::profile_roots_for(options.antigravity_paths.as_deref()) {
@@ -525,12 +548,19 @@ fn journal_fingerprint(options: &IngestOptions, roots: &[PathBuf]) -> String {
             hash.update(bytes);
         }
     }
-    for root in roots.iter().filter(|root| root.exists()) {
-        let bytes = root.as_os_str().as_encoded_bytes();
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(bytes);
+    let mut targets = Vec::new();
+    for root in crate::watch::watch_roots(options) {
+        let Ok(target) = root.canonicalize() else {
+            continue;
+        };
+        for path in [&root, &target] {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+        targets.push(target);
     }
-    format!("{:x}", hash.finalize())
+    (targets, format!("{:x}", hash.finalize()))
 }
 
 pub(super) fn modified_ns(metadata: &std::fs::Metadata) -> Option<i64> {
@@ -866,6 +896,7 @@ pub(super) fn is_not_found(error: &anyhow::Error) -> bool {
 }
 
 pub(super) struct OpenCodeDiscovery {
+    pub session_links: HashMap<PathBuf, crate::sources::opencode::SessionLinks>,
     pub ready_databases: Vec<PreparedOpencodeDatabase>,
     pub ready_owned_sessions: HashMap<String, HashSet<String>>,
     pub diagnostics: crate::sources::ParseDiagnostics,
@@ -920,7 +951,7 @@ pub(super) fn discover_bob(
             .iter()
             .map(|file| file.path.clone())
             .collect::<Vec<_>>(),
-        None => crate::sources::bob::database_paths(),
+        None => options.extra_paths.roots(SourceKind::Bob),
     };
     if databases.is_empty() {
         return Ok(result);
@@ -1083,9 +1114,11 @@ pub(super) fn discover_zcode(
     }
     let databases = match selected {
         Some(files) => files.iter().map(|file| file.path.clone()).collect(),
-        None => crate::sources::zcode::roots()
+        None => options
+            .extra_paths
+            .roots(SourceKind::Zcode)
             .into_iter()
-            .map(|root| root.join("cli/db/db.sqlite"))
+            .map(|root| crate::sources::zcode::database_path(&root))
             .collect::<Vec<_>>(),
     };
     let parser_version = options.index_state_version(SourceKind::Zcode);
@@ -1247,9 +1280,11 @@ pub(super) fn discover_kilocode(
     }
     let databases = match selected {
         Some(files) => files.iter().map(|file| file.path.clone()).collect(),
-        None => crate::sources::kilocode::roots()
+        None => options
+            .extra_paths
+            .roots(SourceKind::Kilocode)
             .into_iter()
-            .map(|root| root.join("kilo.db"))
+            .map(|root| crate::sources::kilocode::database_path(&root))
             .collect::<Vec<_>>(),
     };
     let parser_version = options.index_state_version(SourceKind::Kilocode);
@@ -1394,9 +1429,11 @@ pub(super) fn discover_goose(
     }
     let databases = match selected {
         Some(files) => files.iter().map(|file| file.path.clone()).collect(),
-        None => crate::sources::goose::roots()
+        None => options
+            .extra_paths
+            .roots(SourceKind::Goose)
             .into_iter()
-            .map(|root| root.join("sessions.db"))
+            .map(|root| crate::sources::goose::database_path(&root))
             .collect::<Vec<_>>(),
     };
     let parser_version = options.index_state_version(SourceKind::Goose);
@@ -1534,14 +1571,20 @@ pub(super) fn discover_opencode(
     let mut opencode_database_paths_to_delete: Vec<String> = Vec::new();
     let mut opencode_database_outcomes: HashMap<String, OpencodeDatabaseOutcome> = HashMap::new();
     let mut opencode_legacy_paths_to_delete: Vec<String> = Vec::new();
+    let mut session_links = HashMap::new();
     let opencode_state_version = options
         .redaction
         .fold_version(crate::sources::opencode::DATABASE_STATE_VERSION);
     if options.include_opencode && selected.is_none_or(|databases| !databases.is_empty()) {
+        let roots = if full_scan {
+            options.extra_paths.roots(SourceKind::Opencode)
+        } else {
+            Vec::new()
+        };
         let database_files = if let Some(databases) = selected {
             databases.to_vec()
         } else {
-            crate::sources::opencode::discover_databases()?
+            crate::sources::opencode::discover_databases_from_roots(&roots)?
         };
         let mut planned_databases = Vec::new();
         for source_file in database_files {
@@ -1652,7 +1695,22 @@ pub(super) fn discover_opencode(
                 }
             }
         }
-        opencode_ready_databases.sort_by(|left, right| left.path.cmp(&right.path));
+        // The first ready database claims a duplicate session. Follow the
+        // same root order as usage (live stores before extra archives), keeping
+        // the path order from planning for databases in the same directory.
+        if roots.len() > 1 {
+            let priority = roots
+                .iter()
+                .enumerate()
+                .map(|(index, root)| (root.as_path(), index))
+                .collect::<HashMap<_, _>>();
+            opencode_ready_databases.sort_by_key(|database| {
+                database
+                    .path
+                    .parent()
+                    .and_then(|root| priority.get(root).copied())
+            });
+        }
 
         // A missing root is not a successful inventory of its databases.
         // A first publication can have pending scopes but no saved owner yet.
@@ -1797,7 +1855,7 @@ pub(super) fn discover_opencode(
         opencode_database_paths_to_delete.dedup();
 
         let opencode_files = if full_scan {
-            crate::sources::opencode::discover_sessions()?
+            crate::sources::opencode::discover_sessions_from_roots(&roots)?
         } else {
             Vec::new()
         };
@@ -1883,9 +1941,13 @@ pub(super) fn discover_opencode(
             }
             tasks.push(task);
         }
+        if !tasks.is_empty() {
+            session_links = crate::sources::opencode::session_links_by_path(&roots);
+        }
     }
 
     Ok(Some(OpenCodeDiscovery {
+        session_links,
         ready_databases: opencode_ready_databases,
         ready_owned_sessions: opencode_ready_owned_sessions,
         diagnostics: opencode_diagnostics,
@@ -1964,7 +2026,7 @@ pub(super) struct PreparedRefresh {
     pub opencode_diagnostics: crate::sources::ParseDiagnostics,
     pub opencode_scope_targets: Vec<SessionScope>,
     pub opencode_session_cwds: HashMap<SessionScope, String>,
-    pub opencode_session_links: HashMap<String, crate::sources::opencode::SessionLinks>,
+    pub opencode_session_links: HashMap<PathBuf, crate::sources::opencode::SessionLinks>,
     pub recover_embeddings: bool,
     pub reconcile_pending_vector_ids: bool,
     pub delete_paths: Vec<String>,
@@ -2475,12 +2537,6 @@ pub(super) fn prepare_refresh(
     }
     files_skipped += excluded_state_paths.len();
 
-    let opencode_session_links = if tasks.iter().any(|task| task.source == SourceKind::Opencode) {
-        crate::sources::opencode::session_links_by_id()
-    } else {
-        HashMap::new()
-    };
-
     // Markers written before `embedding_publication` existed recorded every vector
     // publication as an embedding publication; preserve that recovery behavior. Pure
     // deletion recovery needs no model, but a mixed batch can also replay surviving files
@@ -2643,7 +2699,7 @@ pub(super) fn prepare_refresh(
         opencode_diagnostics,
         opencode_scope_targets,
         opencode_session_cwds,
-        opencode_session_links,
+        opencode_session_links: opencode.session_links,
         recover_embeddings,
         reconcile_pending_vector_ids,
         delete_paths,
@@ -2708,7 +2764,8 @@ pub(super) fn can_skip_fresh_scan(
         return Ok(false);
     }
     if options.include_opencode {
-        let databases = match crate::sources::opencode::discover_databases() {
+        let roots = options.extra_paths.roots(SourceKind::Opencode);
+        let databases = match crate::sources::opencode::discover_databases_from_roots(&roots) {
             Ok(databases) => databases,
             Err(_) => return Ok(false),
         };

@@ -28,7 +28,7 @@ use crate::tui;
 use crate::types::{RecordLinks, SourceFilter};
 use crate::usage::{CostMode, UsageQuery, scan_usage};
 use crate::watch::WatchMode;
-use crate::watch::{WatchService, watch_roots};
+use crate::watch::WatchService;
 use anyhow::{Context, Result, anyhow};
 use chrono::SecondsFormat;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -2763,15 +2763,13 @@ fn run_event_loop(
 
     use crate::watch::{
         FireCause, HOT_SWEEP_INTERVAL, HOT_WINDOW, WatchConfig, WatchService, dirty_needs_ingest,
-        watch_excluder, watch_roots,
     };
 
     let paths = Paths::new(index.root.clone())?;
     let config = UserConfig::load(&paths)?;
     let options = build_ingest_options(index, &config)?;
     let mut service = WatchService::new(
-        watch_roots(&options),
-        watch_excluder(&options)?,
+        &options,
         WatchConfig {
             resync_interval: resync,
             ..WatchConfig::default()
@@ -2957,8 +2955,7 @@ fn refresh_watch_roots(service: &mut WatchService, index: &IndexArgs) -> Result<
     let paths = Paths::new(index.root.clone())?;
     let config = UserConfig::load(&paths)?;
     let options = build_ingest_options(index, &config)?;
-    service.ensure_roots(watch_roots(&options));
-    Ok(())
+    service.ensure_roots(&options)
 }
 
 fn log_watch_stats(service: &WatchService) {
@@ -3023,6 +3020,7 @@ fn build_ingest_options(index: &IndexArgs, config: &UserConfig) -> Result<Ingest
         include_muse: index.source_enabled(IndexSource::Muse),
         include_antigravity: index.source_enabled(IndexSource::Antigravity),
         antigravity_paths: config.antigravity_paths.clone(),
+        extra_paths: config.extra_paths.clone(),
         include_bob: index.source_enabled(IndexSource::Bob),
         include_zcode: index.source_enabled(IndexSource::Zcode),
         include_kilocode: index.source_enabled(IndexSource::Kilocode),
@@ -5592,6 +5590,7 @@ fn run_usage(options: UsageCommandOptions) -> Result<()> {
         cache_path: Some(paths.state.join("usage-cache.sqlite3")),
         memo_ttl_ms: 0,
         claude_sources: Some(config.claude_sources()),
+        extra_paths: config.extra_paths.clone(),
     };
     // A cold usage cache re-parses whole log corpora, which can take minutes; narrate the
     // parse phase on stderr so the scan doesn't read as a hang. Rendered with the same

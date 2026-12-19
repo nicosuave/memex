@@ -36,7 +36,39 @@ impl ResumeRoots {
     pub fn new(config: &UserConfig) -> Self {
         let claude = config.claude_sources();
         let mut stores = config.antigravity_state_roots();
+        // The environment's own roots are already checked by is_state_store_dir.
+        for source in SourceKind::ALL {
+            if config.extra_paths.patterns(source).is_empty() {
+                continue;
+            }
+            for root in config.extra_paths.roots(source) {
+                match source {
+                    // A loose rollout archive has no sessions/ directory.
+                    // Worktrees inside a real Codex home remain workspaces.
+                    SourceKind::Codex => {
+                        if !root.join("sessions").exists()
+                            && !root.join("archived_sessions").exists()
+                            && !root.join("worktrees").exists()
+                        {
+                            stores.push(root);
+                        } else {
+                            stores.extend([root.join("sessions"), root.join("archived_sessions")]);
+                        }
+                    }
+                    SourceKind::Bob => stores.extend(root.parent().map(Path::to_path_buf)),
+                    SourceKind::Zcode => stores.push(root.join("cli/db")),
+                    _ => stores.push(root),
+                }
+            }
+        }
         stores.extend_from_slice(&claude);
+        // Recorded paths can use the physical directory even when discovery
+        // reached it through a profile symlink.
+        let resolved = stores
+            .iter()
+            .filter_map(|path| path.canonicalize().ok().filter(|target| target != path))
+            .collect::<Vec<_>>();
+        stores.extend(resolved);
         Self { claude, stores }
     }
 }
@@ -455,7 +487,13 @@ mod tests {
             }]),
             ..Default::default()
         };
+        let worktree = temp.path().join("CODEX_HOME/worktrees/test/repo");
+        std::fs::create_dir_all(&worktree).unwrap();
         let roots = ResumeRoots::new(&config);
+        assert_eq!(
+            resume_cwd(worktree.to_str(), &brain_logs, &roots.stores),
+            worktree.to_str().unwrap()
+        );
         assert_eq!(
             resume_cwd(profile.to_str(), &brain_logs, &roots.stores),
             home
@@ -463,6 +501,38 @@ mod tests {
         assert_eq!(
             resume_cwd(Some(&workspace), &brain_logs, &roots.stores),
             workspace
+        );
+    }
+
+    #[test]
+    fn configured_transcript_archives_are_not_resume_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::test_support::env_lock();
+        let _env = crate::test_support::pin_source_roots(temp.path());
+        let archive = temp.path().join("loose");
+        let worktree = temp.path().join("other/worktrees/test/repo");
+        let sessions = temp.path().join("other/sessions");
+        let pi = temp.path().join("pi");
+        for dir in [&archive, &worktree, &sessions, &pi] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut config = UserConfig::default();
+        config.extra_paths.codex_paths = vec![
+            archive.display().to_string(),
+            temp.path().join("other").display().to_string(),
+        ];
+        config.extra_paths.pi_paths = vec![pi.display().to_string()];
+        let roots = ResumeRoots::new(&config);
+        let home = crate::sources::common::home();
+        for dir in [archive, sessions, pi.canonicalize().unwrap()] {
+            assert_eq!(
+                resume_cwd(None, dir.to_str().unwrap(), &roots.stores),
+                home.to_string_lossy()
+            );
+        }
+        assert_eq!(
+            resume_cwd(worktree.to_str(), "", &roots.stores),
+            worktree.to_string_lossy()
         );
     }
 

@@ -415,8 +415,10 @@ fn mcp_initialize_response(
 #[test]
 fn configured_daemon_runs_index_web_and_mcp_in_one_process() {
     let dirs = TestDirs::new();
-    let web = free_address();
+    let reserved_web = TcpListener::bind("127.0.0.1:0").unwrap();
+    let web = reserved_web.local_addr().unwrap();
     let mcp = free_address();
+    drop(reserved_web);
     dirs.write_config(&format!(
         "auto_index_on_search = false\nindex_service_web_ui = true\nindex_service_mcp = true\nindex_service_web_listen = '{web}'\n\n[mcp]\nlisten = '{mcp}'\nallowed_hosts = []\nallowed_origins = []\n"
     ));
@@ -498,9 +500,9 @@ fn daemon_hands_off_stable_executable_preserving_arguments_and_environment() {
 #[test]
 fn daemon_no_mcp_flag_overrides_configured_enablement() {
     let dirs = TestDirs::new();
-    let web = free_address();
     let reserved_mcp = TcpListener::bind("127.0.0.1:0").expect("occupy configured MCP socket");
     let configured_mcp = reserved_mcp.local_addr().unwrap();
+    let web = free_address();
     dirs.write_config(&format!(
         "auto_index_on_search = false\nindex_service_web_ui = true\nindex_service_mcp = true\nindex_service_web_listen = '{web}'\n\n[mcp]\nlisten = '{configured_mcp}'\n"
     ));
@@ -709,6 +711,61 @@ fn daemon_event_mode_indexes_new_transcripts_without_resync() {
     )
     .expect("write transcript");
     wait_for_log(&mut daemon, "indexed 1 records", 90);
+    daemon.stop();
+}
+
+#[test]
+fn daemon_event_mode_discovers_new_codex_and_pi_roots() {
+    let dirs = TestDirs::new();
+    let archives = dirs.home.path().join("archives");
+    std::fs::create_dir(&archives).unwrap();
+    dirs.write_config("codex_paths = ['~/archives/*/codex']\npi_paths = ['~/archives/*/pi']\n");
+    let mut daemon = ChildGuard::spawn_with_env(
+        &dirs,
+        &[
+            "daemon",
+            "run",
+            "--root",
+            dirs.root.path().to_str().unwrap(),
+            "--only-source",
+            "codex",
+            "--only-source",
+            "pi",
+            "--no-embeddings",
+            "--watch-mode",
+            "events",
+            "--poll-interval",
+            "3600",
+        ],
+        &[
+            ("CODEX_HOME", dirs.home.path().join(".codex").as_os_str()),
+            (
+                "PI_CODING_AGENT_DIR",
+                dirs.home.path().join(".pi/agent").as_os_str(),
+            ),
+            (
+                "PI_CODING_AGENT_SESSION_DIR",
+                dirs.home.path().join(".pi/agent/sessions").as_os_str(),
+            ),
+        ],
+    );
+    wait_for_log(&mut daemon, "indexed 0 records", 60);
+    let account = dirs.home.path().join("new-account");
+    std::fs::create_dir_all(account.join("codex/sessions")).unwrap();
+    std::fs::create_dir_all(account.join("pi")).unwrap();
+    std::fs::write(
+        account.join("codex/history.jsonl"),
+        r#"{"session_id":"history-only","text":"hello","ts":1}"#,
+    )
+    .unwrap();
+    std::fs::rename(account, archives.join("work")).unwrap();
+    wait_for_log(&mut daemon, "indexed 1 records across 1 files", 90);
+    std::fs::write(archives.join("work/pi/session.jsonl"), concat!(
+        r#"{"type":"session","id":"pi","cwd":"/tmp"}"#, "\n",
+        r#"{"type":"message","id":"u1","timestamp":"2026-10-13T00:00:06Z","message":{"role":"user","content":[{"type":"text","text":"one"}]}}"#, "\n",
+        r#"{"type":"message","id":"u2","timestamp":"2026-10-13T00:00:07Z","message":{"role":"user","content":[{"type":"text","text":"two"}]}}"#, "\n"
+    )).unwrap();
+    wait_for_log(&mut daemon, "indexed 2 records", 90);
     daemon.stop();
 }
 

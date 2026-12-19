@@ -71,7 +71,9 @@ pub fn virtual_path(database: &Path, session_id: &str) -> PathBuf {
 pub fn split_virtual_path(path: &Path) -> Option<(PathBuf, String)> {
     let encoded = path.file_name()?.to_str()?.strip_prefix("goose-session-")?;
     let directory = path.parent()?;
-    if directory.file_name()? != "sessions" || !encoded.len().is_multiple_of(2) {
+    // A configured archive can put sessions.db in a differently named directory.
+    // The encoded filename must still resolve after that directory is unmounted.
+    if !encoded.len().is_multiple_of(2) {
         return None;
     }
     let bytes = encoded
@@ -148,10 +150,14 @@ pub fn db_paths() -> Vec<PathBuf> {
     db_paths_for(&roots())
 }
 
-fn db_paths_for(roots: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn database_path(root: &Path) -> PathBuf {
+    root.join("sessions.db")
+}
+
+pub(crate) fn db_paths_for(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = roots
         .iter()
-        .map(|root| root.join("sessions.db"))
+        .map(|root| database_path(root))
         .filter(|path| path.is_file())
         .collect();
     paths.sort();
@@ -182,7 +188,7 @@ pub fn usage_files() -> Vec<PathBuf> {
 pub fn db_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = roots()
         .into_iter()
-        .filter(|root| root.join("sessions.db").is_file())
+        .filter(|root| database_path(root).is_file())
         .collect();
     dirs.sort();
     dirs.dedup();
@@ -1154,6 +1160,13 @@ pub(crate) mod tests {
 
     #[test]
     fn virtual_paths_round_trip_and_classify() {
+        let archive = Path::new("/archive/work/goose/sessions.db");
+        let copied = virtual_path(archive, "a/b");
+        assert_eq!(
+            split_virtual_path(&copied),
+            Some((archive.to_path_buf(), "a/b".to_string()))
+        );
+        assert!(matches_path(&copied.to_string_lossy()));
         let database = Path::new("/home/user/.local/share/goose/sessions/sessions.db");
         let path = virtual_path(database, "20261020_1");
         assert_eq!(

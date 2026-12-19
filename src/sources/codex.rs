@@ -56,19 +56,22 @@ pub fn homes() -> Vec<PathBuf> {
         .unwrap_or_else(|| vec![super::common::home().join(".codex")])
 }
 
-pub fn rollout_roots() -> Vec<PathBuf> {
-    homes()
-        .into_iter()
+pub fn rollout_roots(homes: &[PathBuf]) -> Vec<PathBuf> {
+    let roots = homes
+        .iter()
         .flat_map(|home| {
             let active = home.join("sessions");
             let archived = home.join("archived_sessions");
             if active.exists() || archived.exists() {
                 vec![active, archived]
             } else {
-                vec![home]
+                vec![home.clone()]
             }
         })
-        .collect()
+        .collect();
+    // Separate homes can share a symlinked sessions directory, and a flat
+    // archive can name that directory directly.
+    crate::config::unique_roots(roots)
 }
 
 /// Codex compresses older rollouts in place, replacing `rollout-*.jsonl` with
@@ -111,18 +114,20 @@ pub fn preferred_rollout(path: PathBuf) -> PathBuf {
 }
 
 pub fn discover_rollouts(
+    homes: &[PathBuf],
     walk: Option<&mut crate::ingest::directories::StampedWalk>,
 ) -> Vec<SourceFile> {
-    discover_rollouts_with_shadowed(walk).0
+    discover_rollouts_with_shadowed(homes, walk).0
 }
 
 /// Every rollout under [`rollout_roots`] at its [`preferred_rollout`] path, plus the
 /// compressed copies left out because their plain original is still present.
 pub fn discover_rollouts_with_shadowed(
+    homes: &[PathBuf],
     mut walk: Option<&mut crate::ingest::directories::StampedWalk>,
 ) -> (Vec<SourceFile>, Vec<PathBuf>) {
     let mut paths = Vec::new();
-    for root in rollout_roots() {
+    for root in rollout_roots(homes) {
         if root.exists() {
             paths.extend(
                 super::common::files_under(&root, walk.as_deref_mut())
@@ -151,9 +156,9 @@ pub fn discover_rollouts_with_shadowed(
     (files, shadowed)
 }
 
-pub fn history_paths() -> Vec<PathBuf> {
-    homes()
-        .into_iter()
+pub fn history_paths(homes: &[PathBuf]) -> Vec<PathBuf> {
+    homes
+        .iter()
         .map(|home| home.join("history.jsonl"))
         .filter(|path| path.exists())
         .collect()
@@ -180,14 +185,32 @@ pub fn session_titles(session_ids: &[String]) -> HashMap<String, String> {
         .collect()
 }
 
-/// Read each database's schema and prepare its lookup once for the whole batch.
+/// Match an indexed transcript to its own state database even when the
+/// archive and the active account contain copies with the same session id.
+pub(crate) fn transcript_home(path: &Path) -> Option<&Path> {
+    if is_history_path(path) {
+        return path.parent();
+    }
+    path.ancestors()
+        .find(|dir| dir.ends_with("sessions") || dir.ends_with("archived_sessions"))?
+        .parent()
+}
+
 pub fn session_title_metadata(session_ids: &[String]) -> HashMap<String, SessionTitleMetadata> {
+    session_title_metadata_in(&homes(), session_ids)
+}
+
+/// Read each database's schema and prepare its lookup once for the whole batch.
+pub(crate) fn session_title_metadata_in(
+    roots: &[PathBuf],
+    session_ids: &[String],
+) -> HashMap<String, SessionTitleMetadata> {
     let mut titles = HashMap::new();
     if session_ids.is_empty() {
         return titles;
     }
-    for home in homes() {
-        for path in state_database_paths(&home) {
+    for home in roots {
+        for path in state_database_paths(home) {
             let Ok(connection) = Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -3197,8 +3220,24 @@ not json
         fs::create_dir_all(&archived).unwrap();
         fs::write(active.join("active.jsonl"), "{}\n").unwrap();
         fs::write(archived.join("archived.jsonl"), "{}\n").unwrap();
-        let files = super::super::common::jsonl_files([active, archived]);
+        let files = discover_rollouts(&[temp.path().to_path_buf()], None);
         assert_eq!(files.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_rollout_store_keeps_first_home_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("local");
+        let archive = temp.path().join("archive");
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        fs::create_dir(&archive).unwrap();
+        let path = home.join("sessions/rollout.jsonl");
+        fs::write(&path, "{}\n").unwrap();
+        std::os::unix::fs::symlink(home.join("sessions"), archive.join("sessions")).unwrap();
+        let files = discover_rollouts(&[home, archive], None);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, path);
     }
 
     #[test]

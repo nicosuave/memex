@@ -4,7 +4,7 @@
 //! request-level accounting, but they are not authoritative subscription-limit telemetry.
 
 use crate::analytics::ProjectGrouping;
-use crate::types::SourceFilter;
+use crate::types::{SourceFilter, SourceKind};
 use clap::ValueEnum;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -95,9 +95,36 @@ pub struct UsageQuery {
     /// Claude `projects` directories to scan, such as `UserConfig::claude_sources`; `None`
     /// reads the environment's (`default_claude_sources`).
     pub claude_sources: Option<Vec<PathBuf>>,
+    pub extra_paths: crate::config::ExtraSessionPaths,
+}
+
+/// Retain the exact root expansion that produced a snapshot, including glob matches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct UsageRoots([Vec<PathBuf>; SourceKind::COUNT]);
+
+impl UsageRoots {
+    fn for_source(&self, source: SourceFilter) -> &[PathBuf] {
+        &self.0[source.kind().idx()]
+    }
 }
 
 impl UsageQuery {
+    fn roots(&self) -> UsageRoots {
+        let mut roots = UsageRoots::default();
+        let resolve = self.extra_paths.resolver(self.source.is_none());
+        for source in SourceKind::ALL {
+            if self.source.is_some_and(|filter| !filter.matches(source)) {
+                continue;
+            }
+            roots.0[source.idx()] = match source {
+                SourceKind::Claude => self.claude_roots(),
+                SourceKind::Antigravity | SourceKind::Chatgpt | SourceKind::ClaudeAi => continue,
+                _ => resolve(source),
+            };
+        }
+        roots
+    }
+
     pub(crate) fn claude_roots(&self) -> Vec<PathBuf> {
         self.claude_sources
             .clone()

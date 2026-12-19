@@ -33,7 +33,7 @@ enum Shape {
     Jcode,
     Muse,
     Antigravity,
-    AntigravityWatch,
+    GlobParent,
     Bob,
     Zcode,
     Kiro,
@@ -50,7 +50,13 @@ struct Root {
 
 impl Root {
     fn new(lexical: PathBuf, shape: Shape) -> Self {
-        let canonical = lexical.canonicalize().unwrap_or_else(|_| lexical.clone());
+        // The watcher canonicalizes the containing directory. Keep matching
+        // that spelling after a database or directory has been unlinked.
+        let canonical = lexical
+            .canonicalize()
+            .ok()
+            .or_else(|| sources::bob::canonical_alias(&lexical))
+            .unwrap_or_else(|| lexical.clone());
         Self {
             lexical,
             canonical,
@@ -62,7 +68,15 @@ impl Root {
         path.strip_prefix(&self.lexical)
             .or_else(|_| path.strip_prefix(&self.canonical))
             .ok()
-            .map(|relative| self.lexical.join(relative))
+            .map(|relative| {
+                // Joining an empty path appends a slash, making a database
+                // root look like a directory to stat and the SQLite reader.
+                if relative.as_os_str().is_empty() {
+                    self.lexical.clone()
+                } else {
+                    self.lexical.join(relative)
+                }
+            })
     }
 }
 
@@ -71,74 +85,56 @@ fn roots(options: &IngestOptions) -> Vec<Root> {
     for root in &options.claude_sources {
         roots.push(Root::new(root.clone(), Shape::Claude));
     }
-    if options.include_codex {
+    for (source, paths) in options.session_roots() {
+        // A vanished glob match is absent from the expansion. Keep the
+        // parent for tombstone checks on removed trees.
         roots.extend(
-            sources::codex::rollout_roots()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Jsonl(SourceKind::Codex))),
+            crate::config::glob_watch_roots(options.extra_paths.patterns(source))
+                .map(|root| Root::new(root, Shape::GlobParent)),
         );
-        roots.extend(
-            sources::codex::homes()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::CodexHome)),
-        );
-    }
-    if options.include_opencode {
-        roots.extend(
-            sources::opencode::data_roots()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Opencode)),
-        );
-    }
-    if options.include_cursor {
-        roots.push(Root::new(sources::cursor::projects_root(), Shape::Cursor));
-    }
-    if options.include_pi {
-        roots.push(Root::new(
-            sources::pi::sessions_root(),
-            Shape::Jsonl(SourceKind::Pi),
-        ));
-        roots.push(Root::new(sources::pi::agent_root(), Shape::PiSettings));
-    }
-    if options.include_omp {
-        // This helper reads only profile entries, never transcript trees.
-        roots.extend(
-            sources::omp::session_roots()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Jsonl(SourceKind::Omp))),
-        );
-    }
-    if options.include_openclaw {
-        roots.extend(
-            sources::openclaw::state_dirs()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::OpenClaw)),
-        );
-    }
-    if options.include_copilot {
-        roots.push(Root::new(sources::copilot::session_root(), Shape::Copilot));
-    }
-    if options.include_grok {
-        roots.push(Root::new(sources::grok::session_root(), Shape::Grok));
-    }
-    if options.include_hermes {
-        roots.extend(
-            sources::hermes::profile_roots()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Hermes)),
-        );
-    }
-    if options.include_jcode {
-        roots.push(Root::new(sources::jcode::sessions_root(), Shape::Jcode));
-    }
-    if options.include_kiro {
-        roots.push(Root::new(sources::kiro::sessions_root(), Shape::Kiro));
-    }
-    if options.include_kimi {
-        roots.push(Root::new(sources::kimi::sessions_root(), Shape::Kimi));
-    }
-    if options.include_muse {
-        roots.push(Root::new(sources::muse::sessions_root(), Shape::Muse));
+        if source == SourceKind::Codex {
+            roots.extend(
+                sources::codex::rollout_roots(&paths)
+                    .into_iter()
+                    .map(|root| Root::new(root, Shape::Jsonl(source))),
+            );
+        } else if source == SourceKind::Pi {
+            roots.push(Root::new(sources::pi::agent_root(), Shape::PiSettings));
+        }
+        for mut path in paths {
+            let shape = match source {
+                SourceKind::Codex => Shape::CodexHome,
+                SourceKind::Opencode => Shape::Opencode,
+                SourceKind::Cursor => Shape::Cursor,
+                SourceKind::Pi | SourceKind::Omp => Shape::Jsonl(source),
+                SourceKind::OpenClaw => Shape::OpenClaw,
+                SourceKind::Copilot => {
+                    path.push("session-state");
+                    Shape::Copilot
+                }
+                SourceKind::Grok => {
+                    path.push("sessions");
+                    Shape::Grok
+                }
+                SourceKind::Hermes => Shape::Hermes,
+                SourceKind::Jcode => Shape::Jcode,
+                SourceKind::Kiro => Shape::Kiro,
+                SourceKind::Kimi => Shape::Kimi,
+                SourceKind::Muse => Shape::Muse,
+                SourceKind::Bob => Shape::Bob,
+                SourceKind::Zcode => {
+                    path.push("cli/db");
+                    Shape::Zcode
+                }
+                SourceKind::Kilocode => Shape::Kilocode,
+                SourceKind::Goose => Shape::Goose,
+                SourceKind::Claude
+                | SourceKind::Antigravity
+                | SourceKind::Chatgpt
+                | SourceKind::ClaudeAi => continue,
+            };
+            roots.push(Root::new(path, shape));
+        }
     }
     if options.include_antigravity {
         roots.extend(
@@ -150,37 +146,9 @@ fn roots(options: &IngestOptions) -> Vec<Root> {
         // watch parent for the same tombstone check as any other deleted tree.
         for entry in options.antigravity_paths.iter().flatten() {
             if crate::config::path_has_glob(&entry.pattern()) {
-                roots.push(Root::new(entry.watch_root(), Shape::AntigravityWatch));
+                roots.push(Root::new(entry.watch_root(), Shape::GlobParent));
             }
         }
-    }
-    if options.include_bob {
-        roots.extend(
-            sources::bob::roots()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Bob)),
-        );
-    }
-    if options.include_zcode {
-        roots.extend(
-            sources::zcode::db_dirs()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Zcode)),
-        );
-    }
-    if options.include_kilocode {
-        roots.extend(
-            sources::kilocode::db_dirs()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Kilocode)),
-        );
-    }
-    if options.include_goose {
-        roots.extend(
-            sources::goose::db_dirs()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Goose)),
-        );
     }
     roots
 }
@@ -284,10 +252,8 @@ fn classify(root: &Root, path: &Path) -> Match {
                 .then_some(SourceKind::Kimi)
         }
         Shape::Bob => {
-            // Every task shares one database and discovery diffs task aggregates
-            // itself, so a commit targets the database (`resolve` already routed WAL
-            // and journal hints to it). The shared-memory index is read noise.
-            return if parts.len() == 1 && sources::bob::is_configured_database(path) {
+            // Bob roots name the exact file, including any custom MEMEX_BOB_DB basename.
+            return if path == root.lexical {
                 Match::Database(path.to_path_buf())
             } else {
                 Match::Ignore
@@ -322,7 +288,7 @@ fn classify(root: &Root, path: &Path) -> Match {
         }
         Shape::Antigravity => sources::antigravity::is_source_file_in_profile(&root.lexical, path)
             .then_some(SourceKind::Antigravity),
-        Shape::AntigravityWatch => None,
+        Shape::GlobParent => None,
     };
     source.map_or(Match::Ignore, Match::File)
 }
@@ -348,8 +314,9 @@ fn resolve(
 ) -> Result<DirtySelection> {
     let mut files = Vec::new();
     let mut databases = Vec::new();
+    let mut vanished = HashSet::new();
     for hint in dirty {
-        let hermes_database_hint = hint
+        let database_hint = hint
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| {
@@ -359,22 +326,25 @@ fn resolve(
             .map(|name| hint.with_file_name(name));
         let mut matches = Vec::new();
         let mut known_unmatched = false;
+        let mut missing = Vec::new();
         for root in roots {
-            // A populated profile can arrive by a single rename of its parent.
-            if matches!(root.shape, Shape::Antigravity)
+            // A populated profile can arrive or disappear with a single rename
+            // of its parent. A file hint may be a database root itself.
+            if !matches!(root.shape, Shape::GlobParent | Shape::PiSettings)
                 && (root.lexical.starts_with(hint) || root.canonical.starts_with(hint))
-                && root.lexical.is_dir()
+                && !hint.is_file()
                 && !excluder.is_excluded(hint)
             {
                 return Ok(DirtySelection::Resync);
             }
             // Normalize before remapping: a configured root can be the database
             // file itself, with the WAL beside it rather than beneath it.
-            let lookup = if matches!(root.shape, Shape::Hermes) {
-                hermes_database_hint.as_deref().unwrap_or(hint)
-            } else {
-                hint
-            };
+            let lookup =
+                if matches!(root.shape, Shape::Hermes | Shape::Bob) && !root.lexical.eq(hint) {
+                    database_hint.as_deref().unwrap_or(hint)
+                } else {
+                    hint
+                };
             let Some(mut path) = root.remap(lookup) else {
                 continue;
             };
@@ -411,16 +381,6 @@ fn resolve(
                     .filter(|name| name.ends_with(".db"))
                     .map(|name| path.with_file_name(name))
                     .unwrap_or(path),
-                Shape::Bob => path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| {
-                        name.strip_suffix("-wal")
-                            .or_else(|| name.strip_suffix("-journal"))
-                    })
-                    .map(|name| path.with_file_name(name))
-                    .filter(|database| sources::bob::is_configured_database(database))
-                    .unwrap_or(path),
                 Shape::Zcode => path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -456,13 +416,31 @@ fn resolve(
             if excluder.is_excluded(&path) {
                 continue;
             }
-            if path == root.lexical {
+            if path == root.lexical && !matches!(root.shape, Shape::Bob) {
                 return Ok(DirtySelection::Resync);
             }
             let classification = classify(root, &path);
             let metadata = std::fs::symlink_metadata(&path);
             if matches!(classification, Match::Ignore) {
-                if matches!(root.shape, Shape::AntigravityWatch) && metadata.is_ok() {
+                // A deleted lock/cache file is noise. A vanished directory
+                // containing indexed keys still requires tombstone recovery.
+                let Ok(metadata) = metadata.as_ref() else {
+                    missing.push(path);
+                    continue;
+                };
+                if matches!(root.shape, Shape::GlobParent) {
+                    // With a symlinked glob prefix, an event can use the
+                    // canonical parent plus a newly linked (lexical) child.
+                    // Neither spelling of the child's target matches that hint.
+                    if path != *hint
+                        && !metadata.is_file()
+                        && roots.iter().any(|target| {
+                            !matches!(target.shape, Shape::GlobParent | Shape::PiSettings)
+                                && target.lexical.starts_with(&path)
+                        })
+                    {
+                        return Ok(DirtySelection::Resync);
+                    }
                     continue;
                 }
                 // These broad watches only own a specific file (history or
@@ -472,23 +450,14 @@ fn resolve(
                 if matches!(
                     root.shape,
                     Shape::CodexHome | Shape::PiSettings | Shape::Opencode
-                ) && metadata.as_ref().is_ok_and(|metadata| metadata.is_dir())
+                ) && metadata.is_dir()
                 {
                     continue;
                 }
-                // A deleted lock/cache file is noise. A vanished directory
-                // containing indexed keys still requires tombstone recovery.
                 let key = path.to_string_lossy();
                 known_unmatched |= state.contains_file(key.as_ref())?
                     || state.opencode_databases.contains_key(key.as_ref());
-                if metadata.is_err() {
-                    known_unmatched |= state
-                        .file_keys()?
-                        .iter()
-                        .chain(state.opencode_databases.keys())
-                        .any(|key| Path::new(key).starts_with(&path));
-                }
-                if !metadata.as_ref().is_ok_and(|metadata| metadata.is_dir()) {
+                if !metadata.is_dir() {
                     continue;
                 }
             }
@@ -509,7 +478,7 @@ fn resolve(
                     if !path.is_file() {
                         return Ok(DirtySelection::Resync);
                     }
-                    let source = if sources::bob::is_configured_database(&path) {
+                    let source = if matches!(root.shape, Shape::Bob) {
                         SourceKind::Bob
                     } else if matches!(root.shape, Shape::Zcode) {
                         SourceKind::Zcode
@@ -526,7 +495,7 @@ fn resolve(
             // WalkDir does not follow nested symlinks. A root symlink is valid,
             // but an interior alias must not introduce an undiscovered file.
             for ancestor in candidate.path.ancestors().skip(1) {
-                if ancestor == root.lexical {
+                if candidate.path == root.lexical || ancestor == root.lexical {
                     break;
                 }
                 if std::fs::symlink_metadata(ancestor)
@@ -548,7 +517,24 @@ fn resolve(
             if !target.contains(&candidate) {
                 target.push(candidate);
             }
+        } else {
+            vanished.extend(missing);
         }
+    }
+    // Glob parents also see unrelated cache/lock deletions. Check all vanished
+    // paths in one checkpoint pass, even when several globs share a prefix.
+    if !vanished.is_empty()
+        && state
+            .file_keys()?
+            .iter()
+            .chain(state.opencode_databases.keys())
+            .any(|key| {
+                Path::new(key)
+                    .ancestors()
+                    .any(|path| vanished.contains(path))
+            })
+    {
+        return Ok(DirtySelection::Resync);
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
     databases.sort_by(|left, right| left.path.cmp(&right.path));
@@ -569,10 +555,11 @@ pub(super) fn codex_session_ids(
         // The caller validates these same patterns before resolving a batch.
         return Ok(HashSet::new());
     };
-    let rollout_roots = sources::codex::rollout_roots()
-        .into_iter()
-        .map(|root| Root::new(root, Shape::Jsonl(SourceKind::Codex)))
-        .collect::<Vec<_>>();
+    let rollout_roots =
+        sources::codex::rollout_roots(&options.extra_paths.roots(SourceKind::Codex))
+            .into_iter()
+            .map(|root| Root::new(root, Shape::Jsonl(SourceKind::Codex)))
+            .collect::<Vec<_>>();
     Ok(state
         .file_keys()?
         .iter()
@@ -630,6 +617,7 @@ mod tests {
             include_muse: false,
             include_antigravity: false,
             antigravity_paths: None,
+            extra_paths: Default::default(),
             include_bob: false,
             include_zcode: false,
             include_kilocode: false,
@@ -823,7 +811,7 @@ mod tests {
         // A database that is not configured is ignored even with the default name.
         let stray = temp.path().join("other").join("bob.db");
         write(&stray);
-        let roots = [Root::new(temp.path().to_path_buf(), Shape::Bob)];
+        let roots = [Root::new(database.clone(), Shape::Bob)];
         let DirtySelection::Paths { files, databases } = select(&roots, &stray) else {
             panic!("unexpected resync for a stray database")
         };
@@ -850,6 +838,42 @@ mod tests {
             panic!("unexpected resync for shm")
         };
         assert!(files.is_empty() && databases.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_archive_under_a_linked_glob_prefix_reconciles() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("archive");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir(&archive).unwrap();
+        std::os::unix::fs::symlink(&archive, &alias).unwrap();
+        let mut options = options();
+        options.include_pi = true;
+        options.extra_paths.pi_paths = vec![alias.join("*/pi").to_string_lossy().into_owned()];
+        let target = temp.path().join("target");
+        write(&target.join("pi/session.jsonl"));
+        let hint = archive.canonicalize().unwrap().join("account");
+        std::os::unix::fs::symlink(target, &hint).unwrap();
+        assert!(matches!(
+            select(&roots(&options), &hint),
+            DirtySelection::Resync
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removed_bob_database_under_an_alias_reconciles() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("store/bob.db");
+        write(&database);
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(database.parent().unwrap(), &alias).unwrap();
+        let hint = database.canonicalize().unwrap();
+        std::fs::remove_file(database).unwrap();
+        let root = Root::new(alias.join("bob.db"), Shape::Bob);
+        assert!(matches!(select(&[root], &hint), DirtySelection::Resync));
     }
 
     #[test]
@@ -1198,16 +1222,19 @@ mod tests {
             panic!("regular source files should resolve directly")
         };
         let mut discovered = sources::claude::discover(&claude, false, None).unwrap();
-        discovered.extend(sources::codex::discover_rollouts(None));
+        discovered.extend(sources::codex::discover_rollouts(
+            &sources::codex::homes(),
+            None,
+        ));
         discovered.extend(
-            sources::codex::history_paths()
+            sources::codex::history_paths(&sources::codex::homes())
                 .into_iter()
                 .map(|path| SourceFile {
                     source: SourceKind::Codex,
                     path,
                 }),
         );
-        discovered.extend(sources::pi::discover(None));
+        discovered.extend(sources::pi::discover(&[sources::pi::sessions_root()], None));
         discovered.sort_by(|left, right| left.path.cmp(&right.path));
         assert_eq!(files, discovered);
         assert_eq!(databases, sources::opencode::discover_databases().unwrap());
@@ -1235,7 +1262,10 @@ mod tests {
         .unwrap() else {
             panic!("fallback Codex root should resolve directly")
         };
-        assert_eq!(files, sources::codex::discover_rollouts(None));
+        assert_eq!(
+            files,
+            sources::codex::discover_rollouts(&sources::codex::homes(), None)
+        );
         assert!(databases.is_empty());
     }
 
@@ -1280,11 +1310,16 @@ mod tests {
         original
             .files
             .insert(sibling.to_string_lossy().into_owned(), file.clone());
-        let roots = [Root::new(temp.path().to_path_buf(), Shape::CodexHome)];
+        let roots = [
+            Root::new(temp.path().to_path_buf(), Shape::GlobParent),
+            Root::new(temp.path().to_path_buf(), Shape::CodexHome),
+        ];
         let excluder = PathExcluder::build(&[]).unwrap();
         let state = checkpoint(&temp, &original);
+        let mut hints = HashSet::from([removed]);
+        hints.extend((0..16).map(|i| temp.path().join(format!("cache-{i}"))));
         assert!(
-            matches!(resolve(&roots, &HashSet::from([removed.clone()]), &state, &excluder).unwrap(),
+            matches!(resolve(&roots, &hints, &state, &excluder).unwrap(),
             DirtySelection::Paths { files, databases } if files.is_empty() && databases.is_empty())
         );
         assert!(state.loaded.is_empty());
@@ -1293,7 +1328,7 @@ mod tests {
         original.files.insert(nested_key.clone(), file);
         let state = checkpoint(&temp, &original);
         assert!(matches!(
-            resolve(&roots, &HashSet::from([removed]), &state, &excluder).unwrap(),
+            resolve(&roots, &hints, &state, &excluder).unwrap(),
             DirtySelection::Resync
         ));
         assert!(state.loaded.is_empty());

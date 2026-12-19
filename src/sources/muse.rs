@@ -35,21 +35,33 @@ pub fn sessions_root() -> PathBuf {
         .unwrap_or_else(|| super::common::home().join(".local/share/muse/sessions"))
 }
 
-pub fn discover(walk: Option<&mut crate::ingest::directories::StampedWalk>) -> Vec<SourceFile> {
+pub(crate) fn session_roots() -> Vec<PathBuf> {
     let root = sessions_root();
-    if !root.exists() {
-        return Vec::new();
+    if ["MUSE_SESSIONS_DIR", "MUSE_DATA_DIR", "MUSE_HOME"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        return vec![root];
     }
-    let mut files = super::common::files_under(&root, walk)
+    super::common::with_data_dir(root, "XDG_DATA_HOME", "muse/sessions")
+}
+
+pub fn discover(walk: Option<&mut crate::ingest::directories::StampedWalk>) -> Vec<SourceFile> {
+    discover_in(&session_roots(), walk)
+}
+
+pub(crate) fn discover_in(
+    roots: &[PathBuf],
+    walk: Option<&mut crate::ingest::directories::StampedWalk>,
+) -> Vec<SourceFile> {
+    super::common::jsonl_files_with(roots.iter().cloned(), walk)
         .into_iter()
         .filter(|path| path.file_name().and_then(|n| n.to_str()) == Some("session.jsonl"))
         .map(|path| SourceFile {
             source: SourceKind::Muse,
             path,
         })
-        .collect::<Vec<_>>();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    files
+        .collect()
 }
 
 pub fn session_id_from_path(path: &Path) -> String {

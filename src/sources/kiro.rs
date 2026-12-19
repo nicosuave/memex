@@ -22,17 +22,33 @@ pub fn sessions_root() -> PathBuf {
         .unwrap_or_else(|| super::common::home().join(".kiro/sessions"))
 }
 
+pub(crate) fn session_roots() -> Vec<PathBuf> {
+    let root = sessions_root();
+    if std::env::var_os("KIRO_SESSIONS_DIR").is_some() {
+        return vec![root];
+    }
+    // Kiro ignores KIRO_HOME when it names the user home or an ancestor.
+    let home = super::common::home();
+    let mut roots = super::common::with_data_dir(root, "KIRO_HOME", "sessions");
+    roots.retain(|path| path.parent().is_none_or(|base| !home.starts_with(base)));
+    roots
+}
+
 pub fn matches_path(path: &str) -> bool {
     let path = path.replace('\\', "/");
     path.contains("/.kiro/sessions/") && path.ends_with("/messages.jsonl")
 }
 
 pub fn discover() -> Vec<SourceFile> {
-    discover_from_root(&sessions_root())
+    discover_in(&session_roots())
+}
+
+pub(crate) fn discover_in(roots: &[PathBuf]) -> Vec<SourceFile> {
+    super::common::discover_in_roots(roots, discover_from_root)
 }
 
 fn discover_from_root(root: &Path) -> Vec<SourceFile> {
-    let mut files = WalkDir::new(root)
+    WalkDir::new(root)
         .min_depth(3)
         .max_depth(3)
         .into_iter()
@@ -42,9 +58,7 @@ fn discover_from_root(root: &Path) -> Vec<SourceFile> {
             source: SourceKind::Kiro,
             path: entry.into_path(),
         })
-        .collect::<Vec<_>>();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    files
+        .collect()
 }
 
 #[derive(Default, serde::Serialize)]

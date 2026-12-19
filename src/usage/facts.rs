@@ -644,7 +644,10 @@ mod tests {
         }
         // Activity points match exactly too.
         let mut assembly_points = Vec::new();
-        visit_inner(&base, &mut |point| assembly_points.push(point)).expect("visit");
+        visit_inner(&base, &base.roots(), &mut |point| {
+            assembly_points.push(point)
+        })
+        .expect("visit");
         let facts_points = read_fact_points(&base, &cache).expect("fact points");
         assert_eq!(facts_points, assembly_points);
     }

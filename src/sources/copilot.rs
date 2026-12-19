@@ -75,6 +75,12 @@ pub fn discover_sessions() -> Vec<SourceFile> {
     discover_sessions_from_root(&session_root())
 }
 
+pub(crate) fn discover_in(roots: &[PathBuf]) -> Vec<SourceFile> {
+    super::common::discover_in_roots(roots, |home| {
+        discover_sessions_from_root(&home.join("session-state"))
+    })
+}
+
 pub fn discover_sessions_from_root(root: &Path) -> Vec<SourceFile> {
     let mut files = WalkDir::new(root)
         .into_iter()
@@ -101,12 +107,15 @@ pub fn session_id_from_path(path: &Path) -> Option<String> {
 }
 
 pub fn usage_files() -> Vec<PathBuf> {
-    let mut roots = vec![root().join("otel")];
-    if let Some(path) = std::env::var_os("COPILOT_OTEL_FILE_EXPORTER_PATH") {
-        roots.push(PathBuf::from(path));
-    }
-    roots
-        .into_iter()
+    usage_files_in(&[root()])
+}
+
+pub(crate) fn usage_files_in(homes: &[PathBuf]) -> Vec<PathBuf> {
+    let exporter = std::env::var_os("COPILOT_OTEL_FILE_EXPORTER_PATH").map(PathBuf::from);
+    let mut files: Vec<_> = homes
+        .iter()
+        .map(|home| home.join("otel"))
+        .chain(exporter.iter().cloned())
         .flat_map(|root| {
             if root.is_file() {
                 vec![root]
@@ -114,7 +123,14 @@ pub fn usage_files() -> Vec<PathBuf> {
                 super::common::jsonl_files([root])
             }
         })
-        .collect()
+        .collect();
+    // Prefer the first home-relative spelling when another home or the
+    // explicit exporter reaches the same file through a symlink.
+    if homes.len() > 1 || exporter.is_some() {
+        files = crate::config::unique_roots(files);
+    }
+    files.sort();
+    files
 }
 
 #[derive(Debug, Default)]
@@ -891,6 +907,35 @@ mod tests {
             record.links.thread_source.is_none()
                 && record.links.conversation_kind.as_deref() == Some("main")
         }));
+    }
+
+    #[test]
+    fn usage_includes_each_home_and_the_explicit_exporter_once() {
+        let _lock = crate::test_support::env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let homes = [temp.path().join("local"), temp.path().join("work")];
+        let files = homes.each_ref().map(|home| home.join("otel/usage.jsonl"));
+        for file in &files {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{}\n").unwrap();
+        }
+        let _env = crate::test_support::EnvVarGuard::set_os(&[(
+            "COPILOT_OTEL_FILE_EXPORTER_PATH",
+            Some(files[1].as_os_str()),
+        )]);
+        assert_eq!(usage_files_in(&homes[..1]), files);
+        assert_eq!(usage_files_in(&homes), files);
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("alias");
+            std::os::unix::fs::symlink(&homes[1], &alias).unwrap();
+            let exporter = alias.join("otel/usage.jsonl");
+            let _env = crate::test_support::EnvVarGuard::set_os(&[(
+                "COPILOT_OTEL_FILE_EXPORTER_PATH",
+                Some(exporter.as_os_str()),
+            )]);
+            assert_eq!(usage_files_in(&homes), files);
+        }
     }
 
     #[test]

@@ -98,9 +98,8 @@ pub(crate) fn canonical_alias(path: &Path) -> Option<PathBuf> {
     Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
 }
 
-/// Exactly the configured databases, by configured or canonical spelling. Watcher routing
-/// and dirty-path selection use this so a stray `bob.db` beside a custom override, or an
-/// alias of one, never enters discovery through an event.
+/// The environment's Bob databases, by configured or canonical spelling.
+/// The watcher resolves additional config paths separately.
 pub fn is_configured_database(path: &Path) -> bool {
     let configured = database_paths();
     if configured.iter().any(|database| database == path) {

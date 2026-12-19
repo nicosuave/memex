@@ -55,7 +55,13 @@ pub fn data_roots() -> Vec<PathBuf> {
                 .map(|root| PathBuf::from(root.trim()))
                 .collect()
         })
-        .unwrap_or_else(|| vec![super::common::home().join(".local/share/opencode")])
+        .unwrap_or_else(|| {
+            super::common::with_data_dir(
+                super::common::home().join(".local/share/opencode"),
+                "XDG_DATA_HOME",
+                "opencode",
+            )
+        })
 }
 
 pub fn storage_root() -> PathBuf {
@@ -83,11 +89,11 @@ fn parts_root_for_session(session_dir: &Path) -> PathBuf {
 }
 
 pub fn discover_sessions() -> anyhow::Result<Vec<SourceFile>> {
-    crate::profiling::span!("opencode.discover_legacy");
     discover_sessions_from_roots(&data_roots())
 }
 
 pub fn discover_sessions_from_roots(roots: &[PathBuf]) -> anyhow::Result<Vec<SourceFile>> {
+    crate::profiling::span!("opencode.discover_legacy");
     let mut files = Vec::new();
     for root in roots {
         files.extend(discover_sessions_from_root(&root.join("storage/message"))?);
@@ -125,11 +131,11 @@ pub fn discover_sessions_from_root(root: &Path) -> anyhow::Result<Vec<SourceFile
 /// OpenCode's data directory may be configured as a comma-separated list, so discovery is
 /// deliberately performed against every configured root and sorted globally for stable output.
 pub fn discover_databases() -> anyhow::Result<Vec<SourceFile>> {
-    crate::profiling::span!("opencode.discover_databases");
     discover_databases_from_roots(&data_roots())
 }
 
 pub(crate) fn discover_databases_from_roots(roots: &[PathBuf]) -> anyhow::Result<Vec<SourceFile>> {
+    crate::profiling::span!("opencode.discover_databases");
     let mut paths = HashSet::new();
     for root in roots {
         let entries = match std::fs::read_dir(root) {
@@ -878,37 +884,29 @@ fn default_session_links() -> SessionLinks {
     }
 }
 
-pub(crate) fn session_links_by_id() -> HashMap<String, SessionLinks> {
-    session_links_by_id_from_roots(&data_roots())
-}
-
-#[allow(dead_code)]
-pub(crate) fn session_links_by_id_from_root(root: &Path) -> HashMap<String, SessionLinks> {
-    session_links_by_id_from_paths(&[root.to_path_buf()])
-}
-
-pub(crate) fn session_links_by_id_from_roots(roots: &[PathBuf]) -> HashMap<String, SessionLinks> {
-    let storage_roots = roots
-        .iter()
-        .map(|root| root.join("storage/session"))
-        .collect::<Vec<_>>();
-    session_links_by_id_from_paths(&storage_roots)
-}
-
-fn session_links_by_id_from_paths(roots: &[PathBuf]) -> HashMap<String, SessionLinks> {
-    let mut paths = Vec::new();
+/// A legacy archive may share a session ID with a live store. Only use
+/// metadata from the same storage tree as the message and part files.
+pub(crate) fn session_links_by_path(roots: &[PathBuf]) -> HashMap<PathBuf, SessionLinks> {
+    let mut links_by_path = HashMap::new();
     for root in roots {
-        paths.extend(
-            WalkDir::new(root)
-                .into_iter()
-                .flatten()
-                .filter(|entry| {
-                    entry.file_type().is_file()
-                        && entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
-                })
-                .map(|entry| entry.path().to_path_buf()),
-        );
+        let messages = root.join("storage/message");
+        for (id, links) in session_links_by_id_from_root(&root.join("storage/session")) {
+            links_by_path.insert(messages.join(id), links);
+        }
     }
+    links_by_path
+}
+
+pub(crate) fn session_links_by_id_from_root(root: &Path) -> HashMap<String, SessionLinks> {
+    let mut paths = WalkDir::new(root)
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry.file_type().is_file()
+                && entry.path().extension().and_then(|ext| ext.to_str()) == Some("json")
+        })
+        .map(|entry| entry.into_path())
+        .collect::<Vec<_>>();
     paths.sort();
     let mut links_by_id = HashMap::new();
     for path in paths {
@@ -1035,7 +1033,7 @@ pub(crate) fn parse_index_records(
     session_dir: &Path,
     state: IndexParseState,
     include_reasoning: bool,
-    session_links: &HashMap<String, SessionLinks>,
+    session_links: &HashMap<PathBuf, SessionLinks>,
     next_doc_id: &AtomicU64,
     mut emit: impl FnMut(Record) -> Result<()>,
 ) -> Result<IndexParseOutput> {
@@ -1045,7 +1043,7 @@ pub(crate) fn parse_index_records(
         .unwrap_or("unknown")
         .to_string();
     let links = session_links
-        .get(&session_id)
+        .get(session_dir)
         .cloned()
         .unwrap_or_else(default_session_links);
     let mut messages = Vec::new();
@@ -1925,10 +1923,13 @@ pub fn parse_database_session(
 /// Databases precede message files so duplicate reconciliation retains the database copy,
 /// matching OpenCode's pre-cache scan order.
 pub fn usage_files() -> Vec<PathBuf> {
-    let roots = data_roots();
+    usage_files_in(&data_roots())
+}
+
+pub(crate) fn usage_files_in(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut projected_roots = HashSet::new();
-    for root in &roots {
+    for root in roots {
         let mut databases = std::fs::read_dir(root)
             .into_iter()
             .flatten()
@@ -1964,7 +1965,7 @@ pub fn usage_files() -> Vec<PathBuf> {
         }
         files.extend(databases);
     }
-    for root in &roots {
+    for root in roots {
         if projected_roots.contains(root) {
             continue;
         }
@@ -3049,10 +3050,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root_a = temp.path().join("a");
         let root_b = temp.path().join("b");
-        for (root, session, message, text) in [
-            (&root_a, "ses_a", "msg_a", "from a"),
-            (&root_b, "ses_b", "msg_b", "from b"),
-        ] {
+        for (root, text) in [(&root_a, "from a"), (&root_b, "from b")] {
+            let session = "ses_shared";
+            let message = "msg_shared";
             let session_dir = root.join("storage/message").join(session);
             let part_dir = root.join("storage/part").join(message);
             fs::create_dir_all(&session_dir).unwrap();
@@ -3071,7 +3071,7 @@ mod tests {
             fs::create_dir_all(&session_meta).unwrap();
             fs::write(
                 session_meta.join(format!("{session}.json")),
-                if session == "ses_b" {
+                if root == &root_b {
                     r#"{"parentID":"ses_a"}"#
                 } else {
                     r#"{}"#
@@ -3084,16 +3084,15 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         assert!(sessions[0].path.starts_with(&root_a));
         assert!(sessions[1].path.starts_with(&root_b));
-        let links = session_links_by_id_from_roots(&[root_b.clone(), root_a.clone()]);
+        let links = session_links_by_path(&[root_b, root_a]);
         assert_eq!(links.len(), 2);
-        assert_eq!(links["ses_b"].parent_session_id.as_deref(), Some("ses_a"));
         let mut records = Vec::new();
         for session in sessions {
             parse_index_records(
                 &session.path,
                 IndexParseState::default(),
                 false,
-                &HashMap::new(),
+                &links,
                 &AtomicU64::new(1),
                 |record| {
                     records.push(record);
@@ -3102,13 +3101,15 @@ mod tests {
             )
             .unwrap();
         }
-        records.sort_by(|left, right| left.session_id.cmp(&right.session_id));
         assert_eq!(
             records
                 .iter()
-                .map(|record| record.text.as_str())
+                .map(|record| (
+                    record.text.as_str(),
+                    record.links.parent_session_id.as_deref()
+                ))
                 .collect::<Vec<_>>(),
-            vec!["from a", "from b"]
+            vec![("from a", None), ("from b", Some("ses_a"))]
         );
     }
 

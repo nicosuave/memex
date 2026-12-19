@@ -501,7 +501,7 @@ pub(super) fn parse_opencode_file(
     tx_update: &Sender<FileUpdate>,
     next_doc_id: &AtomicU64,
     progress: &Arc<Progress>,
-    opencode_session_links: &HashMap<String, crate::sources::opencode::SessionLinks>,
+    opencode_session_links: &HashMap<PathBuf, crate::sources::opencode::SessionLinks>,
 ) -> Result<()> {
     let source_path = task.path.to_string_lossy().to_string();
     let parsed = crate::sources::opencode::parse_index_records(
@@ -951,7 +951,7 @@ pub(super) struct ParserContext<'a> {
     pub next_id: &'a AtomicU64,
     pub progress: &'a Arc<Progress>,
     pub session_ids: &'a HashSet<String>,
-    pub opencode_links: &'a HashMap<String, crate::sources::opencode::SessionLinks>,
+    pub opencode_links: &'a HashMap<PathBuf, crate::sources::opencode::SessionLinks>,
     pub pinned: &'a HashSet<PathBuf>,
     pub retires_records: bool,
 }
@@ -1446,7 +1446,7 @@ pub(super) fn refresh_memories(
     let discovery = crate::memory::MemoryDiscoveryOptions {
         claude_project_roots: options.claude_sources.clone(),
         codex_homes: if options.include_codex {
-            crate::sources::codex::homes()
+            options.extra_paths.roots(SourceKind::Codex)
         } else {
             Vec::new()
         },

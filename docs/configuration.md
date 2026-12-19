@@ -205,6 +205,8 @@ max_indexed_tool_input_bytes = 65536  # 64 KiB default
 max_indexed_tool_output_bytes = 262144  # 256 KiB default
 exclude_paths = ["~/.claude/projects/*-client-*", "~/work/**"]  # never index matched transcripts
 claude_paths = ["~/.claude", "~/.claude-profiles/*"]  # Claude config dirs to read; globs allowed
+codex_paths = ["~/archives/*/codex"]  # additional Codex homes
+pi_paths = ["~/archives/*/pi/sessions"]  # additional Pi session directories
 index_service_mode = "interval"  # interval or continuous
 index_service_interval = 3600  # seconds (ignored when mode = "continuous")
 index_service_poll_interval = 30  # seconds
@@ -290,6 +292,67 @@ their unique events into one session, and token usage counts each shared respons
 resuming a tail-only copy preserves the history that exists only in the workflow copy.
 
 The skill definitions are bundled in `skills/`.
+
+### Additional session directories
+
+To include another account or an archive, add the relevant keys at the top
+level of `config.toml`. These lists tell Memex where to read in addition to
+its usual locations. They work with copied files even if the original app
+always writes to a fixed directory. For example, this keeps three archives
+available to `memex index rebuild` even in a fresh shell.
+
+```toml
+codex_paths = ["~/archives/*/codex"]
+copilot_paths = ["~/archives/work/.copilot"]
+goose_paths = ["~/archives/work/goose/sessions"]
+```
+
+The last column shows how the **harness** can select a location when writing.
+Use actual directory names in Memex. It does not expand environment variables
+in these lists or change where the harness saves sessions.
+
+| Memex key | Directory to list | Native storage setting |
+| --- | --- | --- |
+| `bob_paths` | Directory containing `bob.db`. For another filename, set `MEMEX_BOB_DB` for Memex. | No verified [IBM Bob](https://bob.ibm.com/docs/shell/configuration/configuring) task database override |
+| `codex_paths` | Codex home with `sessions/`, `archived_sessions/` or `history.jsonl`. Without either session directory, Memex searches the supplied tree for rollouts. | [`CODEX_HOME`](https://developers.openai.com/codex/config-advanced/) |
+| `copilot_paths` | Copilot home with `session-state/` and optional `otel/` usage logs | [`COPILOT_HOME`](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference) |
+| `cursor_paths` | Projects directory containing project folders with `agent-transcripts/`. For editor usage, also list the `User` directory containing `globalStorage/` or `workspaceStorage/`. | [`CURSOR_DATA_DIR`](https://forum.cursor.com/t/sdk-transcriptstore-enoent-on-vercel-serverless-despite-jsonllocalagentstore-in-tmp/169493) for the transcript mirror |
+| `goose_paths` | Directory containing `sessions.db` | [`GOOSE_PATH_ROOT`](https://github.com/aaif-goose/goose/blob/main/crates/goose/src/config/paths.rs) with `data/sessions/` underneath |
+| `grok_paths` | Grok home containing `sessions/` | [`GROK_HOME`](https://docs.grok.com/build/settings/reference) |
+| `hermes_paths` | Hermes home or profile with `state.db` or named profiles under `profiles/` | [`HERMES_HOME`](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/profiles.md) |
+| `jcode_paths` | Sessions directory containing `session_*.json` | [`JCODE_HOME`](https://github.com/1jehuang/jcode/blob/master/crates/jcode-storage/src/lib.rs#L164-L171) |
+| `kilocode_paths` | Data directory containing `kilo.db` | [`XDG_DATA_HOME`](https://github.com/Kilo-Org/kilocode/blob/main/packages/core/src/global.ts) with `kilo/` underneath |
+| `kimi_paths` | Sessions directory containing workspace folders and their agent journals | [`KIMI_CODE_HOME`](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/guides/sessions.md) |
+| `kiro_paths` | Sessions directory containing `<workspace>/<session>/messages.jsonl`. SQLite sessions are unsupported. | [`KIRO_HOME`](https://kiro.dev/docs/configuration/) |
+| `muse_paths` | Sessions directory containing session folders with `session.jsonl` | [`XDG_DATA_HOME`](https://dev.meta.ai/docs/muse-code/cloud-providers) with `muse/sessions/` underneath |
+| `omp_paths` | Oh My Pi session directories, such as `~/.omp/profiles/*/agent/sessions` | [`OMP_PROFILE`, `PI_PROFILE`, or `PI_CODING_AGENT_DIR` for the default profile](https://github.com/can1357/oh-my-pi/blob/c0219664d0718a82dc77926273938e9ae212ec65/packages/utils/src/dirs.ts#L440-L509) |
+| `openclaw_paths` | State directory with legacy `agents/<agent>/sessions/*.jsonl`. Live `openclaw-agent.sqlite` stores are unsupported. | [`OPENCLAW_STATE_DIR`](https://docs.openclaw.ai/help/faq/where-things-live-on-disk) |
+| `opencode_paths` | Data directory containing `opencode*.db` or legacy `storage/` | [`XDG_DATA_HOME`](https://github.com/anomalyco/opencode/blob/6344cdb9160e163249facf2614ce12c4766cf79b/packages/util/src/global-roots.ts#L5-L13) with `opencode/` underneath |
+| `pi_paths` | Pi session directory, such as `~/.pi/agent/sessions` | [`--session-dir` or `PI_CODING_AGENT_SESSION_DIR`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/cli.md) |
+| `zcode_paths` | ZCode home containing `cli/db/db.sqlite` | [ZCode's data directory setting](https://github.com/zai-org/feedback/issues/268#issuecomment-5311520630) may leave sessions in the old location |
+
+Use `~/` for your home. Relative paths in the table resolve from the directory
+containing `config.toml`. Each wildcard matches one directory level. Recursive
+`**` patterns are unsupported. The daemon watches the directory before the
+first wildcard so it can discover new stores. Choose a narrow prefix.
+Memex deduplicates repeated directories and symlink aliases within each harness.
+Pi and Oh My Pi share `PI_CODING_AGENT_DIR`. When both are selected, Memex
+counts a shared directory once, as Oh My Pi for a recognized Oh My Pi layout
+or an explicit `omp_paths` entry, otherwise as Pi. Selecting only one source
+uses all its directories.
+
+Indexing, source audits, and available usage reports use these directories.
+Keep the original files for rebuilds. The default Pi and Oh My Pi commands
+resume the selected file. Commands that resume by ID, such as `codex resume`,
+still use the active account and may not find archived sessions.
+
+`claude_paths` and [`antigravity_paths`](#antigravity-profiles) retain their
+existing behavior. Each replaces its provider's default list, so include the
+normal profile explicitly to keep it. [Claude Code](https://code.claude.com/docs/en/settings)
+uses `CLAUDE_CONFIG_DIR` for its profile. `ANTIGRAVITY_HOME` sets Memex's
+search location. The [Antigravity CLI reference](https://antigravity.google/docs/cli/reference/)
+does not document a matching home override. [Browser imports](browser-history.md)
+use snapshots saved by Memex.
 
 ### Antigravity profiles
 

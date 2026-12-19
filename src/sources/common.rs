@@ -86,6 +86,23 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Keep previously indexed default stores visible when a shell also selects
+/// a different native data directory. Explicit Memex overrides take priority.
+pub(crate) fn with_data_dir(default: PathBuf, variable: &str, suffix: &str) -> Vec<PathBuf> {
+    let mut roots = vec![default];
+    if let Some(dir) = std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let path = dir.join(suffix);
+        if path != roots[0] {
+            roots.push(path);
+            return crate::config::unique_roots(roots);
+        }
+    }
+    roots
+}
+
 pub fn parse_iso_millis(input: &str) -> Option<u64> {
     DateTime::parse_from_rfc3339(input)
         .ok()
@@ -102,6 +119,17 @@ pub fn timestamp_millis(value: &Value) -> u64 {
 
 pub fn jsonl_files(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     jsonl_files_with(roots, None)
+}
+
+/// A configured directory may also be below another root. Only parse each file once.
+pub(crate) fn discover_in_roots(
+    roots: &[PathBuf],
+    discover: impl Fn(&Path) -> Vec<super::SourceFile>,
+) -> Vec<super::SourceFile> {
+    let mut files: Vec<_> = roots.iter().flat_map(|root| discover(root)).collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.dedup_by(|a, b| a.path == b.path);
+    files
 }
 
 /// `.jsonl` files below `roots`, reusing directory stamps from `walk` when one is supplied.

@@ -22,7 +22,8 @@ pub fn matches_path(path: &str) -> bool {
         let root_session = (two_back == ".omp" || two_back == "omp")
             && previous == "agent"
             && component == "sessions";
-        let data_session = previous == "omp" && component == "sessions";
+        let data_session = component == "sessions"
+            && (previous == "omp" || (three_back == "omp" && two_back == "profiles"));
         let profile_session = (four_back == ".omp" || four_back == "omp")
             && three_back == "profiles"
             && previous == "agent"
@@ -75,7 +76,7 @@ pub fn agent_root() -> PathBuf {
     }
 }
 
-fn profile_session_roots(profiles_root: &Path) -> Vec<PathBuf> {
+fn profile_session_roots(profiles_root: &Path, xdg: bool) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(profiles_root) else {
         return Vec::new();
     };
@@ -86,31 +87,47 @@ fn profile_session_roots(profiles_root: &Path) -> Vec<PathBuf> {
                 .file_type()
                 .ok()
                 .filter(|kind| kind.is_dir())
-                .map(|_| entry.path().join("agent/sessions"))
+                .map(|_| entry.path())
+        })
+        .flat_map(|profile| {
+            // XDG profiles flatten the agent/ prefix. Retain the old
+            // layout as well for profiles copied from ~/.omp.
+            std::iter::once(profile.join("agent/sessions"))
+                .chain(xdg.then(|| profile.join("sessions")))
         })
         .collect()
 }
 
 pub(crate) fn session_roots() -> Vec<PathBuf> {
-    if std::env::var_os("PI_CODING_AGENT_DIR").is_some_and(|value| !value.is_empty()) {
-        return vec![agent_root().join("sessions")];
-    }
+    let override_dir = std::env::var_os("PI_CODING_AGENT_DIR").filter(|value| !value.is_empty());
     let root = config_root();
-    let mut roots = vec![root.join("agent/sessions")];
-    roots.extend(profile_session_roots(&root.join("profiles")));
+    let default = override_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("agent"));
+    let mut roots = vec![default.join("sessions")];
+    roots.extend(profile_session_roots(&root.join("profiles"), false));
 
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
         let data_root = PathBuf::from(data_home).join("omp");
-        roots.push(data_root.join("sessions"));
-        roots.extend(profile_session_roots(&data_root.join("profiles")));
+        if override_dir.is_none() {
+            roots.push(data_root.join("sessions"));
+        }
+        roots.extend(profile_session_roots(&data_root.join("profiles"), true));
     }
     roots.sort();
-    roots.dedup();
-    roots
+    crate::config::unique_roots(roots)
 }
 
 pub fn discover(walk: Option<&mut crate::ingest::directories::StampedWalk>) -> Vec<SourceFile> {
-    super::common::jsonl_files_with(session_roots(), walk)
+    discover_in(&session_roots(), walk)
+}
+
+pub(crate) fn discover_in(
+    roots: &[PathBuf],
+    walk: Option<&mut crate::ingest::directories::StampedWalk>,
+) -> Vec<SourceFile> {
+    super::common::jsonl_files_with(roots.iter().cloned(), walk)
         .into_iter()
         .map(|path| SourceFile {
             source: SourceKind::Omp,
@@ -213,7 +230,12 @@ mod tests {
         std::fs::create_dir_all(&sessions).unwrap();
         let transcript = sessions.join("session.jsonl");
         std::fs::write(&transcript, "{}\n").unwrap();
-        let _env = EnvVarGuard::set_os(&[("PI_CODING_AGENT_DIR", Some(temp.path().as_os_str()))]);
+        let _env = EnvVarGuard::set_os(&[
+            ("HOME", Some(temp.path().as_os_str())),
+            ("PI_CONFIG_DIR", None),
+            ("XDG_DATA_HOME", None),
+            ("PI_CODING_AGENT_DIR", Some(temp.path().as_os_str())),
+        ]);
 
         assert_eq!(
             discover(None),
