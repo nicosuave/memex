@@ -332,6 +332,8 @@ pub struct UserConfig {
     /// written to config.toml.
     #[serde(skip)]
     pub(crate) data_root: Option<PathBuf>,
+    /// Check automatically for Memex updates (default true).
+    pub update_check: Option<bool>,
     /// Embedding mode: true or "local", "remote", or false (default).
     pub embeddings: Option<EmbeddingsMode>,
     pub auto_index_on_search: Option<bool>,

@@ -31,7 +31,7 @@ use crate::watch::WatchMode;
 use crate::watch::{WatchService, watch_roots};
 use anyhow::{Context, Result, anyhow};
 use chrono::SecondsFormat;
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use regex::RegexBuilder;
 use rmcp::schemars::{self, JsonSchema};
@@ -86,7 +86,7 @@ pub struct Cli {
     /// Never prompt or open the TUI (agents may use this even with a PTY)
     #[arg(long, global = true)]
     non_interactive: bool,
-    /// Skip release availability checks; does not disable stale-skill warnings
+    /// Skip release checks (also MEMEX_NO_UPDATE_CHECK=1), keeping stale-skill warnings
     #[arg(long, global = true)]
     no_update_check: bool,
     /// Defaults to the interactive TUI when no command is given
@@ -1477,7 +1477,14 @@ enum IndexServiceCommand {
 
 pub fn run() -> Result<()> {
     crate::profiling::span!("cli.run");
-    let cli = Cli::parse();
+    let mut matches = Cli::command().get_matches();
+    // --root belongs to individual commands, sometimes nested (e.g. index stats).
+    // Retain it for the shared update check before clap consumes the arguments.
+    let update_root = std::iter::successors(Some(&matches), |m| m.subcommand().map(|(_, sub)| sub))
+        .find_map(|m| m.try_get_one::<PathBuf>("root").ok().flatten())
+        .cloned();
+    let cli = Cli::from_arg_matches_mut(&mut matches)
+        .unwrap_or_else(|error| error.format(&mut Cli::command()).exit());
     let interactive = interaction_allowed(
         cli.non_interactive,
         std::io::stdin().is_terminal(),
@@ -1485,10 +1492,10 @@ pub fn run() -> Result<()> {
         std::io::stderr().is_terminal(),
         agent_or_ci_environment(),
     );
-    let check_updates = !cli.no_update_check;
+    let check_updates = !cli.no_update_check && !env_flag("MEMEX_NO_UPDATE_CHECK");
     if cli.command.is_none() && !interactive {
         if check_updates {
-            print_update_notice(available_update().as_ref());
+            print_update_notice(available_update(None).as_ref());
         }
         warn_if_skill_outdated();
         Cli::command().print_help()?;
@@ -1518,7 +1525,7 @@ pub fn run() -> Result<()> {
         ));
     }
     if check_updates && command_reports_updates(&command) {
-        print_update_notice(available_update().as_ref());
+        print_update_notice(available_update(update_root).as_ref());
     }
     if matches!(command, Commands::Search { .. }) {
         warn_if_skill_outdated();
@@ -1661,11 +1668,13 @@ pub fn run() -> Result<()> {
                     "TUI requires an interactive human terminal; use `memex search` or `memex sessions` for agent/script output"
                 ));
             }
-            let update = check_updates.then(available_update).flatten();
+            let update = check_updates
+                .then(|| available_update(root.clone()))
+                .flatten();
             if let Some(update) = update.as_ref() {
                 print_update_notice(Some(update));
-                if confirm_update()? {
-                    perform_update(Some(&update.latest))?;
+                if confirm_update(&update.source)? {
+                    perform_update(&update.current_exe, &update.source, Some(&update.latest))?;
                     println!("Update finished. Run `memex` again to start the installed version.");
                     return Ok(());
                 }
@@ -2203,22 +2212,20 @@ pub fn run() -> Result<()> {
             run_skill_install(None, force.then_some(SkillWriteMode::Replace))?;
         }
         Commands::Update { yes } => {
-            anyhow::ensure!(
-                !cfg!(windows),
-                "on Windows, exit Memex and replace memex.exe with the new release, then run `memex skill update`"
-            );
+            let current_exe = std::env::current_exe()?.canonicalize()?;
+            let source = update_source(&current_exe)?;
             if !yes {
                 if !interactive {
                     return Err(anyhow!(
                         "update requires confirmation; use `memex update --yes` for a noninteractive update of memex and installed skills"
                     ));
                 }
-                if !confirm_update()? {
+                if !confirm_update(&source)? {
                     println!("Update cancelled.");
                     return Ok(());
                 }
             }
-            perform_update(None)?;
+            perform_update(&current_exe, &source, None)?;
         }
         Commands::Share {
             session_id,
@@ -6566,7 +6573,7 @@ fn skill_warnings(home: &Path) -> Vec<String> {
     }
     if !differing.is_empty() {
         warnings.push(format!(
-            "memex-search skill is outdated or locally modified ({}). Run `memex skill status` to inspect, or `memex skill update` to replace installed copies with this version. Use `memex update --yes` to update both memex and its skills.",
+            "memex-search skill is outdated or locally modified ({}). Run `memex skill status` to inspect, or `memex skill update` to replace installed copies with this version.",
             differing.join(", ")
         ));
     }
@@ -8768,11 +8775,13 @@ fn agent_or_ci_environment() -> bool {
         "CLAUDE_CODE_ENTRYPOINT",
     ]
     .iter()
-    .any(|name| {
-        std::env::var_os(name).is_some_and(|value| {
-            let value = value.to_string_lossy();
-            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
-        })
+    .any(|name| env_flag(name))
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| {
+        let value = value.to_string_lossy();
+        !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
     })
 }
 
@@ -8822,11 +8831,9 @@ fn homebrew_formula(current_exe: &Path) -> Result<String> {
     }
 }
 
-fn confirm_update() -> Result<bool> {
+fn confirm_update(source: &UpdateSource) -> Result<bool> {
     use dialoguer::{Confirm, theme::ColorfulTheme};
-    let current_exe = std::env::current_exe()?.canonicalize()?;
-    if homebrew_executable(&current_exe) {
-        let formula = homebrew_formula(&current_exe)?;
+    if let UpdateSource::Homebrew { formula } = source {
         eprintln!("brew update && brew upgrade {formula}");
     }
     eprintln!(
@@ -8834,7 +8841,7 @@ fn confirm_update() -> Result<bool> {
     );
     Ok(Confirm::with_theme(&ColorfulTheme::default())
         .with_prompt("Update memex and its installed skills now?")
-        .default(true)
+        .default(false)
         .interact()?)
 }
 
@@ -8998,28 +9005,24 @@ fn update_release(current_exe: &Path, latest: &str) -> Result<()> {
     refresh_installed_skills(current_exe)
 }
 
-fn perform_update(known_latest: Option<&str>) -> Result<()> {
-    let current_exe = std::env::current_exe()?.canonicalize()?;
-    anyhow::ensure!(
-        !daemon_upgrade::nix_store(&current_exe),
-        "Nix manages this installation. Update the flake/profile and activate your NixOS or Home Manager configuration; memex update cannot replace an immutable Nix store binary. For a profile-owned daemon, run `memex daemon reconcile` after upgrading the profile."
-    );
-    if homebrew_executable(&current_exe) {
-        let brew = find_in_path("brew").ok_or_else(|| {
-            anyhow!("Homebrew manages this installation, but brew is not on PATH")
-        })?;
-        let formula = homebrew_formula(&current_exe)?;
-        update_homebrew(&brew, &formula, known_latest)?;
-    } else {
-        let fetched;
-        let latest = match known_latest {
-            Some(latest) => latest,
-            None => {
-                fetched = fetch_latest_version()?;
-                &fetched
-            }
-        };
-        update_release(&current_exe, latest)?;
+fn perform_update(
+    current_exe: &Path,
+    source: &UpdateSource,
+    known_latest: Option<&str>,
+) -> Result<()> {
+    match source {
+        UpdateSource::Homebrew { formula } => {
+            let brew = homebrew_brew(current_exe)
+                .context("Homebrew manages this installation, but brew is not available")?;
+            update_homebrew(&brew, formula, known_latest)?;
+        }
+        UpdateSource::Release => {
+            let latest = match known_latest {
+                Some(latest) => latest.to_owned(),
+                None => fetch_latest_version()?,
+            };
+            update_release(current_exe, &latest)?;
+        }
     }
     Ok(())
 }
@@ -9106,17 +9109,99 @@ impl UpdateSource {
     }
 }
 
-/// Returns None when a Homebrew keg's formula cannot be identified; such an
-/// installation gets no check rather than falling back to GitHub releases.
-fn update_source(current_exe: &Path) -> Option<UpdateSource> {
-    if cfg!(windows) {
-        return None;
+/// An unsupported installation gets no automatic check or prompt. Explicit
+/// updates surface the same decision before confirmation or network access.
+fn update_source(current_exe: &Path) -> Result<UpdateSource> {
+    anyhow::ensure!(
+        !cfg!(windows),
+        "on Windows, exit Memex and replace memex.exe with the new release, then run `memex skill update`"
+    );
+    anyhow::ensure!(
+        !daemon_upgrade::nix_store(current_exe),
+        "Nix manages this installation. Update the flake/profile and activate your NixOS or Home Manager configuration; memex update cannot replace an immutable Nix store binary. For a profile-owned daemon, run `memex daemon reconcile` after upgrading the profile."
+    );
+    if homebrew_executable(current_exe) {
+        return Ok(UpdateSource::Homebrew {
+            formula: homebrew_formula(current_exe)?,
+        });
     }
-    if !homebrew_executable(current_exe) {
-        return Some(UpdateSource::Release);
+    if let Some(manager) = package_manager(current_exe) {
+        anyhow::bail!(
+            "{} is managed by {manager}. Upgrade Memex through {manager}, then run `memex skill update`.",
+            current_exe.display()
+        );
     }
-    let formula = homebrew_formula(current_exe).ok()?;
-    Some(UpdateSource::Homebrew { formula })
+    #[cfg(unix)]
+    anyhow::ensure!(
+        can_replace_binary(current_exe),
+        "Cannot safely replace {}. Use your package manager or ask the installer to upgrade Memex, then run `memex skill update`.",
+        current_exe.display()
+    );
+    Ok(UpdateSource::Release)
+}
+
+fn package_manager(exe: &Path) -> Option<&'static str> {
+    let under = |var: &str, suffix: &str| {
+        std::env::var_os(var)
+            .filter(|v| !v.is_empty())
+            .is_some_and(|dir| {
+                let root = PathBuf::from(dir).join(suffix);
+                exe.starts_with(&root)
+                    || root.canonicalize().is_ok_and(|path| exe.starts_with(path))
+            })
+    };
+    if exe
+        .ancestors()
+        .any(|p| p.ends_with("mise/installs") || p.ends_with("installs/github-nicosuave-memex"))
+        || under("MISE_DATA_DIR", "installs")
+        || under("MISE_INSTALLS_DIR", "")
+        || under("MISE_INSTALL_STORE_DIR", "")
+    {
+        return Some("mise");
+    }
+    let bin = exe.parent()?;
+    if bin.ends_with(".cargo/bin")
+        || under("CARGO_HOME", "bin")
+        || under("CARGO_INSTALL_ROOT", "bin")
+        || (bin.ends_with("bin")
+            && bin.parent().is_some_and(|root| {
+                root.join(".crates2.json").is_file() || root.join(".crates.toml").is_file()
+            }))
+    {
+        return Some("Cargo");
+    }
+    if [
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/libexec",
+        "/bin",
+        "/sbin",
+        "/snap",
+        "/gnu/store",
+        "/opt/local/bin",
+    ]
+    .iter()
+    .any(|prefix| exe.starts_with(prefix))
+    {
+        return Some("your system package manager");
+    }
+    None
+}
+
+#[cfg(unix)]
+fn can_replace_binary(exe: &Path) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    // Replacement stages and renames a file in the parent. Also protect a
+    // read-only or foreign-owned executable even when its directory is writable.
+    exe.metadata()
+        .is_ok_and(|m| m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o200 != 0)
+        && exe.parent().is_some_and(|parent| {
+            std::ffi::CString::new(parent.as_os_str().as_bytes()).is_ok_and(|dir| unsafe {
+                libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) == 0
+            })
+        })
 }
 
 /// Prefer the brew that owns the keg's Cellar; service and agent PATHs often omit it.
@@ -9225,17 +9310,26 @@ fn latest_version_cached(
 struct AvailableUpdate {
     latest: String,
     source: UpdateSource,
+    current_exe: PathBuf,
 }
 
-fn available_update() -> Option<AvailableUpdate> {
-    let home = home_dir().ok()?;
+fn available_update(root: Option<PathBuf>) -> Option<AvailableUpdate> {
+    // An opt-out at home applies to every invocation. A custom data root
+    // can also opt out. Never trigger a check if a config can't be read.
+    let default_paths = Paths::new(None).ok()?;
+    if UserConfig::load(&default_paths).ok()?.update_check == Some(false)
+        || (root.is_some()
+            && UserConfig::load(&Paths::new(root).ok()?).ok()?.update_check == Some(false))
+    {
+        return None;
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
     let current_exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let source = update_source(&current_exe)?;
-    let cache = home.join(".memex/update-check.json");
+    let source = update_source(&current_exe).ok()?;
+    let cache = default_paths.root.join("update-check.json");
     let latest = match &source {
         UpdateSource::Release => {
             latest_version_cached(&cache, &source.cache_key(), now, fetch_latest_version)
@@ -9246,12 +9340,15 @@ fn available_update() -> Option<AvailableUpdate> {
             })
         }
     }?;
-    is_newer_version(env!("CARGO_PKG_VERSION"), &latest)
-        .then_some(AvailableUpdate { latest, source })
+    is_newer_version(env!("CARGO_PKG_VERSION"), &latest).then_some(AvailableUpdate {
+        latest,
+        source,
+        current_exe,
+    })
 }
 
 fn print_update_notice(update: Option<&AvailableUpdate>) {
-    let Some(AvailableUpdate { latest, source }) = update else {
+    let Some(AvailableUpdate { latest, source, .. }) = update else {
         return;
     };
     let current = env!("CARGO_PKG_VERSION");
@@ -9788,6 +9885,28 @@ mod tests {
         ] {
             assert!(!homebrew_executable(Path::new(path)));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_refuses_system_paths_and_read_only_files() {
+        use std::os::unix::fs::PermissionsExt;
+        for path in ["/usr/bin/memex", "/bin/memex", "/usr/lib/memex/bin/memex"] {
+            let error = update_source(Path::new(path)).unwrap_err();
+            assert!(
+                error.to_string().contains("system package manager"),
+                "{error}"
+            );
+        }
+        let error = update_source(Path::new("/nix/store/hash-memex/bin/memex")).unwrap_err();
+        assert!(error.to_string().contains("Nix manages"));
+        let temp = TempDir::new().unwrap();
+        let binary = temp.path().join("memex");
+        std::fs::write(&binary, "binary").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(update_source(&binary).is_err());
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(update_source(&binary).unwrap(), UpdateSource::Release);
     }
 
     #[test]

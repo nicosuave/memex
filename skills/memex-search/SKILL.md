@@ -228,9 +228,10 @@ turns or expose irrelevant private transcript content.
 ## Updates
 
 Use `--non-interactive` when invoking Memex from an agent, especially in a PTY.
-Update notices and stale-skill warnings still appear on stderr; searches never prompt
-or update anything. When updating is authorized, run `memex update --yes` to upgrade
-Memex and refresh existing skills. `memex skill status` inspects differing copies;
+Update notices and stale-skill warnings appear on stderr. Searches never prompt
+or update anything. When updating is authorized, `memex update --yes` upgrades
+standalone and Homebrew installs and refreshes existing skills. For other managed
+installs, use the original package manager. `memex skill status` inspects differing copies.
 `memex skill update` refreshes just the skills. Updates replace local skill edits,
 leave missing copies uninstalled, and require restarting the agent to load changes.
 

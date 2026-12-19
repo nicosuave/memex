@@ -180,6 +180,7 @@ keys.
 Create `~/.memex/config.toml` (or `<root>/config.toml` if you use `--root`):
 
 ```toml
+update_check = true  # set false to skip automatic release checks and prompts
 embeddings = true  # true or "local", "remote", false
 auto_index_on_search = true
 include_reasoning = false  # opt in to plaintext reasoning; encrypted/redacted payloads stay excluded

@@ -136,6 +136,7 @@ printf 'updated by installed binary\n' > "$HOME/.agents/skills/memex-search/SKIL
             .env("MEMEX_TEST_LOG", &self.log)
             .env("MEMEX_TEST_PREFIX", &self.prefix)
             .env("MEMEX_TEST_FAIL", "")
+            .env_remove("MEMEX_NO_UPDATE_CHECK")
             .env_remove("HOMEBREW_API_DOMAIN")
             .env_remove("MEMEX_TEST_BREW_INFO")
             .env_remove("MEMEX_TEST_FORMULA_JSON");
@@ -395,7 +396,7 @@ fn pty_output_closes_after_child_exit_while_command_is_alive() {
 fn bare_human_startup_accepts_cached_update_before_tui() {
     let fixture = Fixture::new();
     fixture.cache_update();
-    let output = run_pty(&mut fixture.command(), b"\r");
+    let output = run_pty(&mut fixture.command(), b"y\r");
     assert!(output.status.success(), "{}", output.output);
     assert!(
         output
@@ -415,11 +416,11 @@ fn bare_human_startup_accepts_cached_update_before_tui() {
 }
 
 #[test]
-fn declining_startup_update_enters_tui_without_mutation() {
+fn pressing_enter_declines_startup_update_and_enters_tui_without_mutation() {
     let fixture = Fixture::new();
     fixture.cache_update();
     // Ctrl-C is the global quit binding; plain 'q' is home-screen search input.
-    let output = run_pty_with_tui_input(&mut fixture.command(), b"n\r", b"\x03");
+    let output = run_pty_with_tui_input(&mut fixture.command(), b"\r", b"\x03");
     assert!(output.status.success(), "{}", output.output);
     assert!(
         output
@@ -434,6 +435,96 @@ fn declining_startup_update_enters_tui_without_mutation() {
             .join(".agents/skills/memex-search/SKILL.md")
             .exists()
     );
+}
+
+#[test]
+fn managed_installations_skip_checks_and_refuse_explicit_updates() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    for (path, owner) in [
+        (
+            ".local/share/mise/installs/github-nicosuave-memex/0.39.0/memex",
+            "mise",
+        ),
+        ("tools/custom-mise/memex/0.39.0/bin/memex", "mise"),
+        (".cargo/bin/memex", "Cargo"),
+        ("rust-tools/bin/memex", "Cargo"),
+    ] {
+        let mut fixture = Fixture::standalone();
+        let installed = fixture.home.join(path);
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::hard_link(&fixture.cellar_memex, &installed).unwrap();
+        let before = std::fs::metadata(&installed).unwrap().ino();
+        // An invocation through a user-managed link must respect the owner of its target.
+        fixture.cellar_memex = fixture.home.join("memex");
+        symlink(&installed, &fixture.cellar_memex).unwrap();
+        let command = || {
+            let mut cmd = fixture.command();
+            cmd.env("MISE_INSTALLS_DIR", fixture.home.join("tools/custom-mise"))
+                .env("CARGO_HOME", fixture.home.join("rust-tools"));
+            cmd
+        };
+        let startup = run_pty_with_tui_input(&mut command(), b"", b"\x03");
+        assert!(startup.status.success(), "{}", startup.output);
+        assert!(startup.output.contains("\u{1b}[?1049h"));
+        assert!(
+            !startup
+                .output
+                .contains("Update memex and its installed skills now?")
+        );
+        let output = run(command().args(["update", "--yes"]));
+        assert!(!output.status.success(), "{path}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(owner), "{stderr}");
+        assert!(stderr.contains("memex skill update"), "{stderr}");
+        assert!(fixture.log().is_empty(), "{path}: {}", fixture.log());
+        assert_eq!(std::fs::metadata(&installed).unwrap().ino(), before);
+    }
+}
+
+#[test]
+fn disabled_checks_skip_requests_and_cached_prompts_but_allow_explicit_update() {
+    let fixture = Fixture::new();
+    let output = run(fixture.command().env("MEMEX_NO_UPDATE_CHECK", "1"));
+    assert!(output.status.success());
+    assert!(fixture.log().is_empty());
+
+    fixture.cache_update();
+    let config = "update_check = false\nauto_index_on_search = false\n";
+    std::fs::write(fixture.root.join("config.toml"), config).unwrap();
+    let mut tui = fixture.command();
+    tui.args(["tui", "--root"]).arg(&fixture.root);
+    let output = run_pty_with_tui_input(&mut tui, b"", b"\x03");
+    assert!(output.status.success(), "{}", output.output);
+    assert!(output.output.contains("\u{1b}[?1049h"));
+    assert!(!output.output.contains("update: memex"));
+
+    let output = run(fixture
+        .command()
+        .args(["index", "stats", "--root"])
+        .arg(&fixture.root));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("update: memex"));
+
+    std::fs::write(fixture.home.join(".memex/config.toml"), config).unwrap();
+    let output = run(&mut fixture.command());
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("update: memex"));
+    assert!(fixture.log().is_empty());
+    let output = run(fixture
+        .command()
+        .env("MEMEX_NO_UPDATE_CHECK", "1")
+        .args(["update", "--yes"]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fixture.log().contains("brew upgrade nicosuave/tap/memex"));
 }
 
 #[test]
