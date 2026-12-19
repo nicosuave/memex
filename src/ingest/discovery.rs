@@ -15,6 +15,7 @@ pub(super) struct TranscriptDiscovery {
     pub total_bytes: u64,
     pub session_ids: HashSet<String>,
     pub superseded_projections: HashSet<String>,
+    openclaw: SessionDatabaseDiscovery,
     antigravity_profiles: Vec<PathBuf>,
 }
 
@@ -83,8 +84,35 @@ pub(super) fn discover_transcripts(
             walk.as_deref_mut(),
         ));
     }
-    if options.include_openclaw && full_scan {
-        files.extend(sources::openclaw::discover_in(&roots(SourceKind::OpenClaw)));
+    let mut superseded_projections = HashSet::new();
+    let mut openclaw = SessionDatabaseDiscovery::default();
+    if options.include_openclaw {
+        if full_scan {
+            files.extend(sources::openclaw::physical_files(&roots(
+                SourceKind::OpenClaw,
+            )));
+        }
+        let databases: Vec<_> = files
+            .extract_if(.., |file| {
+                file.source == SourceKind::OpenClaw && sources::openclaw::is_database(&file.path)
+            })
+            .collect();
+        if !full_scan {
+            for database in &databases {
+                files.extend(sources::openclaw::legacy_files(&database.path));
+            }
+        }
+        openclaw = discover_openclaw(
+            options,
+            excluder,
+            state,
+            databases,
+            &mut superseded_projections,
+        )?;
+        files.retain(|file| {
+            file.source != SourceKind::OpenClaw
+                || !superseded_projections.contains(file.path.to_string_lossy().as_ref())
+        });
     }
     if options.include_copilot && full_scan {
         files.extend(sources::copilot::discover_in(&roots(SourceKind::Copilot)));
@@ -134,7 +162,6 @@ pub(super) fn discover_transcripts(
 
     // A watcher hint names the file that changed, not necessarily the projection
     // that owns its conversation. Resolve ownership here for both scan modes.
-    let mut superseded_projections = HashSet::new();
     // A session indexed from its archive moves back to a plain original that reappears.
     superseded_projections.extend(
         shadowed_rollouts
@@ -348,6 +375,7 @@ pub(super) fn discover_transcripts(
         total_bytes: 0,
         session_ids,
         superseded_projections,
+        openclaw,
         antigravity_profiles,
     };
     for observation in observations {
@@ -513,6 +541,11 @@ fn journal_hints(
             if options.include_goose {
                 paths.extend(crate::sources::goose::db_paths_for(
                     &options.extra_paths.roots(SourceKind::Goose),
+                ));
+            }
+            if options.include_openclaw {
+                paths.extend(crate::sources::openclaw::database_paths(
+                    &options.extra_paths.roots(SourceKind::OpenClaw),
                 ));
             }
             crate::profiling::count!("journal.hints", paths.len());
@@ -1392,6 +1425,122 @@ pub(super) fn discover_kilocode(
     Ok(result)
 }
 
+/// A database and its sibling JSONL directory share one namespace. Reconcile
+/// each selected agent independently, including on WAL-only refreshes.
+fn discover_openclaw(
+    options: &IngestOptions,
+    excluder: &PathExcluder,
+    state: &mut CheckpointSession,
+    databases: Vec<crate::sources::SourceFile>,
+    superseded: &mut HashSet<String>,
+) -> Result<SessionDatabaseDiscovery> {
+    use crate::sources::openclaw;
+    let mut result = SessionDatabaseDiscovery::default();
+    let mut current = HashSet::new();
+    let source = SourceKind::OpenClaw;
+    let parser_version = options.index_state_version(source);
+    for file in databases {
+        let database = file.path;
+        let alias = database.canonicalize().ok();
+        if excluder.is_excluded(&database)
+            || alias
+                .as_ref()
+                .is_some_and(|path| excluder.is_excluded(path))
+        {
+            result.reconciled_databases.insert(database);
+            continue;
+        }
+        let Ok(inventory) = openclaw::inventory(&database) else {
+            result
+                .diagnostics
+                .unreadable_sources
+                .push(database.display().to_string());
+            result.files_skipped += 1;
+            continue;
+        };
+        for id in inventory
+            .archived
+            .iter()
+            .chain(inventory.sessions.iter().map(|session| &session.id))
+        {
+            if let Some(path) = openclaw::legacy_path(&database, id)
+                && path.is_file()
+            {
+                superseded.insert(path.to_string_lossy().into_owned());
+            }
+        }
+        let keys = inventory
+            .sessions
+            .iter()
+            .map(|s| {
+                openclaw::virtual_path(&database, &s.id)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        state.preload(&keys, FileLoadScope::Targeted)?;
+        for (session, key) in inventory.sessions.into_iter().zip(keys) {
+            let path = PathBuf::from(&key);
+            if excluder.is_excluded(&path)
+                || alias.as_ref().is_some_and(|alias| {
+                    excluder.is_excluded(&openclaw::virtual_path(alias, &session.id))
+                })
+            {
+                result.files_skipped += 1;
+                continue;
+            }
+            current.insert(key.clone());
+            let Some((fingerprint, size)) = session.fingerprint else {
+                result.diagnostics.unreadable_sources.push(key);
+                result.files_skipped += 1;
+                continue;
+            };
+            result.files_scanned += 1;
+            result.total_bytes += size;
+            let identity = FileIdentity {
+                source_metadata_sha256: Some(fingerprint),
+                ..FileIdentity::default()
+            };
+            let change =
+                plan::classify_file(source, size, 0, &identity, parser_version, state.file(&key));
+            if change == FileChange::Unchanged {
+                result.files_skipped += 1;
+                result.unchanged_identities.push((key, identity));
+                continue;
+            }
+            result.tasks.push(FileTask {
+                path,
+                source,
+                offset: 0,
+                turn_id: 0,
+                legacy_turn_id: None,
+                size,
+                mtime: 0,
+                change,
+                pending_tool_calls: HashMap::new(),
+                identity,
+                parser_version,
+                codex_metadata_offsets: None,
+                claude_background: None,
+                claude_agent_copies: Vec::new(),
+            });
+        }
+        result.reconciled_databases.insert(database);
+    }
+    if !result.reconciled_databases.is_empty() {
+        for key in state.file_keys()? {
+            if let Some((owner, _)) = openclaw::split_virtual_path(Path::new(&key))
+                && result.reconciled_databases.contains(&owner)
+                && !current.contains(&key)
+            {
+                state.delete_file(&key);
+                result.missing_paths.push(key);
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn has_indexed_goose_sessions(state: &CheckpointSession, database: &Path) -> Result<bool> {
     // Recovery hides pending paths from the working checkpoint. A first
     // interrupted publication may leave only the intent as ownership evidence.
@@ -2237,6 +2386,7 @@ pub(super) fn prepare_refresh(
                 && crate::sources::zcode::split_virtual_path(Path::new(key)).is_none()
                 && crate::sources::kilocode::split_virtual_path(Path::new(key)).is_none()
                 && crate::sources::goose::split_virtual_path(Path::new(key)).is_none()
+                && crate::sources::openclaw::split_virtual_path(Path::new(key)).is_none()
         });
         Some((
             directories::StampedWalk::new(previous, known.map(PathBuf::from)),
@@ -2384,6 +2534,7 @@ pub(super) fn prepare_refresh(
     let mut missing_sessions = Vec::new();
     let mut database_diagnostics = crate::sources::ParseDiagnostics::default();
     for database in [
+        transcripts.openclaw,
         discover_bob(options, &excluder, &mut state, bob_selected.as_deref())?,
         discover_zcode(options, &excluder, &mut state, zcode_selected.as_deref())?,
         discover_kilocode(options, &excluder, &mut state, kilocode_selected.as_deref())?,
@@ -2509,6 +2660,15 @@ pub(super) fn prepare_refresh(
             // Goose virtual paths sit beside sessions.db rather than beneath it.
             // Their absence on disk says nothing about whether the session exists.
             if crate::sources::goose::split_virtual_path(Path::new(&path)).is_some() {
+                continue;
+            }
+            if let Some((database, _)) =
+                crate::sources::openclaw::split_virtual_path(Path::new(&path))
+            {
+                if options.include_openclaw && absent_from_readable_parent(&database) {
+                    state.delete_file(&path);
+                    missing_state_paths.push(path);
+                }
                 continue;
             }
             if let Ok(false) = Path::new(&path).try_exists()
@@ -2750,6 +2910,7 @@ fn virtual_database(path: &Path) -> Option<PathBuf> {
         .or_else(|| crate::sources::zcode::split_virtual_path(path))
         .or_else(|| crate::sources::kilocode::split_virtual_path(path))
         .or_else(|| crate::sources::goose::split_virtual_path(path))
+        .or_else(|| crate::sources::openclaw::split_virtual_path(path))
         .map(|(database, _)| database)
 }
 

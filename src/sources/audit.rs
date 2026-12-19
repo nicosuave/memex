@@ -40,7 +40,7 @@ pub fn audit_installed_sources(
             SourceKind::Opencode => super::opencode::usage_files_in(&roots),
             SourceKind::Cursor => paths(super::cursor::discover_in(&roots)),
             SourceKind::Pi => paths(super::pi::discover(&roots, None)),
-            SourceKind::OpenClaw => paths(super::openclaw::discover_in(&roots)),
+            SourceKind::OpenClaw => paths(super::openclaw::physical_files(&roots)),
             SourceKind::Copilot => paths(super::copilot::discover_in(&roots)),
             SourceKind::Omp => paths(super::omp::discover_in(&roots, None)),
             SourceKind::Grok => paths(super::grok::discover_in(&roots)),
@@ -91,6 +91,9 @@ fn audit_files(source: SourceKind, files: &[PathBuf]) -> SourceAudit {
             // Audit must not reinterpret the database as JSON, and in particular
             // must not read transcript/message columns: count the file, skip
             // content.
+            continue;
+        }
+        if source == SourceKind::OpenClaw && super::openclaw::is_database(path) {
             continue;
         }
         if source == SourceKind::Opencode && path.extension().is_some_and(|ext| ext == "db") {
@@ -272,7 +275,11 @@ fn record_semantics(source: SourceKind, value: &Value, top_level: &str, audit: &
         }
         SourceKind::Jcode => record_jcode_semantics(value, audit),
         SourceKind::Kiro => {
-            if let Some(kind) = value.pointer("/payload/type").and_then(Value::as_str) {
+            if let Some(kind) = value
+                .pointer("/payload/type")
+                .or_else(|| value.get("kind"))
+                .and_then(Value::as_str)
+            {
                 increment(&mut audit.semantic_types, kind);
             }
         }

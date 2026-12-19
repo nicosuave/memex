@@ -829,6 +829,7 @@ pub(crate) fn validate_partition(
                     | SourceFilter::Opencode
                     | SourceFilter::Bob
                     | SourceFilter::Goose
+                    | SourceFilter::OpenClaw
                     | SourceFilter::Kilocode
                     | SourceFilter::Zcode
                     | SourceFilter::Kiro

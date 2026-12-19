@@ -1,4 +1,5 @@
-//! Kiro CLI's session.json metadata and append-only messages.jsonl transcripts.
+//! Kiro CLI's flat V2 and per-session V3 JSONL transcripts.
+mod v2;
 use super::{IndexParseOutput, IndexParseState, ParseDiagnostics, ParserVersions, SourceFile};
 use crate::types::{Record, RecordLinks, SourceKind};
 use anyhow::Result;
@@ -10,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use walkdir::WalkDir;
 
 pub const VERSIONS: ParserVersions = ParserVersions {
-    // Refresh analytics for archived workspace project grouping.
-    identity: 2,
+    // Discover flat V2 sessions alongside V3.
+    identity: 3,
     index: 2,
     usage: 1,
 };
@@ -36,7 +37,11 @@ pub(crate) fn session_roots() -> Vec<PathBuf> {
 
 pub fn matches_path(path: &str) -> bool {
     let path = path.replace('\\', "/");
-    path.contains("/.kiro/sessions/") && path.ends_with("/messages.jsonl")
+    path.contains("/.kiro/sessions/")
+        && (path.ends_with("/messages.jsonl")
+            || path
+                .rsplit_once("/.kiro/sessions/cli/")
+                .is_some_and(|(_, name)| !name.contains('/') && name.ends_with(".jsonl")))
 }
 
 pub fn discover() -> Vec<SourceFile> {
@@ -49,11 +54,18 @@ pub(crate) fn discover_in(roots: &[PathBuf]) -> Vec<SourceFile> {
 
 fn discover_from_root(root: &Path) -> Vec<SourceFile> {
     WalkDir::new(root)
-        .min_depth(3)
+        .min_depth(2)
         .max_depth(3)
         .into_iter()
         .flatten()
-        .filter(|entry| entry.file_type().is_file() && entry.file_name() == "messages.jsonl")
+        .filter(|entry| {
+            entry.file_type().is_file()
+                && match entry.depth() {
+                    2 => v2::is_transcript(entry.path()),
+                    3 => entry.file_name() == "messages.jsonl",
+                    _ => false,
+                }
+        })
         .map(|entry| SourceFile {
             source: SourceKind::Kiro,
             path: entry.into_path(),
@@ -78,6 +90,9 @@ fn string(value: &Value, key: &str) -> Option<String> {
 }
 
 fn metadata(path: &Path) -> Metadata {
+    if v2::is_transcript(path) {
+        return v2::metadata(path, &v2::sidecar(path));
+    }
     let value = std::fs::read(path.with_file_name("session.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -111,6 +126,9 @@ pub(crate) fn metadata_fingerprint(path: &Path) -> String {
 }
 
 pub(crate) fn parse_usage_file(path: &Path) -> Result<super::UsageParseOutput> {
+    if v2::is_transcript(path) {
+        return v2::usage(path);
+    }
     let meta = metadata(path);
     let session_id = meta.id.unwrap_or_else(|| {
         path.parent()
@@ -282,6 +300,12 @@ pub(crate) fn parse_index_records(
 ) -> Result<IndexParseOutput> {
     let mut reader = BufReader::new(std::fs::File::open(path)?);
     reader.seek(SeekFrom::Start(state.offset))?;
+    let flat = v2::is_transcript(path);
+    let mut last_timestamp = if flat && state.offset > 0 {
+        v2::previous_timestamp(reader.get_ref(), state.offset)?
+    } else {
+        0
+    };
     let mut offset = state.offset;
     let mut turn_id = state.turn_id;
     let mut pending_tool_calls = state.pending_tool_calls;
@@ -326,161 +350,188 @@ pub(crate) fn parse_index_records(
             diagnostics.non_object_json_lines += 1;
             continue;
         }
-        let payload = &value["payload"];
-        let event_type = payload["type"].as_str().unwrap_or("missing_payload_type");
-        let mut record = Record {
-            source: SourceKind::Kiro,
-            doc_id: 0,
-            ts: value["timestamp"]
-                .as_str()
-                .and_then(super::common::parse_iso_millis)
-                .unwrap_or(0),
-            project: project.clone(),
-            session_id: session_id.clone(),
-            turn_id,
-            role: String::new(),
-            text: String::new(),
-            tool_name: None,
-            tool_input: None,
-            tool_output: None,
-            links: RecordLinks {
-                event_id: string(&value, "id"),
-                parent_session_id: meta.parent.clone(),
-                conversation_kind: Some(kind.into()),
-                ..RecordLinks::default()
-            },
-            source_path: path.to_string_lossy().into_owned(),
+        let normalized;
+        let (payloads, event_id, ts) = if flat {
+            if let Some(ts) = v2::timestamp(&value) {
+                last_timestamp = ts;
+            }
+            normalized = v2::payloads(&value, &mut diagnostics);
+            (
+                normalized.as_slice(),
+                string(&value["data"], "message_id")
+                    .or_else(|| Some(format!("offset:{}", offset - read as u64))),
+                last_timestamp,
+            )
+        } else {
+            (
+                std::slice::from_ref(&value["payload"]),
+                string(&value, "id"),
+                value["timestamp"]
+                    .as_str()
+                    .and_then(super::common::parse_iso_millis)
+                    .unwrap_or(0),
+            )
         };
-        match event_type {
-            "user" | "assistant" => {
-                record.role = event_type.into();
-                if event_type == "assistant" {
-                    match payload["operationType"]
-                        .as_str()
-                        .unwrap_or("missing_operation_type")
-                    {
-                        "Say" => {}
-                        "Reasoning" if include_reasoning => record.role = "reasoning".into(),
-                        "Reasoning" => continue,
-                        "Summary" => {
-                            record.links.conversation_kind = Some("compaction".into());
-                            record.links.thread_source = Some("compaction".into());
-                        }
-                        unknown => {
-                            diagnostics.increment_unknown_semantic(unknown);
-                            continue;
+        for (block, payload) in payloads.iter().enumerate() {
+            // V2 can bundle several calls to the same tool (and their
+            // results) under one message ID. Keep each record addressable.
+            let block_id = if payloads.len() > 1 {
+                event_id.as_ref().map(|id| format!("{id}:{block}"))
+            } else {
+                event_id.clone()
+            };
+            let event_type = payload["type"].as_str().unwrap_or("missing_payload_type");
+            let mut record = Record {
+                source: SourceKind::Kiro,
+                doc_id: 0,
+                ts,
+                project: project.clone(),
+                session_id: session_id.clone(),
+                turn_id,
+                role: String::new(),
+                text: String::new(),
+                tool_name: None,
+                tool_input: None,
+                tool_output: None,
+                links: RecordLinks {
+                    event_id: block_id,
+                    parent_session_id: meta.parent.clone(),
+                    conversation_kind: Some(kind.into()),
+                    ..RecordLinks::default()
+                },
+                source_path: path.to_string_lossy().into_owned(),
+            };
+            match event_type {
+                "user" | "assistant" => {
+                    record.role = event_type.into();
+                    if event_type == "assistant" {
+                        match payload["operationType"]
+                            .as_str()
+                            .unwrap_or("missing_operation_type")
+                        {
+                            "Say" => {}
+                            "Reasoning" if include_reasoning => record.role = "reasoning".into(),
+                            "Reasoning" => continue,
+                            "Summary" => {
+                                record.links.conversation_kind = Some("compaction".into());
+                                record.links.thread_source = Some("compaction".into());
+                            }
+                            unknown => {
+                                diagnostics.increment_unknown_semantic(unknown);
+                                continue;
+                            }
                         }
                     }
+                    record.text = string(payload, "content").unwrap_or_default();
+                    if record.role == "user" || payload["operationType"] == "Say" {
+                        record.links.source_content = source_content(payload)?;
+                    }
+                    if record.text.trim().is_empty() && record.links.source_content.is_none() {
+                        continue;
+                    }
+                    if event_type == "user" {
+                        turn_id += 1;
+                        record.turn_id = turn_id;
+                    }
                 }
-                record.text = string(payload, "content").unwrap_or_default();
-                if record.role == "user" || payload["operationType"] == "Say" {
-                    record.links.source_content = source_content(payload)?;
-                }
-                if record.text.trim().is_empty() && record.links.source_content.is_none() {
-                    continue;
-                }
-                if event_type == "user" {
-                    turn_id += 1;
-                    record.turn_id = turn_id;
-                }
-            }
-            "tool_call" | "sub_agent_start" => {
-                let subagent = event_type == "sub_agent_start";
-                let call_id = string(
-                    payload,
-                    if subagent {
-                        "subSessionId"
-                    } else {
-                        "toolCallId"
-                    },
-                );
-                record.role = "tool_use".into();
-                record.tool_name = if subagent {
-                    Some(format!(
-                        "subagent:{}",
-                        payload["subAgentName"].as_str().unwrap_or("unknown")
-                    ))
-                } else {
-                    string(payload, "toolName")
-                };
-                record.tool_input = if subagent {
-                    string(payload, "prompt")
-                } else {
-                    payload.get("args").map(|v| v.to_string())
-                };
-                record.text = record.tool_input.clone().unwrap_or_default();
-                record.links.source_tool_use_id = call_id.clone();
-                record.doc_id = next_doc_id.fetch_add(1, Ordering::SeqCst);
-                if let Some(id) = call_id {
-                    let pending = super::common::pending_tool_call(
-                        record.tool_name.clone(),
-                        record.links.event_id.clone(),
-                        record.doc_id,
-                        record.ts,
-                        record.tool_input.as_deref(),
-                        &record.links,
-                        &session_id,
+                "tool_call" | "sub_agent_start" => {
+                    let subagent = event_type == "sub_agent_start";
+                    let call_id = string(
+                        payload,
+                        if subagent {
+                            "subSessionId"
+                        } else {
+                            "toolCallId"
+                        },
                     );
-                    if pending_tool_calls.insert(id, pending).is_some() {
-                        diagnostics.duplicate_tool_calls += 1;
-                    }
-                }
-                emit(record)?;
-                continue;
-            }
-            "tool_result" | "sub_agent_complete" => {
-                let subagent = event_type == "sub_agent_complete";
-                let call_id = string(
-                    payload,
-                    if subagent {
-                        "subSessionId"
+                    record.role = "tool_use".into();
+                    record.tool_name = if subagent {
+                        Some(format!(
+                            "subagent:{}",
+                            payload["subAgentName"].as_str().unwrap_or("unknown")
+                        ))
                     } else {
-                        "toolCallId"
-                    },
-                );
-                let pending = call_id
-                    .as_ref()
-                    .and_then(|id| pending_tool_calls.remove(id));
-                if pending.is_none() {
-                    diagnostics.orphan_tool_results += 1;
-                }
-                record.role = "tool_result".into();
-                record.tool_name = pending.as_ref().and_then(|p| p.tool_name.clone());
-                record.links.parent_event_id = pending.and_then(|p| p.tool_use_event_id);
-                record.links.parent_tool_use_id = call_id;
-                record.tool_output = payload
-                    .get(if subagent { "response" } else { "content" })
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| v.to_string())
-                    });
-                record.text = record.tool_output.clone().unwrap_or_default();
-            }
-            "steering_inclusion" => {
-                record.links.source_content = source_content(payload)?;
-                if record.links.source_content.is_none() {
+                        string(payload, "toolName")
+                    };
+                    record.tool_input = if subagent {
+                        string(payload, "prompt")
+                    } else {
+                        payload.get("args").map(|v| v.to_string())
+                    };
+                    record.text = record.tool_input.clone().unwrap_or_default();
+                    record.links.source_tool_use_id = call_id.clone();
+                    record.doc_id = next_doc_id.fetch_add(1, Ordering::SeqCst);
+                    if let Some(id) = call_id {
+                        let pending = super::common::pending_tool_call(
+                            record.tool_name.clone(),
+                            record.links.event_id.clone(),
+                            record.doc_id,
+                            record.ts,
+                            record.tool_input.as_deref(),
+                            &record.links,
+                            &session_id,
+                        );
+                        if pending_tool_calls.insert(id, pending).is_some() {
+                            diagnostics.duplicate_tool_calls += 1;
+                        }
+                    }
+                    emit(record)?;
                     continue;
                 }
-                record.role = "system".into();
+                "tool_result" | "sub_agent_complete" => {
+                    let subagent = event_type == "sub_agent_complete";
+                    let call_id = string(
+                        payload,
+                        if subagent {
+                            "subSessionId"
+                        } else {
+                            "toolCallId"
+                        },
+                    );
+                    let pending = call_id
+                        .as_ref()
+                        .and_then(|id| pending_tool_calls.remove(id));
+                    if pending.is_none() {
+                        diagnostics.orphan_tool_results += 1;
+                    }
+                    record.role = "tool_result".into();
+                    record.tool_name = pending.as_ref().and_then(|p| p.tool_name.clone());
+                    record.links.parent_event_id = pending.and_then(|p| p.tool_use_event_id);
+                    record.links.parent_tool_use_id = call_id;
+                    record.tool_output = payload
+                        .get(if subagent { "response" } else { "content" })
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| v.to_string())
+                        });
+                    record.text = record.tool_output.clone().unwrap_or_default();
+                }
+                "steering_inclusion" => {
+                    record.links.source_content = source_content(payload)?;
+                    if record.links.source_content.is_none() {
+                        continue;
+                    }
+                    record.role = "system".into();
+                }
+                "turn_start"
+                | "turn_end"
+                | "session_start"
+                | "session_metadata"
+                | "session_event"
+                | "ContextualHookInvoked"
+                | "pending_interaction"
+                | "interaction_resolved"
+                | "usage_summary"
+                | "tombstone" => continue,
+                unknown => {
+                    diagnostics.increment_unknown_top_level(unknown);
+                    continue;
+                }
             }
-            "turn_start"
-            | "turn_end"
-            | "session_start"
-            | "session_metadata"
-            | "session_event"
-            | "ContextualHookInvoked"
-            | "pending_interaction"
-            | "interaction_resolved"
-            | "usage_summary"
-            | "tombstone" => continue,
-            unknown => {
-                diagnostics.increment_unknown_top_level(unknown);
-                continue;
-            }
+            record.doc_id = next_doc_id.fetch_add(1, Ordering::SeqCst);
+            emit(record)?;
         }
-        record.doc_id = next_doc_id.fetch_add(1, Ordering::SeqCst);
-        emit(record)?;
     }
     Ok(IndexParseOutput {
         legacy_turn_id: None,
@@ -488,7 +539,7 @@ pub(crate) fn parse_index_records(
         turn_id,
         pending_tool_calls,
         session_id: Some(session_id),
-        session_cwd: session_cwd(path),
+        session_cwd: meta.cwd,
         diagnostics,
     })
 }
@@ -503,6 +554,136 @@ mod tests {
     fn event(id: &str, payload: Value) -> String {
         json!({"id": id, "timestamp": "2026-09-04T11:11:05.286Z", "payload": payload}).to_string()
             + "\n"
+    }
+
+    #[test]
+    fn flat_transcripts_use_their_own_sidecars_and_resume_after_partial_tool_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let cli = temp.path().join("cli");
+        fs::create_dir_all(cli.join("snapshots")).unwrap();
+        let path = cli.join("a.jsonl");
+        let prompt = json!({"version":"v1", "kind":"Prompt", "data":{
+            "message_id":"p", "meta":{"timestamp":1780665936},
+            "content":[{"kind":"text","data":"Inspect"},{"kind":"text","data":"this"}]
+        }});
+        let assistant = json!({"kind":"AssistantMessage","data":{
+            "message_id":"a","content":[
+                {"kind":"thinking","data":{"text":"private", "redactedContent":[1,2,3]}},
+                {"kind":"text","data":"Reading."},
+                {"kind":"toolUse","data":{"toolUseId":"u","name":"read","input":{"path":"a"}}}
+            ]
+        }});
+        let result = json!({"kind":"ToolResults","data":{
+            "message_id":"r","content":[{"kind":"toolResult","data":{
+                "toolUseId":"u","content":[{"kind":"text","data":"contents"},{"kind":"json","data":{"ok":true}}]
+            }}]
+        }});
+        let prefix = format!("{prompt}\n{assistant}\n");
+        fs::write(&path, format!("{prefix}{result}")).unwrap();
+        fs::write(cli.join("snapshots/a.jsonl"), "").unwrap();
+        fs::write(temp.path().join("other.jsonl"), "").unwrap();
+        fs::write(cli.join("session.json"), r#"{"workspacePaths":["/wrong"]}"#).unwrap();
+        let files = discover_from_root(temp.path());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, path);
+        assert!(matches_path("/home/user/.kiro/sessions/cli/a.jsonl"));
+        assert!(!matches_path(
+            "/home/user/.kiro/sessions/cli/snapshots/a.jsonl"
+        ));
+        let missing = metadata_fingerprint(&path);
+        assert_eq!(metadata(&path).id.as_deref(), Some("a"));
+        fs::write(
+            path.with_extension("json"),
+            r#"{"session_id":"actual","cwd":"/src/demo"}"#,
+        )
+        .unwrap();
+        assert_ne!(missing, metadata_fingerprint(&path));
+        let ids = AtomicU64::new(1);
+        let mut records = Vec::new();
+        let parsed = parse_index_records(&path, IndexParseState::default(), false, &ids, |r| {
+            records.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(parsed.offset, prefix.len() as u64);
+        assert_eq!(parsed.session_cwd.as_deref(), Some("/src/demo"));
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].session_id, "actual");
+        assert_eq!(records[0].text, "Inspect\nthis");
+        assert_eq!(records[1].text, "Reading.");
+        assert_eq!(records[2].tool_input.as_deref(), Some(r#"{"path":"a"}"#));
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"\n")
+            .unwrap();
+        let state = IndexParseState {
+            offset: parsed.offset,
+            turn_id: parsed.turn_id,
+            legacy_turn_id: parsed.legacy_turn_id,
+            pending_tool_calls: parsed.pending_tool_calls,
+        };
+        let appended = parse_index_records(&path, state, false, &ids, |r| {
+            records.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert!(appended.diagnostics.is_empty());
+        assert!(appended.pending_tool_calls.is_empty());
+        assert_eq!(records[3].tool_name.as_deref(), Some("read"));
+        assert_eq!(records[3].text, "contents\n{\"ok\":true}");
+        assert_eq!(records[3].links.parent_event_id, records[2].links.event_id);
+        assert_ne!(records[2].links.event_id, records[1].links.event_id);
+        assert!(
+            records
+                .iter()
+                .all(|r| r.turn_id == 1 && r.ts == 1780665936000)
+        );
+        let mut full = Vec::new();
+        parse_index_records(&path, IndexParseState::default(), true, &ids, |r| {
+            full.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(full.len(), records.len() + 1);
+        assert_eq!(full[1].role, "reasoning");
+        assert_eq!(full[1].text, "private");
+        assert_eq!(full[4].ts, records[3].ts);
+    }
+
+    #[test]
+    fn flat_session_usage_tracks_sidecar_metering_without_estimating_tokens() {
+        let temp = tempfile::tempdir().unwrap();
+        let cli = temp.path().join("cli");
+        fs::create_dir(&cli).unwrap();
+        let path = cli.join("id.jsonl");
+        fs::write(&path, "").unwrap();
+        let missing = parse_usage_file(&path).unwrap();
+        assert!(missing.events.is_empty());
+        assert!(!missing.deps[0].exists);
+        let data = json!({"session_id":"actual","cwd":"/repo",
+        "session_state":{"conversation_metadata":{"user_turn_metadatas":[
+            {"end_timestamp":"2026-06-05T13:25:57Z","message_ids":["p","a"],
+                "input_token_count":0,"output_token_count":0,
+                "metering_usage":[{"unit":"credit","value":0.5},{"unit":"credit","value":0.25}]},
+            {"end_timestamp":"2026-06-05T13:26:57Z","message_ids":["p2"],
+                "input_token_count":11,"output_token_count":4,"cache_read_input_token_count":3},
+            {"end_timestamp":"2026-06-05T13:27:57Z","metering_usage":[{"unit":"credit","value":-1}]}
+        ]}}});
+        fs::write(path.with_extension("json"), data.to_string()).unwrap();
+        assert!(!missing.deps[0].is_current());
+        let output = parse_usage_file(&path).unwrap();
+        assert!(output.cacheable && output.deps[0].is_current());
+        assert_eq!(output.events.len(), 2);
+        let event = &output.events[0];
+        assert_eq!(event.session_id.as_deref(), Some("actual"));
+        assert_eq!(event.source_record_id.as_deref(), Some("p"));
+        assert_eq!(event.project.as_deref(), Some("/repo"));
+        assert_eq!(event.credits, Some(0.75));
+        assert!(!event.token_usage_available);
+        assert!(output.events[1].token_usage_available);
+        assert_eq!(output.events[1].tokens.total(), 18);
     }
 
     #[test]

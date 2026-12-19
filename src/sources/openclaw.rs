@@ -1,21 +1,46 @@
 use super::{IndexParseOutput, IndexParseState, ParserVersions, SourceFile};
 use crate::types::{Record, SourceKind};
-use crate::usage::UsageEvent;
 use anyhow::Result;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
+
+mod cold;
+mod store;
+pub(crate) use store::{inventory, session_cwd};
 
 pub const VERSIONS: ParserVersions = ParserVersions {
     identity: 1,
     // OpenClaw delegates the SessionManager projection to the Pi parser.
     index: 3,
-    usage: 4,
+    usage: 5,
 };
 
 const DELIVERY_MIRROR_MODEL: &str = "delivery-mirror";
+const DATABASE: &str = "openclaw-agent.sqlite";
+
+pub(crate) fn is_database(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == DATABASE)
+}
+
+pub(crate) fn virtual_path(database: &Path, id: &str) -> PathBuf {
+    database.join(format!("openclaw-session-{}", URL_SAFE_NO_PAD.encode(id)))
+}
+
+pub(crate) fn split_virtual_path(path: &Path) -> Option<(PathBuf, String)> {
+    let database = path.parent().filter(|path| is_database(path))?;
+    let encoded = path
+        .file_name()?
+        .to_str()?
+        .strip_prefix("openclaw-session-")?;
+    let id = String::from_utf8(URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
+    Some((database.to_owned(), id))
+}
 
 pub fn matches_path(path: &str) -> bool {
-    (path.contains(".openclaw/agents") || path.contains(".openclaw\\agents"))
+    split_virtual_path(Path::new(path)).is_some()
+        || (path.contains(".openclaw/agents") || path.contains(".openclaw\\agents"))
         || (path.contains(".clawdbot/agents") || path.contains(".clawdbot\\agents"))
 }
 
@@ -34,7 +59,44 @@ pub fn discover() -> Vec<SourceFile> {
 }
 
 pub(crate) fn discover_in(roots: &[PathBuf]) -> Vec<SourceFile> {
+    let mut files = physical_files(roots);
+    let mut shadowed = HashSet::new();
+    for file in files.iter().filter(|file| is_database(&file.path)) {
+        if let Ok(ids) = store::owned_sessions(&file.path) {
+            shadowed.extend(ids.iter().filter_map(|id| legacy_path(&file.path, id)));
+        }
+    }
+    files.retain(|file| !shadowed.contains(&file.path));
+    files
+}
+
+pub(crate) fn legacy_path(database: &Path, id: &str) -> Option<PathBuf> {
+    // A database-provided id must never designate a path outside this agent.
+    if id.is_empty() || id.contains(['/', '\\', '\0', ':']) {
+        return None;
+    }
+    Some(
+        database
+            .parent()?
+            .parent()?
+            .join("sessions")
+            .join(format!("{id}.jsonl")),
+    )
+}
+
+pub(crate) fn physical_files(roots: &[PathBuf]) -> Vec<SourceFile> {
     super::common::discover_in_roots(roots, discover_from_state_dir)
+}
+
+pub(crate) fn database_paths(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter_map(|root| std::fs::read_dir(root.join("agents")).ok())
+        .flatten()
+        .flatten()
+        .map(|agent| agent.path().join("agent").join(DATABASE))
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 fn discover_from_state_dir(root: &Path) -> Vec<SourceFile> {
@@ -44,21 +106,34 @@ fn discover_from_state_dir(root: &Path) -> Vec<SourceFile> {
     };
     let mut files = Vec::new();
     for agent in agent_entries.flatten() {
-        let sessions = agent.path().join("sessions");
-        let Ok(session_entries) = std::fs::read_dir(sessions) else {
-            continue;
-        };
-        for entry in session_entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
-                files.push(SourceFile {
-                    source: SourceKind::OpenClaw,
-                    path,
-                });
-            }
+        let database = agent.path().join("agent").join(DATABASE);
+        files.extend(legacy_files(&database));
+        if database.is_file() {
+            files.push(SourceFile {
+                source: SourceKind::OpenClaw,
+                path: database,
+            });
         }
     }
     files
+}
+
+pub(crate) fn legacy_files(database: &Path) -> Vec<SourceFile> {
+    let Some(agent) = database.parent().and_then(Path::parent) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(agent.join("sessions")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl") && path.is_file())
+        .map(|path| SourceFile {
+            source: SourceKind::OpenClaw,
+            path,
+        })
+        .collect()
 }
 
 pub(crate) fn parse_index_records(
@@ -68,6 +143,18 @@ pub(crate) fn parse_index_records(
     next_doc_id: &AtomicU64,
     emit: impl FnMut(Record) -> Result<()>,
 ) -> Result<IndexParseOutput> {
+    if let Some((database, id)) = split_virtual_path(path) {
+        let bytes = store::read_session(&database, &id)?;
+        return super::pi::parse_index_bytes_for(
+            path,
+            &bytes,
+            state,
+            SourceKind::OpenClaw,
+            include_reasoning,
+            next_doc_id,
+            emit,
+        );
+    }
     super::pi::parse_index_records_for(
         path,
         state,
@@ -78,8 +165,12 @@ pub(crate) fn parse_index_records(
     )
 }
 
-pub(crate) fn parse_usage_file(path: &Path) -> Result<Vec<UsageEvent>> {
+pub(crate) fn parse_usage_file(path: &Path) -> Result<super::UsageParseOutput> {
+    if is_database(path) {
+        return store::usage(path);
+    }
     super::pi::parse_usage_file_for(path, "openclaw", &[DELIVERY_MIRROR_MODEL])
+        .map(super::UsageParseOutput::cacheable)
 }
 
 #[cfg(test)]
@@ -163,7 +254,7 @@ mod tests {
         assert_eq!(records[0].source, SourceKind::OpenClaw);
         assert_eq!(records[0].text, "Mirrored assistant prose");
 
-        let usage = parse_usage_file(&path).unwrap();
+        let usage = parse_usage_file(&path).unwrap().events;
         assert_eq!(usage.len(), 1);
         assert_eq!(usage[0].source, "openclaw");
         assert_eq!(usage[0].model, None);

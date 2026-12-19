@@ -889,6 +889,7 @@ pub(crate) fn parse_usage_file(path: &Path) -> Result<UsageParseOutput> {
     let wal_after = UsageDependency::from_path_or_absent(&wal);
     Ok(UsageParseOutput {
         events,
+        skipped_sessions: 0,
         cacheable: wal_before == wal_after,
         deps: vec![wal_after],
     })

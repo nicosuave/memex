@@ -1021,6 +1021,7 @@ pub(crate) fn parse_usage_file(path: &Path) -> Result<crate::sources::UsageParse
     let wal_after = crate::sources::UsageDependency::from_path_or_absent(&wal);
     Ok(crate::sources::UsageParseOutput {
         events,
+        skipped_sessions: 0,
         cacheable: cacheable_after_wal_read(&wal_before, &wal_after),
         // SQLite WAL pages can contain committed data not yet checkpointed into the main
         // database. The SHM file is coordination metadata and must not make scans stale.

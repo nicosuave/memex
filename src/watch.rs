@@ -128,6 +128,7 @@ struct WatchTargets {
     databases: Vec<PathBuf>,
     bob: Vec<PathBuf>,
     hermes: Vec<PathBuf>,
+    openclaw: Vec<PathBuf>,
 }
 
 fn watch_targets(options: &IngestOptions) -> WatchTargets {
@@ -146,6 +147,10 @@ fn watch_targets(options: &IngestOptions) -> WatchTargets {
             SourceKind::Hermes => {
                 roots.extend(crate::sources::hermes::watch_roots(paths.clone()));
                 targets.hermes = paths;
+            }
+            SourceKind::OpenClaw => {
+                roots.extend(paths.iter().cloned());
+                targets.openclaw = paths;
             }
             // Watch only the directory containing the database. Include
             // expected paths before creation to catch the first transaction.
@@ -196,6 +201,7 @@ struct WatchFilter {
     wal_targets: HashSet<PathBuf>,
     bob: HashSet<PathBuf>,
     hermes: Vec<PathBuf>,
+    openclaw: HashSet<PathBuf>,
 }
 
 impl WatchFilter {
@@ -209,6 +215,13 @@ impl WatchFilter {
         let database = path.with_file_name(name);
         let tracked = self.bob.contains(&database)
             || self.wal_targets.contains(&database)
+            // A new agent can commit before watch targets are refreshed.
+            || (name == "openclaw-agent.sqlite"
+                && database.ends_with("agent/openclaw-agent.sqlite")
+                && database.ancestors().nth(3).is_some_and(|agents| {
+                    agents.ends_with("agents")
+                        && agents.parent().is_some_and(|root| self.openclaw.contains(root))
+                }))
             || crate::sources::opencode::is_database_path(name)
             || crate::sources::hermes::is_database_in_roots(&database, &self.hermes)
             || (crate::sources::antigravity::is_db_path(&database)
@@ -235,7 +248,11 @@ fn resolve_watches(options: &IngestOptions) -> Result<(Vec<PathBuf>, WatchFilter
         mut databases,
         bob,
         hermes,
+        openclaw,
     } = watch_targets(options);
+    // The state directory already has a recursive subscription. Include
+    // existing stores for held-open WAL sweeps without overlapping watches.
+    databases.extend(crate::sources::openclaw::database_paths(&openclaw));
     let wal_targets = database_aliases(&databases);
     let bob_targets = database_aliases(&bob);
     databases.extend(bob);
@@ -247,6 +264,11 @@ fn resolve_watches(options: &IngestOptions) -> Result<(Vec<PathBuf>, WatchFilter
             wal_targets,
             bob: bob_targets,
             hermes,
+            openclaw: openclaw
+                .iter()
+                .cloned()
+                .chain(openclaw.iter().map(canonical_root))
+                .collect(),
         },
     ))
 }
@@ -484,6 +506,10 @@ pub(crate) fn sweep_candidates(
     // joins the sweep instead, so WAL commits FSEvents defers while Bob holds the file open
     // are still noticed.
     snapshot.retain(|key, file| {
+        if let Some((database, _)) = crate::sources::openclaw::split_virtual_path(Path::new(key)) {
+            databases.insert(database.to_string_lossy().into_owned());
+            return false;
+        }
         file.identity.sqlite_wal.is_none()
             && file.identity.bob_database.is_none()
             && file.identity.zcode_database.is_none()
@@ -1114,6 +1140,57 @@ mod tests {
         assert_eq!(
             service.hot_sweep_dirty(&paths, HOT_WINDOW).unwrap(),
             [databases[2].clone()]
+        );
+    }
+
+    #[test]
+    fn openclaw_notices_new_agents_and_sweeps_existing_wals() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::pin_source_roots(temp.path());
+        let mut options = test_options();
+        let root = temp.path().join("archive");
+        std::fs::create_dir_all(&root).unwrap();
+        options.extra_paths.openclaw_paths = vec![root.display().to_string()];
+        let filter = watch_excluder(&options).unwrap();
+        let database = root.join("agents/team/agent/openclaw-agent.sqlite");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        std::fs::write(&database, "").unwrap();
+        let target = database.canonicalize().unwrap();
+        let wal = target.with_file_name("openclaw-agent.sqlite-wal");
+        let event = Event::new(EventKind::Any)
+            .add_path(wal.clone())
+            .add_path(root.join("unrelated/agent/openclaw-agent.sqlite-wal"));
+        assert_eq!(interesting_event_paths(&event, &filter).0, [target]);
+        let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+        paths.ensure_dirs().unwrap();
+        write_ingest_state(&paths.root, HashMap::new());
+        let mut service = WatchService::with_roots(
+            vec![root],
+            watch_excluder(&options).unwrap(),
+            WatchConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            service.hot_sweep_dirty(&paths, HOT_WINDOW).unwrap(),
+            [database.clone()]
+        );
+        assert!(
+            service
+                .hot_sweep_dirty(&paths, HOT_WINDOW)
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::write(&wal, "commit").unwrap();
+        assert_eq!(
+            service.hot_sweep_dirty(&paths, HOT_WINDOW).unwrap(),
+            [database]
+        );
+        options.include_openclaw = false;
+        assert!(
+            interesting_event_paths(&event, &watch_excluder(&options).unwrap())
+                .0
+                .is_empty()
         );
     }
 

@@ -3633,7 +3633,10 @@ fn draw_home(frame: &mut ratatui::Frame, app: &mut App, theme: &Theme, area: Rec
                             ""
                         }
                     ),
-                    HomeChartMode::Tokens if app.source == SourceChoice::Kiro => {
+                    HomeChartMode::Tokens
+                        if app.source == SourceChoice::Kiro
+                            && activity_value_in_bounds(chart_activity, bounds) == 0 =>
+                    {
                         "Token usage unavailable · Kiro reports credits".into()
                     }
                     HomeChartMode::Tokens => {

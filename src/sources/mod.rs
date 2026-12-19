@@ -279,6 +279,9 @@ impl UsageDependency {
 /// Source-owned usage parsing output. The shared usage pipeline only caches and assembles it.
 pub(crate) struct UsageParseOutput {
     pub events: Vec<UsageEvent>,
+    /// A partially readable database contributes its healthy sessions. The
+    /// scanner warns and retries the file instead of caching incomplete totals.
+    pub skipped_sessions: usize,
     pub cacheable: bool,
     pub deps: Vec<UsageDependency>,
 }
@@ -287,6 +290,7 @@ impl UsageParseOutput {
     pub fn cacheable(events: Vec<UsageEvent>) -> Self {
         Self {
             events,
+            skipped_sessions: 0,
             cacheable: true,
             deps: Vec::new(),
         }
@@ -336,6 +340,9 @@ pub fn session_cwd(source: SourceKind, path: &Path, session_id: &str) -> Option<
         }
         SourceKind::Kimi => kimi::session_cwd(path),
         SourceKind::Hermes => hermes::session_cwd(path, session_id),
+        SourceKind::OpenClaw if openclaw::split_virtual_path(path).is_some() => {
+            openclaw::session_cwd(path)
+        }
         SourceKind::Goose => {
             goose::session_cwd(path, session_id).map(|cwd| cwd.to_string_lossy().into_owned())
         }

@@ -82,7 +82,7 @@ tool. **Import into** creates a conversation in another tool using the
 | ZCode | Yes | Yes | No | No | No |
 | KiloCode CLI | Yes | Yes | Yes | No | No |
 | Kimi Code | Yes | Yes | Yes | No | No |
-| Kiro CLI | Yes | Credits only | No | No | No |
+| Kiro CLI | Yes | Credits, tokens when recorded | No | No | No |
 | Hermes | Yes | Yes | No | No | No |
 | goose | Yes | Yes | Yes | No | No |
 
@@ -92,7 +92,10 @@ tool. **Import into** creates a conversation in another tool using the
   does not decrypt encrypted trajectories. Its token counters are not yet supported.
   ZCode reads `~/.zcode/cli/db/db.sqlite`, which its SSH-attached runtimes also
   write on remote hosts; `ZCODE_HOME` (comma-separated) indexes extra stores.
-  Kiro reads `~/.kiro/sessions`; set `KIRO_SESSIONS_DIR` for copied sessions.
+  OpenClaw reads each agent's `agent/openclaw-agent.sqlite` and legacy JSONL
+  sessions under `~/.openclaw/agents/`, including cold transcript archives.
+  Kiro reads V2 and V3 transcripts in `~/.kiro/sessions`. Set
+  `KIRO_SESSIONS_DIR` for copied sessions.
   KiloCode CLI reads `~/.local/share/kilo/kilo.db` (`$XDG_DATA_HOME/kilo/kilo.db`);
   set `KILO_DATA_DIR` (comma-separated) to index extra stores.
   Kimi Code reads `~/.kimi-code/sessions` (`KIMI_CODE_HOME` relocates it); every
@@ -105,7 +108,7 @@ tool. **Import into** creates a conversation in another tool using the
   its local `state.db`; plaintext reasoning is indexed only with `--include-reasoning`.
   Copilot usage requires local OpenTelemetry
   export files; session transcripts alone do not supply its usage data.
-  Kiro reports credits separately because its records do not contain token counts or costs.
+  Kiro reports credits separately. Some V2 sessions also record token counts.
 - **Resume uses per-engine commands**, configurable in Memex. Cursor uses
   `cursor-agent`; Antigravity uses `agy` or `antigravity`. A supported command does
   not guarantee every historical session remains resumable in newer tool versions.
