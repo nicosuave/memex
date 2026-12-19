@@ -417,12 +417,15 @@ pub(crate) fn needs_work(
 
 pub fn run(
     paths: &Paths,
-    index: &SearchIndex,
+    _index: &SearchIndex,
     model: &ModelChoice,
     runtime: &EmbedRuntimeConfig,
 ) -> Result<BackfillReport> {
     let lease = IngestLease::acquire_embedding(paths, "embed", INGEST_LEASE_TIMEOUT)?;
-    run_with_lease(paths, index, model, runtime, &lease)
+    // The supplied handle may predate a replacement. Keep the public
+    // signature, but only trust a snapshot opened under the writer lease.
+    let current = SearchIndex::open_existing(&paths.index)?;
+    run_with_lease(paths, &current, model, runtime, &lease)
 }
 
 pub(crate) fn run_with_lease(
@@ -1332,6 +1335,50 @@ mod tests {
                 &EmbedRuntimeConfig::default()
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn stale_caller_snapshot_cannot_republish_retired_vectors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(Some(tmp.path().join("memex"))).unwrap();
+        paths.ensure_dirs().unwrap();
+        let stale = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+        let mut writer = stale.writer().unwrap();
+        stale
+            .add_record(&mut writer, &test_record(1, "one.jsonl"))
+            .unwrap();
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        stale.publish_generation().unwrap();
+        let current = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+        let mut writer = current.writer().unwrap();
+        current.delete_by_source_path(&mut writer, "one.jsonl");
+        current
+            .add_record(&mut writer, &test_record(2, "one.jsonl"))
+            .unwrap();
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        current.publish_generation().unwrap();
+        let mut store = BackfillStore::open(backfill_path(&paths)).unwrap();
+        store.prepare("bge", 384, 1, 0).unwrap();
+        store
+            .checkpoint(&[(1, vec![0.1; 384]), (2, vec![0.2; 384])])
+            .unwrap();
+        drop(store);
+        run(
+            &paths,
+            &stale,
+            &ModelChoice::bge_small(),
+            &EmbedRuntimeConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            VectorIndex::inventory(&paths.vectors)
+                .unwrap()
+                .unwrap()
+                .doc_ids,
+            HashSet::from([2])
         );
     }
 

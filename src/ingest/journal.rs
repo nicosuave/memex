@@ -64,6 +64,37 @@ pub struct ReplayHandle {
 }
 
 impl ReplayHandle {
+    #[cfg(test)]
+    pub(super) fn empty_replay() -> Self {
+        Self::ready(
+            "test".into(),
+            JournalReplay {
+                next: Some(JournalCursor {
+                    device_uuid: "test".into(),
+                    event_id: 1,
+                }),
+                outcome: Replay::Changed(HashSet::new()),
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn ready(fingerprint: String, replay: JournalReplay) -> Self {
+        let (_, streaming) = std::sync::mpsc::channel();
+        let (next_tx, next) = std::sync::mpsc::channel();
+        let (outcome_tx, outcome) = std::sync::mpsc::channel();
+        next_tx.send(replay.next).unwrap();
+        outcome_tx.send(replay.outcome).unwrap();
+        Self {
+            fingerprint,
+            streaming,
+            next,
+            outcome,
+            started: std::time::Instant::now(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// `previous` loads the cursor stored under `fingerprint`; it runs on the replay thread.
     pub fn spawn(
         roots: Vec<PathBuf>,

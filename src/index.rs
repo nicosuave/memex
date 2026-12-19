@@ -122,7 +122,6 @@ pub struct GenerationGcReport {
 
 #[derive(Debug)]
 struct GenerationLease {
-    #[allow(dead_code)]
     file: Option<File>,
 }
 
@@ -570,9 +569,12 @@ fn fast_string(column: &StrColumn, ord: Option<u64>) -> tantivy::Result<String> 
 
 impl SearchIndex {
     pub fn exists(dir: &Path) -> bool {
+        Self::has_published_generation(dir) || dir.join("meta.json").exists()
+    }
+
+    pub(crate) fn has_published_generation(dir: &Path) -> bool {
         resolve_current_generation(dir)
             .is_some_and(|generation| generation.join("meta.json").exists())
-            || dir.join("meta.json").exists()
     }
 
     pub fn garbage_collect_generations_offline(
@@ -645,7 +647,7 @@ impl SearchIndex {
         // explicitly offline.
         let mut exclusive_leases = Vec::new();
         for generation in &old_generations {
-            if generation.join(GENERATION_LEASE_FILE).is_file() {
+            if generation.join(GENERATION_LEASE_FILE).try_exists()? {
                 let lease = try_lock_generation_exclusive(generation)?.ok_or_else(|| {
                     anyhow!(
                         "index generation {} is still in use; close all Memex readers and retry",
@@ -656,7 +658,7 @@ impl SearchIndex {
             }
         }
         for workdir in &abandoned_workdirs {
-            if workdir.join(GENERATION_LEASE_FILE).is_file() {
+            if workdir.join(GENERATION_LEASE_FILE).try_exists()? {
                 let lease = try_lock_generation_exclusive(workdir)?.ok_or_else(|| {
                     anyhow!(
                         "index generation work directory {} is still in use; close all Memex \
@@ -2481,10 +2483,28 @@ fn create_index_in_dir(dir: &Path) -> Result<SearchIndex> {
 }
 
 fn open_sealed_generation(dir: &Path) -> Result<SearchIndex> {
-    let generation_lease = Arc::new(acquire_generation_lease(dir)?);
+    let mut lease = acquire_generation_lease(dir)?;
+    let legacy = lease.file.is_none();
+    if legacy {
+        // Pre-lease generations have immutable metadata. Lock it before
+        // rechecking CURRENT so lazy readers survive the format upgrade.
+        let meta = dir.join("meta.json");
+        lease = lock_generation_file(&meta, File::open(&meta)?)?;
+        anyhow::ensure!(
+            resolve_current_generation(storage::index_root(dir)).as_deref() == Some(dir),
+            "unleased index generation is no longer current: {}",
+            dir.display()
+        );
+    }
+    let generation_lease = Arc::new(lease);
     let directory: Box<dyn Directory> = if let Some(shared) =
         storage::SharedDirectory::open(storage::index_root(dir), dir, true)?
     {
+        anyhow::ensure!(
+            !legacy,
+            "missing lease for shared index generation {}",
+            dir.display()
+        );
         shared.pin_generation(Arc::clone(&generation_lease));
         Box::new(shared)
     } else {
@@ -2661,7 +2681,18 @@ fn acquire_generation_lease(generation: &Path) -> Result<GenerationLease> {
         }
         Err(error) => return Err(error.into()),
     };
+    lock_generation_file(&path, file)
+}
+
+fn lock_generation_file(path: &Path, file: File) -> Result<GenerationLease> {
     file.lock_shared()?;
+    // A pruner can win the exclusive lock between open and lock_shared,
+    // then unlink the lease before failing partway through remove_dir_all.
+    anyhow::ensure!(
+        path.try_exists()?,
+        "generation lease disappeared: {}",
+        path.display()
+    );
     Ok(GenerationLease { file: Some(file) })
 }
 
@@ -2714,15 +2745,19 @@ fn prune_superseded_generations_with_sync(
         }
 
         let lease_path = entry.path().join(GENERATION_LEASE_FILE);
-        let _lease = if lease_path.is_file() {
-            let Some(lease) = try_lock_generation_exclusive(&entry.path())? else {
+        let lock_path = if lease_path.try_exists()? {
+            Some(lease_path)
+        } else {
+            let meta = entry.path().join("meta.json");
+            meta.try_exists()?.then_some(meta)
+        };
+        let _lease = if let Some(lock_path) = lock_path {
+            let Some(lease) = try_lock_exclusive(&lock_path)? else {
                 continue;
             };
             Some(lease)
         } else {
-            // Pre-lease generations cannot advertise readers. On Unix, removing their directory
-            // is safe even if an older process still has segment files open or memory-mapped. On
-            // platforms that prohibit deleting open files, leave the generation for a later pass.
+            // Neither a lease nor metadata survived a partial removal.
             None
         };
         removal_attempted = true;
@@ -2780,9 +2815,12 @@ fn prune_legacy_index_files_with_sync(
 }
 
 fn try_lock_generation_exclusive(generation: &Path) -> Result<Option<File>> {
+    try_lock_exclusive(&generation.join(GENERATION_LEASE_FILE))
+}
+
+fn try_lock_exclusive(path: &Path) -> Result<Option<File>> {
     use std::fs::TryLockError;
 
-    let path = generation.join(GENERATION_LEASE_FILE);
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -4910,6 +4948,49 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect::<HashSet<_>>();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn partially_pruned_shared_generation_cannot_open_as_pre_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = SearchIndex::open_or_create_for_ingest(tmp.path()).unwrap();
+        let mut writer = first.writer().unwrap();
+        first
+            .add_record(&mut writer, &test_record(1, "preserved"))
+            .unwrap();
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        first.publish_generation().unwrap();
+        let old = resolve_current_generation(tmp.path()).unwrap();
+        let next = SearchIndex::open_or_create_for_ingest(tmp.path()).unwrap();
+        next.publish_generation().unwrap();
+        drop(first);
+
+        // A reader resolved CURRENT before publication. Pruning has since
+        // removed the old lease but the manifest and metadata are still there.
+        let path = old.join(GENERATION_LEASE_FILE);
+        #[cfg(unix)]
+        let stale = File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        assert!(lock_generation_file(&path, stale).is_err());
+        assert!(open_sealed_generation(&old).is_err());
+        SearchIndex::open_existing(tmp.path()).unwrap();
+
+        // Genuine full-directory generations predate leases.
+        let legacy = tmp.path().join(GENERATIONS_DIR).join("legacy");
+        clone_generation(&resolve_current_generation(tmp.path()).unwrap(), &legacy).unwrap();
+        assert!(open_sealed_generation(&legacy).is_err());
+        atomic_write_current(tmp.path(), "legacy").unwrap();
+        let reader = SearchIndex::open_existing(tmp.path()).unwrap();
+        let upgrade = SearchIndex::open_or_create_for_ingest(tmp.path()).unwrap();
+        upgrade.publish_generation().unwrap();
+        assert_eq!(reader.doc_count().unwrap(), 1);
+        assert_eq!(search_text_count(&reader, "preserved"), 1);
+        drop(reader);
+        let refresh = SearchIndex::open_or_create_for_ingest(tmp.path()).unwrap();
+        refresh.publish_generation().unwrap();
+        assert!(!legacy.exists());
     }
 
     #[test]

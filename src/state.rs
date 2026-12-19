@@ -153,13 +153,15 @@ impl ScanCache {
                 .and_then(|value| serde_json::from_value(value).ok())
                 .unwrap_or_default());
         }
-        if !path.exists() {
+        if !path.try_exists()? {
+            reader.validate_sidecar_authority()?;
             return Ok(Self::default());
         }
         let mut data = Vec::new();
         fs::File::open(path)?
             .take(Self::MAX_JSON_BYTES + 1)
             .read_to_end(&mut data)?;
+        reader.validate_sidecar_authority()?;
         if data.len() as u64 > Self::MAX_JSON_BYTES {
             return Ok(Self::default());
         }
@@ -273,9 +275,8 @@ pub struct SessionScope {
 pub struct PendingIngest {
     pub next_doc_id: u64,
     pub source_paths: Vec<String>,
-    /// Source paths whose records must also be removed from the vector store.
-    /// This is deliberately narrower than `source_paths`: parser replacement
-    /// only republishes lexical and analytics state.
+    /// Paths whose previous vectors this batch retires. Ordinary appends
+    /// preserve existing IDs, but a full replay retires the entire path.
     #[serde(default)]
     pub vector_delete_paths: Vec<String>,
     #[serde(default)]
@@ -330,10 +331,12 @@ impl PendingIngest {
                 .transpose()
                 .map_err(Into::into);
         }
-        if !path.exists() {
+        if !path.try_exists()? {
+            reader.validate_sidecar_authority()?;
             return Ok(None);
         }
         let data = fs::read(path)?;
+        reader.validate_sidecar_authority()?;
         let value: serde_json::Value = serde_json::from_slice(&data)?;
         anyhow::ensure!(
             value.is_object(),
@@ -399,13 +402,13 @@ fn parent_directory(path: &Path) -> anyhow::Result<&Path> {
 }
 
 #[cfg(unix)]
-fn sync_directory(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> anyhow::Result<()> {
     fs::File::open(path)?.sync_all()?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> anyhow::Result<()> {
+pub(crate) fn sync_directory(_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 

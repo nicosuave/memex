@@ -43,20 +43,18 @@ pub(super) fn writer_loop(
     let index = if index.is_writable() {
         index
     } else {
-        SearchIndex::open_or_create_for_continuous_ingest(&ctx.index_root)?
+        SearchIndex::open_or_create_for_continuous_ingest(&ctx.paths.index)?
     };
     let mut writer = index
         .writer_for_ingest(ctx.input_bytes)
         .context("failed to initialize the Tantivy index writer")?;
     let WriterContext {
-        index_root: _,
+        paths,
         input_bytes: _,
         embedding_budget,
         embeddings,
         do_backfill_embeddings,
         reset_vector_store,
-        vector_dir,
-        analytics_path,
         progress,
         model,
         embed_runtime,
@@ -68,13 +66,14 @@ pub(super) fn writer_loop(
         codex_metadata_checkpoints,
         vector_delete_paths,
     } = ctx;
-    let mut analytics = AnalyticsWriter::with_repositories(&analytics_path, repositories)?;
+    let mut analytics =
+        AnalyticsWriter::with_repositories(analytics_path(&paths.state), repositories)?;
     for (path, (offset, metadata_offsets)) in codex_metadata_checkpoints {
         analytics.set_codex_metadata_checkpoint(path, offset, metadata_offsets);
     }
     // The vector store is the only consumer of these IDs, so they are looked up only when
     // one is opened below.
-    let vector_store_exists = crate::vector::VectorIndex::exists(&vector_dir);
+    let vector_store_exists = crate::vector::VectorIndex::exists(&paths.vectors);
     let scoped_doc_ids = if embeddings || vector_store_exists {
         index.doc_ids_by_sources(
             &scope_targets,
@@ -118,14 +117,14 @@ pub(super) fn writer_loop(
             None => loaded_embedder(&mut embedder, &model, &embed_runtime)?.dims,
         };
         vector_index = Some(open_vector_index_for_ingest(
-            &vector_dir,
+            &paths.vectors,
             dims,
             &model,
             reset_vector_store,
         )?);
         progress.set_embed_ready();
     } else if (reconcile_vector_ids || !scoped_doc_ids.is_empty()) && vector_store_exists {
-        vector_index = Some(crate::vector::VectorIndex::open(&vector_dir)?);
+        vector_index = Some(crate::vector::VectorIndex::open(&paths.vectors)?);
     }
     if let Some(vindex) = vector_index.as_mut() {
         vindex.remove_doc_ids(&scoped_doc_ids)?;
@@ -212,6 +211,8 @@ pub(super) fn writer_loop(
 
     let prepared_analytics = analytics.prepare();
     prepared_analytics.commit(&delete_paths, &scope_targets)?;
+    #[cfg(test)]
+    super::tests::protocol_replay::boundary("lexical");
     {
         crate::profiling::span!("lexical.commit");
         writer.commit()?;
@@ -273,10 +274,20 @@ pub(super) fn writer_loop(
         writer.wait_merging_threads()?;
     }
     index.check_continuous_segment_limit()?;
+    // A deletion can create a new small tier too. Remember it while we
+    // still own the ingest lease, before CURRENT or the checkpoint can
+    // become visible without the scheduler ever getting to run.
+    if index.needs_compaction()? {
+        crate::machine::note_compaction_pending(&paths)?;
+    }
     index.publish_generation()?;
+    #[cfg(test)]
+    super::tests::protocol_replay::boundary("vectors");
     if let Some(staged) = staged_vectors {
         staged.publish()?;
     }
+    #[cfg(test)]
+    super::tests::protocol_replay::boundary("complete");
     crate::profiling::count!("ingest.records_added", count);
     crate::profiling::count!("ingest.records_embedded", embedded_count);
     Ok(WriterOutcome::Published {
@@ -296,7 +307,7 @@ fn writer_fast_path_needs_vectors(index: &SearchIndex, ctx: &WriterContext) -> R
     if !ctx.embeddings {
         return Ok(false);
     }
-    if !crate::vector::VectorIndex::exists(&ctx.vector_dir) {
+    if !crate::vector::VectorIndex::exists(&ctx.paths.vectors) {
         // No vector store: work is outstanding iff some record could need one.
         let mut needs_embedding = false;
         index.for_each_record(|record| {
@@ -305,7 +316,7 @@ fn writer_fast_path_needs_vectors(index: &SearchIndex, ctx: &WriterContext) -> R
         })?;
         return Ok(needs_embedding);
     }
-    let vector_index = crate::vector::VectorIndex::open(&ctx.vector_dir)?;
+    let vector_index = crate::vector::VectorIndex::open(&ctx.paths.vectors)?;
     // Without a statically known size, a matching identity vouches for the stored
     // dimensions, so the fast path never loads a model or contacts a server.
     if vector_index.model() != Some(ctx.model.identity().as_ref())
@@ -542,11 +553,23 @@ pub(super) fn recover_checkpoint(
     let mut state = CheckpointSession::open(&state_path, lease, allow_initialize, header)?;
     // Apply additive analytics migrations even when the scan finds no changed files.
     drop(AnalyticsStore::open(analytics_path(&paths.state))?);
+    // Replay hides affected paths from discovery, possibly every saved path.
+    // Check for a lost index before that filtering changes the working view.
+    let had_checkpoints =
+        empty_index && (state.has_files()? || !state.opencode_databases.is_empty());
     let pending_recovery = prepare_pending_ingest_recovery(&mut state);
-    let _embedding_lease = if empty_index
-        && (state.has_files()? || !state.opencode_databases.is_empty())
-        && paths.vectors.exists()
-    {
+    // A deletion can publish the last lexical removal before the vector
+    // pointer flips. Resume that transaction, preserving unrelated checkpoints
+    // (e.g. progress-only files). A missing index or a vector-only marker does
+    // not explain an empty corpus and must still take the guarded rebuild path.
+    let finishing_deletion = empty_index
+        && pending_recovery.as_ref().is_some_and(|pending| {
+            pending.vector_publication
+                && (!pending.vector_delete_paths.is_empty() || !pending.session_scopes.is_empty())
+        })
+        && SearchIndex::has_published_generation(&paths.index);
+    let empty_index_rebuild = had_checkpoints && !finishing_deletion;
+    let _embedding_lease = if empty_index_rebuild && paths.vectors.exists() {
         Some(IngestLease::acquire_embedding(
             paths,
             "recover-vectors",
@@ -556,14 +579,12 @@ pub(super) fn recover_checkpoint(
         None
     };
     cleanup_opencode_spools(&paths.state)?;
-    let mut empty_index_rebuild = false;
-    if empty_index && (state.has_files()? || !state.opencode_databases.is_empty()) {
+    if empty_index_rebuild {
         anyhow::ensure!(
             !crate::vector::VectorIndex::exists(&paths.vectors)
                 || crate::vector::VectorIndex::open(&paths.vectors)?.is_empty(),
             "empty lexical index has existing vectors; refusing to discard them: restore the lexical index or follow docs/vector-migration.md"
         );
-        empty_index_rebuild = true;
         state.clear_files();
         state.opencode_databases.clear();
     }

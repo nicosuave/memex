@@ -3066,12 +3066,15 @@ fn run_index_selection(
         }
     };
 
-    let (report, full_scan) = if let Some(dirty) = dirty {
-        let result = ingest_dirty(&paths, &index, &opts, &lease, dirty)?;
-        (result.report, result.full_scan)
+    let result = if let Some(dirty) = dirty {
+        ingest_dirty(&paths, &index, &opts, &lease, dirty)
+            .map(|result| (result.report, result.full_scan))
     } else {
-        (ingest_all(&paths, &index, &opts, &lease)?, true)
+        ingest_all(&paths, &index, &opts, &lease).map(|report| (report, true))
     };
+    drop(lease);
+    crate::machine::schedule_after_refresh(&paths, result.is_err());
+    let (report, full_scan) = result?;
     if report.records_embedded > 0 {
         println!(
             "indexed {} records, embedded {} across {} files (skipped {})",
@@ -3100,12 +3103,6 @@ fn run_index_selection(
             "parser diagnostics:\n{}",
             serde_json::to_string_pretty(&report.diagnostics)?
         );
-    }
-    drop(lease);
-    // Indexing appends without merging, so this is what folds the segments it leaves behind;
-    // a pending marker retries a compaction that was discarded or could not be spawned.
-    if report.records_added > 0 || crate::machine::compaction_pending(&paths) {
-        crate::machine::schedule_compaction_if_fragmented(&paths)?;
     }
     Ok(full_scan)
 }
@@ -3182,7 +3179,14 @@ fn available_bytes(path: &Path) -> Result<u64> {
 fn reset_reindex_artifacts(paths: &Paths, lease: &IngestLease) -> Result<()> {
     // Release before ingest acquires its own vector-publication lease.
     let _embedding_lease = IngestLease::acquire_embedding(paths, "reindex", INGEST_LEASE_TIMEOUT)?;
-    crate::state::checkpoint::reset(&paths.state.join("ingest.json"), lease)?;
+    crate::state::checkpoint::reset(&paths.state.join("ingest.json"), lease, || {
+        remove_derived_data(paths)
+    })
+}
+
+fn remove_derived_data(paths: &Paths) -> Result<()> {
+    // The lifecycle lock may have just created state/ and its reset marker.
+    crate::state::sync_directory(&paths.root)?;
     remove_generated_path(&paths.index)?;
     remove_generated_path(&paths.vectors)?;
     remove_generated_path(&paths.root.join("memory"))?;
@@ -3214,7 +3218,7 @@ fn reset_reindex_artifacts(paths: &Paths, lease: &IngestLease) -> Result<()> {
             }
         }
     }
-    Ok(())
+    crate::state::sync_directory(&paths.root)
 }
 
 fn remove_generated_path(path: &Path) -> Result<()> {
@@ -3249,18 +3253,23 @@ fn run_index_compact(root: Option<PathBuf>) -> Result<()> {
         (SearchIndex::open_or_create_for_ingest(&paths.index)?, base)
     };
     let merged = index.compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)?;
-    if merged > 0 {
-        let _lease = IngestLease::acquire(&paths, "compaction", INGEST_LEASE_TIMEOUT)?;
-        if !index.publish_compaction(&base)? {
-            println!("compaction skipped: merge inputs changed");
-            crate::machine::note_compaction_pending(&paths)?;
-            return Ok(());
-        }
+    let _lease = IngestLease::acquire(&paths, "compaction", INGEST_LEASE_TIMEOUT)?;
+    if merged > 0 && !index.publish_compaction(&base)? {
+        println!("compaction skipped: merge inputs changed");
+        crate::machine::note_compaction_pending(&paths)?;
+        return Ok(());
     }
-    crate::machine::clear_compaction_pending(&paths)?;
+    // Recheck even after a no-op. An append may have created a new tier
+    // while the merge ran without the ingest lease.
+    let current = SearchIndex::open_existing(&paths.index)?;
+    if current.needs_compaction()? {
+        crate::machine::note_compaction_pending(&paths)?;
+    } else {
+        crate::machine::clear_compaction_pending(&paths)?;
+    }
     println!(
         "compacted {merged} segments; {} remain",
-        SearchIndex::open_or_create(&paths.index)?.segment_count()?
+        current.segment_count()?
     );
     Ok(())
 }
@@ -3305,7 +3314,16 @@ fn run_embed(model: Option<String>, root: Option<PathBuf>) -> Result<()> {
     let model_choice = config.resolve_model(model)?;
     let embed_runtime = config.resolve_embed_runtime()?;
     let lease = IngestLease::acquire_embedding(&paths, "embed", INGEST_LEASE_TIMEOUT)?;
-    let index = SearchIndex::open_or_create(&paths.index)?;
+    // An empty root supports memory-only embedding. Never replace an existing
+    // vector store from a fallback index when the lexical pointer is broken.
+    let index = if std::fs::read_dir(&paths.index)?.next().is_none()
+        && !crate::vector::VectorIndex::exists(&paths.vectors)
+        && !crate::vector_backfill::checkpoint_exists(&paths)
+    {
+        SearchIndex::open_or_create(&paths.index)?
+    } else {
+        SearchIndex::open_existing(&paths.index)?
+    };
     let report = crate::vector_backfill::run_with_lease(
         &paths,
         &index,
@@ -9288,6 +9306,25 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn embed_preserves_vectors_when_current_is_invalid() {
+        let temp = TempDir::new().unwrap();
+        let paths = Paths::new(Some(temp.path().to_owned())).unwrap();
+        paths.ensure_dirs().unwrap();
+        let mut vectors =
+            crate::vector::VectorIndex::open_or_create(&paths.vectors, 384, Some("bge")).unwrap();
+        vectors.add(1, &[0.25; 384]).unwrap();
+        vectors.save().unwrap();
+        drop(vectors);
+        let pointer = paths.vectors.join("current.json");
+        let original = std::fs::read(&pointer).unwrap();
+        std::fs::write(paths.index.join("CURRENT"), "../invalid").unwrap();
+        let error = run_embed(Some("bge".into()), Some(paths.root.clone())).unwrap_err();
+        assert!(error.to_string().contains("CURRENT"), "{error:#}");
+        assert_eq!(std::fs::read(pointer).unwrap(), original);
+        assert!(!paths.index.join("meta.json").exists());
+    }
+
+    #[test]
     fn remote_model_override_applies_to_embed_index_and_worker() {
         let _guard = env_lock();
         let _env = EnvVarGuard::set(&[("MEMEX_MODEL", None)]);
@@ -10530,6 +10567,34 @@ arguments = {
 
         let contents = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
         assert_eq!(contents, "auto_index_on_search = true\n");
+    }
+
+    #[test]
+    fn interrupted_reindex_blocks_id_reuse_until_derived_data_is_removed() {
+        let tmp = TempDir::new().unwrap();
+        let paths = Paths::new(Some(tmp.path().to_path_buf())).unwrap();
+        paths.ensure_dirs().unwrap();
+        let lease = IngestLease::acquire(&paths, "rebuild test", INGEST_LEASE_TIMEOUT).unwrap();
+        let state = paths.state.join("ingest.json");
+        crate::state::IngestState::default()
+            .save_with_lease(&state, &lease)
+            .unwrap();
+        // Simulate an unlink failure after the lexical index is gone but
+        // before the old staged embeddings have been removed.
+        let blocked = paths.state.join("embed-backfill.sqlite3");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(reset_reindex_artifacts(&paths, &lease).is_err());
+        assert!(!paths.index.exists());
+        assert!(crate::state::IngestState::load(&state).is_err());
+        assert!(crate::state::checkpoint::CheckpointWriter::open(&state, &lease, true).is_err());
+
+        std::fs::remove_dir(&blocked).unwrap();
+        reset_reindex_artifacts(&paths, &lease).unwrap();
+        assert!(!state.exists());
+        assert_eq!(
+            crate::state::IngestState::load(&state).unwrap().next_doc_id,
+            1
+        );
     }
 
     #[test]

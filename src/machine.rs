@@ -3277,16 +3277,12 @@ fn ensure_local_index_within(
     lease_timeout: Duration,
 ) -> Result<()> {
     if config.index_freshness()? != Freshness::None {
-        let report = index_local(paths, config, true, lease_timeout)?;
-        if report.records_added > 0 || compaction_pending(paths) {
-            schedule_compaction_if_fragmented(paths)?;
-        }
+        index_local(paths, config, true, lease_timeout)?;
     }
     Ok(())
 }
 
-/// Sentinel recording that index compaction is still outstanding: a previous
-/// detached run discarded its merge, or the scheduler could not spawn one.
+/// Record work before starting a detached child so even a crash is retried.
 /// Schedulers treat a present marker like fragmentation so the work is retried
 /// even when later refreshes add no records.
 fn compaction_pending_path(paths: &Paths) -> std::path::PathBuf {
@@ -3299,10 +3295,9 @@ pub(crate) fn compaction_pending(paths: &Paths) -> bool {
 
 pub(crate) fn note_compaction_pending(paths: &Paths) -> Result<()> {
     let path = compaction_pending_path(paths);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if !path.try_exists()? {
+        crate::state::atomic_write(&path, b"").context("record pending index compaction")?;
     }
-    std::fs::write(&path, "").context("record pending index compaction")?;
     Ok(())
 }
 
@@ -3388,6 +3383,7 @@ fn refresh_sessions(
         return ensure_local_index_within(paths, config, lease_timeout);
     };
     if targets.is_empty() {
+        schedule_after_refresh(paths, false);
         return Ok(());
     }
     let mut options = local_ingest_options(config)?;
@@ -3401,11 +3397,10 @@ fn refresh_sessions(
         freshness,
         &lease,
         &targets,
-    )?;
+    );
     drop(lease);
-    if report.is_some_and(|report| report.records_added > 0) || compaction_pending(paths) {
-        schedule_compaction_if_fragmented(paths)?;
-    }
+    schedule_after_refresh(paths, report.is_err());
+    report?;
     Ok(())
 }
 
@@ -3416,23 +3411,31 @@ fn refresh_index(paths: &Paths) -> Result<SearchIndex> {
     }
 }
 
-/// Refreshes append without merging; once segments accumulate, one detached
-/// `memex index compact` process folds one group of similarly sized segments and exits. The spawn
-/// is skipped while an ingest holds the lease, and the child takes a compaction lock, so a
-/// second child started in the gap exits instead of merging the same segments again.
-/// A pending marker left by a discarded run counts like fragmentation, and spawning
-/// itself is best effort: the detached child is reaped on exit, and a spawn failure
-/// records the outstanding work instead of failing the triggering request.
-pub(crate) fn schedule_compaction_if_fragmented(paths: &Paths) -> Result<()> {
+/// Publication already marked eligible tiers. Also probe after failures,
+/// including appends refused at the segment ceiling.
+pub(crate) fn schedule_after_refresh(paths: &Paths, failed: bool) {
+    if (failed || compaction_pending(paths))
+        && let Err(error) = schedule_compaction_if_fragmented(paths)
+    {
+        eprintln!("warning: failed to schedule background index compaction: {error:#}");
+    }
+}
+
+fn schedule_compaction_if_fragmented(paths: &Paths) -> Result<()> {
+    if !SearchIndex::exists(&paths.index) {
+        return Ok(());
+    }
     if !compaction_pending(paths)
         && !SearchIndex::open_existing(&paths.index)?.needs_compaction()?
     {
         return Ok(());
     }
+    note_compaction_pending(paths)?;
     if !matches!(
         IngestLease::try_acquire(paths, "compaction-check")?,
         crate::lease::LeaseAttempt::Acquired(_)
-    ) {
+    ) || crate::lease::CompactionLock::try_acquire(paths)?.is_none()
+    {
         return Ok(());
     }
     let mut command = std::process::Command::new(std::env::current_exe()?);
@@ -3462,10 +3465,7 @@ pub(crate) fn schedule_compaction_if_fragmented(paths: &Paths) -> Result<()> {
             });
         }
         Err(error) => {
-            // Compaction is best effort: record the outstanding work and let
-            // the triggering request succeed.
             eprintln!("warning: failed to spawn background index compaction: {error:#}");
-            note_compaction_pending(paths)?;
         }
     }
     Ok(())
@@ -3492,24 +3492,22 @@ fn index_local(
     paths.ensure_dirs()?;
     let lease = IngestLease::acquire(paths, "RPC index", lease_timeout)?;
     let index = refresh_index(paths)?;
-    if stale_only {
-        Ok(ingest_if_stale(
+    let result = if stale_only {
+        ingest_if_stale(
             paths,
             &index,
             &options,
             config.index_freshness()?,
             &lease,
             journal,
-        )?
-        .unwrap_or_default())
+        )
+        .map(Option::unwrap_or_default)
     } else {
-        let report = ingest_all(paths, &index, &options, &lease)?;
-        drop(lease);
-        if report.records_added > 0 {
-            schedule_compaction_if_fragmented(paths)?;
-        }
-        Ok(report)
-    }
+        ingest_all(paths, &index, &options, &lease)
+    };
+    drop(lease);
+    schedule_after_refresh(paths, result.is_err());
+    result
 }
 
 fn local_ingest_options(config: &UserConfig) -> Result<IngestOptions> {

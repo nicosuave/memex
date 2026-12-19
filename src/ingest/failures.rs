@@ -238,19 +238,14 @@ impl FailureLog {
         entry.clone()
     }
 
-    /// Forget files a successful refresh parsed or deleted. A full scan sees every file, so it
-    /// also forgets entries it neither parsed nor deferred: those files were removed,
-    /// excluded, or reverted to their indexed state.
-    pub(super) fn settle<'a>(
-        &mut self,
-        settled: impl IntoIterator<Item = &'a str>,
-        full_scan_deferred: Option<&[String]>,
-    ) {
+    pub(super) fn contains(&self, path: &str) -> bool {
+        self.files.contains_key(path)
+    }
+
+    /// Forget only failures that discovery resolved in the committed refresh.
+    pub(super) fn settle(&mut self, settled: &[String]) {
         for path in settled {
             self.files.remove(path);
-        }
-        if let Some(deferred) = full_scan_deferred {
-            self.files.retain(|path, _| deferred.contains(path));
         }
     }
 }
@@ -363,6 +358,163 @@ fn relative(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingest::{
+        Freshness, IngestLease, ModelChoice, Paths, SearchIndex, ingest_all, ingest_if_stale,
+        journal, tests::ingest_options,
+    };
+
+    fn due_failure(path: &Path) -> FailureLog {
+        let mut log = FailureLog::default();
+        log.record(
+            ParseFailure {
+                source: SourceKind::Claude,
+                path: path.to_string_lossy().into_owned(),
+                error: "transient read failure".into(),
+                fingerprint: String::new(),
+                stat: None,
+            },
+            0,
+        );
+        log
+    }
+
+    #[test]
+    fn missing_root_keeps_failed_file_known_until_deletion_is_confirmed() {
+        use crate::ingest::{discovery, parser_thread_pool, publication};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("missing");
+        let file = root.join("session.jsonl");
+        let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+        paths.ensure_dirs().unwrap();
+        let mut options = ingest_options(false, ModelChoice::gemma());
+        options.claude_sources = vec![root.clone()];
+        let lease = IngestLease::acquire(&paths, "test", Duration::from_secs(1)).unwrap();
+        let refresh = || {
+            let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+            ingest_all(&paths, &index, &options, &lease).unwrap()
+        };
+        let mut log = due_failure(&file);
+        log.save(&paths.state).unwrap();
+        refresh();
+        assert!(!FailureLog::load(&paths.state).unwrap().is_empty());
+
+        // The root remounts between discovery and failure settlement.
+        let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+        let recovered = publication::recover_checkpoint(&paths, &index, &lease, None).unwrap();
+        let prepared = discovery::prepare_refresh(
+            &paths,
+            &index,
+            &options,
+            &parser_thread_pool().unwrap(),
+            recovered,
+            discovery::Narrowing::None,
+            None,
+        )
+        .unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            &file,
+            "{\"type\":\"user\",\"message\":{\"content\":\"back\"}}\n",
+        )
+        .unwrap();
+        log.settle(&prepared.settled_failures);
+        assert!(!log.is_empty());
+        drop(prepared);
+        assert_eq!(refresh().records_added, 1);
+        assert!(FailureLog::load(&paths.state).unwrap().is_empty());
+
+        let removed = root.join("removed.jsonl");
+        due_failure(&removed).save(&paths.state).unwrap();
+        refresh();
+        assert!(FailureLog::load(&paths.state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn successful_inventory_settles_a_failed_session_without_a_checkpoint() {
+        use crate::sources::zcode;
+        use crate::test_support::{EnvVarGuard, env_lock};
+
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("zcode");
+        let database = root.join("cli/db/db.sqlite");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let _env = EnvVarGuard::set_os(&[("ZCODE_HOME", Some(root.as_os_str()))]);
+        zcode::tests::fixture_db(&database);
+        let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+        paths.ensure_dirs().unwrap();
+        let mut options = ingest_options(false, ModelChoice::gemma());
+        options.include_zcode = true;
+        let lease = IngestLease::acquire(&paths, "test", Duration::from_secs(1)).unwrap();
+        let mut log = due_failure(&zcode::virtual_path(&database, "removed"));
+        log.files.values_mut().next().unwrap().source = SourceKind::Zcode;
+        log.save(&paths.state).unwrap();
+        let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+        assert_eq!(
+            ingest_all(&paths, &index, &options, &lease)
+                .unwrap()
+                .records_added,
+            5
+        );
+        assert!(FailureLog::load(&paths.state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn empty_journal_retries_due_file_without_a_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("claude");
+        std::fs::create_dir(&source).unwrap();
+        let file = source.join("session.jsonl");
+        let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+        paths.ensure_dirs().unwrap();
+        let mut options = ingest_options(false, ModelChoice::gemma());
+        options.claude_sources = vec![source];
+        let lease = IngestLease::acquire(&paths, "test", Duration::from_secs(1)).unwrap();
+        let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+        ingest_all(&paths, &index, &options, &lease).unwrap();
+        std::fs::write(
+            &file,
+            "{\"type\":\"user\",\"message\":{\"content\":\"retried\"}}\n",
+        )
+        .unwrap();
+        due_failure(&file).save(&paths.state).unwrap();
+        let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+        let report = ingest_if_stale(
+            &paths,
+            &index,
+            &options,
+            Freshness::Strict,
+            &lease,
+            Some(journal::ReplayHandle::empty_replay()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.records_added, 1);
+        assert!(FailureLog::load(&paths.state).unwrap().is_empty());
+
+        // A reverted file is unchanged, so there is no successful parse
+        // task to settle it. A narrowed refresh still observed its identity.
+        due_failure(&file).save(&paths.state).unwrap();
+        let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+        let report = ingest_if_stale(
+            &paths,
+            &index,
+            &options,
+            Freshness::Strict,
+            &lease,
+            Some(journal::ReplayHandle::empty_replay()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.records_added, 0);
+        assert!(FailureLog::load(&paths.state).unwrap().is_empty());
+        options.exclude_patterns = vec![file.to_string_lossy().into_owned()];
+        due_failure(&file).save(&paths.state).unwrap();
+        let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+        ingest_all(&paths, &index, &options, &lease).unwrap();
+        assert!(FailureLog::load(&paths.state).unwrap().is_empty());
+    }
 
     #[test]
     fn backoff_doubles_to_its_cap() {

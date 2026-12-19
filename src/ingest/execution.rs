@@ -953,6 +953,7 @@ pub(super) struct ParserContext<'a> {
     pub session_ids: &'a HashSet<String>,
     pub opencode_links: &'a HashMap<String, crate::sources::opencode::SessionLinks>,
     pub pinned: &'a HashSet<PathBuf>,
+    pub retires_records: bool,
 }
 
 impl ParserContext<'_> {
@@ -1150,8 +1151,10 @@ impl ParserContext<'_> {
                     self.progress,
                 ),
             });
-            match finish_file_task(task, self.progress, skipped, result) {
-                Err(error) if !self.pinned.contains(&task.path) => {
+            let pinned = self.pinned.contains(&task.path);
+            let allow_skip = !pinned && !self.retires_records;
+            match finish_file_task(task, self.progress, skipped, allow_skip, result) {
+                Err(error) if !pinned => {
                     self.progress.add_files_done(task.source, 1);
                     isolated
                         .lock()
@@ -1189,15 +1192,19 @@ pub(super) fn finish_file_task(
     task: &FileTask,
     progress: &Progress,
     skipped: &AtomicUsize,
+    allow_skip: bool,
     result: Result<()>,
 ) -> Result<()> {
     match result {
         Ok(()) => Ok(()),
-        Err(error) if is_not_found(&error) && task.claude_agent_copies.is_empty() => {
-            // Active agent clients may rotate or delete a transcript after discovery. A
-            // standalone file can be skipped; a merged agent fails instead, and the refresh
-            // reruns with it deferred so its old projections are never retired for only part
-            // of the history.
+        // A standalone transcript can rotate after discovery. During recovery
+        // or replacement, skipping its parse could publish just the deletion.
+        Err(error)
+            if allow_skip
+                && is_not_found(&error)
+                && task.claude_agent_copies.is_empty()
+                && discovery::absent_from_readable_parent(&task.path) =>
+        {
             progress.add_files_done(task.source, 1);
             skipped.fetch_add(1, Ordering::Relaxed);
             Ok(())
@@ -1488,6 +1495,24 @@ pub(super) fn refresh_memories(
     Ok(())
 }
 
+/// Exclude even a first backfill before checking for a vector store. A worker
+/// starting during a replacement would otherwise embed the retired snapshot.
+pub(super) fn vector_publication_lease(
+    paths: &Paths,
+    writes_vectors: bool,
+    retires_records: bool,
+) -> Result<(Option<IngestLease>, bool)> {
+    if !writes_vectors && !retires_records {
+        return Ok((None, false));
+    }
+    let lease = match IngestLease::try_acquire_embedding(paths, "ingest-vectors")? {
+        crate::lease::LeaseAttempt::Acquired(lease) => lease,
+        crate::lease::LeaseAttempt::Busy(_) => return Err(crate::lease::EmbeddingBusy.into()),
+    };
+    let publish = writes_vectors || crate::vector::VectorIndex::exists(&paths.vectors);
+    Ok((Some(lease), publish))
+}
+
 pub(super) fn execute_refresh(
     prepared: discovery::PreparedRefresh,
     paths: &Paths,
@@ -1514,11 +1539,9 @@ pub(super) fn execute_refresh(
         opencode_diagnostics,
         opencode_scope_targets,
         opencode_session_cwds,
-        opencode_database_paths_to_delete,
         opencode_session_links,
         recover_embeddings,
         reconcile_pending_vector_ids,
-        recover_vector_cleanup,
         delete_paths,
         vector_delete_paths,
         installed_opencode_states,
@@ -1526,6 +1549,7 @@ pub(super) fn execute_refresh(
         identities_changed,
         selection: _,
         deferred_paths: _,
+        settled_failures: _,
         pinned_paths,
     } = prepared;
     let totals = compute_totals(&tasks);
@@ -1622,22 +1646,12 @@ pub(super) fn execute_refresh(
         }
     }
     let embeddings = options.embeddings || vector_migration.rebuild || embedding_recovery;
-    let vector_publication = embeddings
-        || reconcile_pending_vector_ids
-        || ((recover_vector_cleanup
-            || !opencode_scope_targets.is_empty()
-            || !opencode_database_paths_to_delete.is_empty()
-            || !vector_delete_paths.is_empty())
-            && (crate::vector::VectorIndex::exists(&paths.vectors)
-                || crate::lease::is_embedding_held(paths)));
-    let _embedding_lease = if vector_publication {
-        match IngestLease::try_acquire_embedding(paths, "ingest-vectors")? {
-            crate::lease::LeaseAttempt::Acquired(lease) => Some(lease),
-            crate::lease::LeaseAttempt::Busy(_) => return Err(crate::lease::EmbeddingBusy.into()),
-        }
-    } else {
-        None
-    };
+    let existing_records_change = !delete_paths.is_empty() || !opencode_scope_targets.is_empty();
+    let (_embedding_lease, vector_publication) = vector_publication_lease(
+        paths,
+        embeddings || reconcile_pending_vector_ids,
+        existing_records_change,
+    )?;
     let progress = Arc::new(Progress::new(totals, file_totals, embeddings));
 
     let (raw_tx_record, rx_record) = record_channel();
@@ -1675,7 +1689,6 @@ pub(super) fn execute_refresh(
         vector_publication,
         embedding_publication: Some(embeddings),
     };
-    let existing_records_change = !delete_paths.is_empty() || !opencode_scope_targets.is_empty();
 
     let input_bytes = if tasks.iter().any(|task| task.source == SourceKind::Opencode) {
         None
@@ -1690,7 +1703,7 @@ pub(super) fn execute_refresh(
     };
     let writer_index = index.clone();
     let writer_ctx = WriterContext {
-        index_root: paths.index.clone(),
+        paths: paths.clone(),
         input_bytes,
         embedding_budget: options.embedding_budget,
         embeddings,
@@ -1699,8 +1712,6 @@ pub(super) fn execute_refresh(
             || embedding_recovery
             || (embeddings && vector_work),
         reset_vector_store: vector_migration.rebuild,
-        vector_dir: paths.vectors.clone(),
-        analytics_path: analytics_db.clone(),
         progress: progress.clone(),
         model: vector_migration.model,
         embed_runtime: options.embed_runtime.clone(),
@@ -1744,6 +1755,7 @@ pub(super) fn execute_refresh(
         session_ids: &session_ids,
         opencode_links: &opencode_session_links,
         pinned: &pinned_paths,
+        retires_records: existing_records_change,
     };
     // Largest remaining inputs first: one big transcript must not become the parse tail.
     tasks.sort_by_key(|task| std::cmp::Reverse(task.size.saturating_sub(task.offset)));
@@ -1801,6 +1813,10 @@ pub(super) fn execute_refresh(
     // Parsers have finished and dropped their sender, so this drains completely.
     let updates = rx_update.iter().collect::<Vec<_>>();
     let decision = if publish && pending_update_error.is_none() {
+        #[cfg(test)]
+        if needs_publication {
+            super::tests::protocol_replay::boundary("analytics");
+        }
         WriterDecision::Commit {
             session_cwds: updates
                 .iter()
@@ -1877,7 +1893,11 @@ pub(super) fn execute_refresh(
         state.next_doc_id = next_doc_id.load(Ordering::SeqCst);
         let cache = updated_scan_cache(scan_cache, files_scanned, total_bytes, full_scan);
         let pending = finalized_pending_ingest(&deferred_pending_scopes, state.next_doc_id);
+        #[cfg(test)]
+        super::tests::protocol_replay::boundary("checkpoint");
         state.commit_final(cache, pending)?;
+        #[cfg(test)]
+        super::tests::protocol_replay::boundary("idle");
 
         Ok(IngestReport {
             records_added,

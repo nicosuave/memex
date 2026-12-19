@@ -12,6 +12,19 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  tla:
+    name: TLA+ protocol checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Check safety, liveness, and negative controls with TLC
+        run: bash scripts/check-tla.sh
+
   macos-app:
     runs-on: macos-26
     timeout-minutes: 20
@@ -100,7 +113,13 @@ jobs:
         run: mbx test --locked --lib vector::tests
 
       - name: Test index publication recovery
-        run: mbx test --locked --lib failed_publication_after_rename_preserves_current_segment_owner
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          mbx test --locked --lib -- --exact --color never `
+            index::tests::failed_publication_after_rename_preserves_current_segment_owner `
+            index::tests::partially_pruned_shared_generation_cannot_open_as_pre_lease |
+            Tee-Object -Variable results
+          if (-not ($results -match '^test result: ok\. 2 passed;')) { throw 'Expected both publication tests' }
 
       - name: Test MCP over stdio
         run: mbx test --locked --test mcp_stdio handshake_catalog_errors_and_eof
@@ -198,6 +217,21 @@ jobs:
             test -f "$destination/libduckdb.so"
           done
           echo "MEMEX_SQL_TEST_LIBRARIES=$duckdb_dir/2.0.0/libduckdb.so:$duckdb_dir/2.0.1/libduckdb.so" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Replay TLC witnesses across process exits
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          export MEMEX_TLC_TRACES="$RUNNER_TEMP/ingest-traces"
+          bash scripts/check-tla.sh --traces "$MEMEX_TLC_TRACES"
+          mbx test --locked --lib -- --exact --ignored --color never \
+            ingest::tests::protocol_replay::replay_tlc_publications | tee "$RUNNER_TEMP/replay.log"
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/replay.log"
 
       - name: Run unit, integration, and lexical relevance regression tests
         timeout-minutes: 10
