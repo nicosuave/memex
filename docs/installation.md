@@ -156,14 +156,21 @@ The shared `memex-search` skill is installed once at
 For Claude Code, use `memex skill install --target claude`; its copy lives at
 `~/.claude/skills/memex-search/SKILL.md`.
 
-On macOS and Linux, launching `memex` in a human terminal offers an update when a
-newer release is available. Press Enter to update Memex and refresh its installed skill copies, or
-choose no to continue into the TUI. Homebrew installs run `brew update` followed by
+On macOS and Linux, standalone and Homebrew installations offer updates when
+you launch `memex` in a human terminal. **Enter continues into the TUI**. Choose
+yes to update Memex and refresh installed skills. Homebrew installs run `brew update` followed by
 `brew upgrade` for the formula recorded in the installation receipt (`memex` for
 Homebrew core, or the fully qualified tap formula); skills are refreshed by the
 newly installed binary. If the receipt is missing or invalid, Memex stops before
 running Homebrew; use `brew` directly to upgrade that installation.
 After updating, run `memex` again to start that version.
+
+For mise, Cargo, Nix, and system packages (including AUR), upgrade with the
+original package manager and run `memex skill update` to refresh installed skills.
+Memex skips automatic checks and refuses `memex update` even with `--yes` when
+it recognizes one of these installations or cannot safely replace the binary.
+Detection uses the resolved executable path, configured installation directories,
+and file permissions. For an unrecognized layout, disable automatic checks below.
 
 Enabled daemons follow binary upgrades automatically between indexing passes.
 Homebrew registrations use `opt/memex/bin/memex`, so direct `brew upgrade memex`
@@ -201,10 +208,11 @@ For a standalone Nix profile, upgrade the selected profile package; an already
 migrated daemon follows its stable profile link, or run `memex daemon reconcile`
 through that profile to activate an existing registration explicitly.
 
-Agents and scripts still receive update notices but never a startup prompt. Memex
+Agents and scripts can receive update notices but never a startup prompt. Memex
 recognizes CI, Codex, and Claude Code environment markers; use `--non-interactive`
 explicitly for other agents, including those using a PTY. Bare noninteractive
-`memex` prints help, while `search` and other data commands run normally. To update:
+`memex` prints help, while `search` and other data commands run normally. Use the
+following command for noninteractive standalone or Homebrew updates.
 
 ```bash
 memex update --yes
@@ -216,13 +224,19 @@ they do not install missing copies. Restart your agent after its skill is update
 
 Searches warn on stderr when an installed skill differs from the running binary
 (outdated or locally modified). `memex skill status` shows which copies differ;
-`memex skill update` refreshes skills without upgrading Memex. Searches never update
+`memex skill update` refreshes skills without upgrading Memex. `memex skill install`
+leaves differing copies intact. Searches never update
 anything or prompt, and JSONL/TOON output on stdout stays clean. Use
 `memex skill cleanup` to explicitly remove obsolete paths from older releases.
 
 Release checks have a two-second network timeout and are cached for six hours
-(failed checks retry after five minutes). `--no-update-check` skips release checks
-without hiding stale-skill warnings. Install never overwrites a differing skill file.
+(failed checks retry after five minutes). To skip automatic checks, cached
+notices, and startup prompts across launchers, set `update_check = false` at
+the top level of `~/.memex/config.toml`. This applies even with `--root`. You
+can also opt out for a specific data root in its own `config.toml`, export
+`MEMEX_NO_UPDATE_CHECK=1`, or pass `--no-update-check` once. Explicit updates
+and stale-skill warnings remain available.
+
 ## Build from source
 
 ```
