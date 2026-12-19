@@ -84,8 +84,8 @@ pub fn profile_roots() -> Vec<PathBuf> {
     )
 }
 
-pub(crate) fn watch_roots() -> Vec<PathBuf> {
-    profile_roots()
+pub(crate) fn watch_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    roots
         .into_iter()
         .map(|root| {
             if root.is_file() {
@@ -115,8 +115,8 @@ pub(crate) fn is_database_in_root(root: &Path, path: &Path) -> bool {
     }
 }
 
-pub(crate) fn is_configured_database(path: &Path) -> bool {
-    profile_roots().iter().any(|root| {
+pub(crate) fn is_database_in_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| {
         if is_database_in_root(root, path) {
             return true;
         }

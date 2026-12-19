@@ -113,10 +113,14 @@ pub fn db_paths() -> Vec<PathBuf> {
     db_paths_for(&roots())
 }
 
-fn db_paths_for(roots: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn database_path(root: &Path) -> PathBuf {
+    root.join("kilo.db")
+}
+
+pub(crate) fn db_paths_for(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = roots
         .iter()
-        .map(|root| root.join("kilo.db"))
+        .map(|root| database_path(root))
         .filter(|path| path.is_file())
         .collect();
     paths.sort();
@@ -151,7 +155,7 @@ pub fn db_dirs() -> Vec<PathBuf> {
 fn db_dirs_for(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = roots
         .iter()
-        .filter(|root| root.join("kilo.db").is_file())
+        .filter(|root| database_path(root).is_file())
         .cloned()
         .collect();
     dirs.sort();

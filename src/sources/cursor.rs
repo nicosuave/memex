@@ -35,23 +35,30 @@ pub fn projects_root() -> PathBuf {
 }
 
 pub fn discover_transcripts() -> Vec<SourceFile> {
-    let mut files = WalkDir::new(projects_root())
+    discover_in(&[projects_root()])
+}
+
+pub(crate) fn discover_in(roots: &[PathBuf]) -> Vec<SourceFile> {
+    super::common::discover_in_roots(roots, discover_from_root)
+}
+
+fn discover_from_root(root: &Path) -> Vec<SourceFile> {
+    WalkDir::new(root)
         .into_iter()
         .flatten()
         .filter(|entry| {
             entry.file_type().is_file()
                 && entry.path().extension().and_then(|ext| ext.to_str()) == Some("jsonl")
-                && entry.path().to_str().is_some_and(|path| {
-                    path.contains("/agent-transcripts/") || path.contains("\\agent-transcripts\\")
-                })
+                && entry
+                    .path()
+                    .strip_prefix(root)
+                    .is_ok_and(|relative| relative.iter().any(|part| part == "agent-transcripts"))
         })
         .map(|entry| SourceFile {
             source: SourceKind::Cursor,
-            path: entry.path().to_path_buf(),
+            path: entry.into_path(),
         })
-        .collect::<Vec<_>>();
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-    files
+        .collect()
 }
 
 pub fn transcript_id(path: &Path) -> String {
@@ -79,13 +86,13 @@ pub fn session_id_from_path(path: &Path) -> String {
 }
 
 pub fn project_from_path(path: &Path) -> String {
-    let Ok(relative) = path.strip_prefix(projects_root()) else {
-        return SourceKind::Cursor.label().to_string();
-    };
-    relative
-        .components()
-        .next()
-        .and_then(|component| component.as_os_str().to_str())
+    // The encoded project directory travels with an archived transcript tree.
+    path.ancestors()
+        .find(|ancestor| ancestor.ends_with("agent-transcripts"))
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .or_else(|| path.strip_prefix(projects_root()).ok()?.iter().next())
+        .and_then(|component| component.to_str())
         .map(|folder| {
             if folder == "empty-window" {
                 folder.to_string()
@@ -397,6 +404,10 @@ fn stable_turn_bucket(value: &str) -> u32 {
 }
 
 pub fn usage_databases() -> Vec<PathBuf> {
+    usage_databases_in(&[])
+}
+
+pub(crate) fn usage_databases_in(roots: &[PathBuf]) -> Vec<PathBuf> {
     let user = if cfg!(target_os = "macos") {
         super::common::home().join("Library/Application Support/Cursor/User")
     } else if cfg!(windows) {
@@ -408,30 +419,32 @@ pub fn usage_databases() -> Vec<PathBuf> {
     } else {
         super::common::home().join(".config/Cursor/User")
     };
-    let mut databases = vec![user.join("globalStorage/state.vscdb")];
-    databases.extend(
-        WalkDir::new(user.join("workspaceStorage"))
-            .max_depth(3)
-            .into_iter()
-            .flatten()
-            .filter(|entry| entry.file_type().is_file() && entry.file_name() == "state.vscdb")
-            .map(|entry| entry.path().to_path_buf()),
-    );
-    databases.retain(|path| path.exists());
+    let mut users = vec![user];
+    users.extend_from_slice(roots);
+    let mut databases = Vec::new();
+    for user in crate::config::unique_roots(users) {
+        let global = user.join("globalStorage/state.vscdb");
+        if global.is_file() {
+            databases.push(global);
+        }
+        databases.extend(
+            WalkDir::new(user.join("workspaceStorage"))
+                .max_depth(3)
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry.file_type().is_file() && entry.file_name() == "state.vscdb")
+                .map(|entry| entry.into_path()),
+        );
+    }
+    databases.sort();
+    databases.dedup();
     databases
 }
 
-pub(crate) fn project_by_session() -> HashMap<String, String> {
+pub(crate) fn project_by_session_in(roots: &[PathBuf]) -> HashMap<String, String> {
     let mut projects = HashMap::new();
-    for entry in WalkDir::new(projects_root())
-        .into_iter()
-        .flatten()
-        .filter(|entry| {
-            entry.file_type().is_file()
-                && entry.path().extension().and_then(|ext| ext.to_str()) == Some("jsonl")
-        })
-    {
-        let path = entry.path();
+    for file in discover_in(roots) {
+        let path = &file.path;
         let project = project_from_path(path);
         projects.insert(session_id_from_path(path), project.clone());
         projects.insert(transcript_id(path), project);

@@ -20,6 +20,7 @@
 use crate::config::Paths;
 use crate::ingest::{IngestOptions, PathExcluder, build_path_excluder};
 use crate::state::checkpoint::{CheckpointReader, FileLoadScope, is_checkpoint_artifact_name};
+use crate::types::SourceKind;
 use anyhow::{Context, Result, anyhow};
 use clap::ValueEnum;
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
@@ -119,86 +120,102 @@ pub(crate) struct WatchStats {
     pub(crate) hot_hits: u64,
 }
 
-/// Compute the exact directory set that transcript discovery walks, so the
-/// watcher covers every source `ingest_all` reads — and nothing else.
-///
-pub(crate) fn watch_roots(options: &IngestOptions) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if !options.claude_sources.is_empty() {
-        roots.extend(options.claude_sources.iter().cloned());
-    }
-    if options.include_codex {
-        roots.extend(options.extra_paths.codex_homes());
+/// Resolve directory subscriptions and database hints together. Re-expanding
+/// globs on each WAL event would put a filesystem walk on the event hot path.
+#[derive(Default)]
+struct WatchTargets {
+    directories: Vec<PathBuf>,
+    databases: Vec<PathBuf>,
+    hermes: Vec<PathBuf>,
+}
+
+fn watch_targets(options: &IngestOptions) -> WatchTargets {
+    let mut targets = WatchTargets::default();
+    let roots = &mut targets.directories;
+    roots.extend(options.claude_sources.iter().cloned());
+    for (source, paths) in options.session_roots() {
         roots.extend(crate::config::glob_watch_roots(
-            &options.extra_paths.codex_paths,
+            options.extra_paths.patterns(source),
         ));
+        match source {
+            SourceKind::Pi => {
+                roots.extend(paths);
+                roots.push(crate::sources::pi::agent_root());
+            }
+            SourceKind::Hermes => {
+                roots.extend(crate::sources::hermes::watch_roots(paths.clone()));
+                targets.hermes = paths;
+            }
+            // Watch only the directory containing the database. Include
+            // expected paths before creation to catch the first transaction.
+            SourceKind::Bob => targets.databases.extend(paths),
+            SourceKind::Zcode => targets.databases.extend(
+                paths
+                    .iter()
+                    .map(|p| crate::sources::zcode::database_path(p)),
+            ),
+            SourceKind::Kilocode => targets.databases.extend(
+                paths
+                    .iter()
+                    .map(|p| crate::sources::kilocode::database_path(p)),
+            ),
+            SourceKind::Goose => targets.databases.extend(
+                paths
+                    .iter()
+                    .map(|p| crate::sources::goose::database_path(p)),
+            ),
+            _ => roots.extend(paths),
+        }
     }
-    if options.include_opencode {
-        roots.extend(crate::sources::opencode::data_roots());
-    }
-    if options.include_cursor {
-        roots.push(crate::sources::cursor::projects_root());
-    }
-    if options.include_pi {
-        roots.extend(options.extra_paths.pi_sessions());
-        roots.extend(crate::config::glob_watch_roots(
-            &options.extra_paths.pi_paths,
-        ));
-        roots.push(crate::sources::pi::agent_root());
-    }
-    if options.include_omp {
-        roots.extend(crate::sources::omp::session_roots());
-    }
-    if options.include_openclaw {
-        roots.extend(crate::sources::openclaw::state_dirs());
-    }
-    if options.include_copilot {
-        roots.push(crate::sources::copilot::root());
-    }
-    if options.include_grok {
-        roots.push(crate::sources::grok::root());
-    }
-    if options.include_hermes {
-        roots.extend(crate::sources::hermes::watch_roots());
-    }
-    if options.include_jcode {
-        roots.push(crate::sources::jcode::sessions_root());
-    }
-    if options.include_kiro {
-        roots.push(crate::sources::kiro::sessions_root());
-    }
-    if options.include_kimi {
-        roots.push(crate::sources::kimi::sessions_root());
-    }
-    if options.include_muse {
-        roots.push(crate::sources::muse::sessions_root());
-    }
+    roots.extend(
+        targets
+            .databases
+            .iter()
+            .filter_map(|path| path.parent().map(Path::to_path_buf)),
+    );
     if options.include_antigravity {
         roots.extend(crate::sources::antigravity::watch_roots(
             options.antigravity_paths.as_deref(),
         ));
     }
-    if options.include_bob {
-        roots.extend(crate::sources::bob::roots());
-    }
-    if options.include_zcode {
-        roots.extend(crate::sources::zcode::db_dirs());
-    }
-    if options.include_kilocode {
-        roots.extend(crate::sources::kilocode::db_dirs());
-    }
-    if options.include_goose {
-        roots.extend(crate::sources::goose::db_dirs());
-    }
     roots.sort();
     roots.dedup();
-    roots
+    targets
 }
 
-/// Build the event filter from the same exclusion patterns discovery uses,
-/// so an event for a path ingest would ignore never fires an ingest.
-pub(crate) fn watch_excluder(options: &IngestOptions) -> Result<PathExcluder> {
-    build_path_excluder(options)
+pub(crate) fn watch_roots(options: &IngestOptions) -> Vec<PathBuf> {
+    watch_targets(options).directories
+}
+
+struct WatchFilter {
+    excluded: PathExcluder,
+    // Sweeps use discovery spelling, events may arrive via canonical paths.
+    databases: Vec<PathBuf>,
+    wal_targets: HashSet<PathBuf>,
+    hermes: Vec<PathBuf>,
+}
+
+fn resolve_watches(options: &IngestOptions) -> Result<(Vec<PathBuf>, WatchFilter)> {
+    let WatchTargets {
+        directories,
+        databases,
+        hermes,
+    } = watch_targets(options);
+    let mut wal_targets: HashSet<_> = databases.iter().cloned().collect();
+    wal_targets.extend(
+        databases
+            .iter()
+            .filter_map(|path| crate::sources::bob::canonical_alias(path)),
+    );
+    Ok((
+        directories,
+        WatchFilter {
+            excluded: build_path_excluder(options)?,
+            databases,
+            wal_targets,
+            hermes,
+        },
+    ))
 }
 
 /// Narrow deny-list applied before anything else. Deliberately a deny-list,
@@ -218,7 +235,8 @@ fn ignorable_file_name(name: &str) -> bool {
 
 /// Classify one watcher event. Returns the paths worth tracking, and whether
 /// the event signals possibly-missed history ([`Event::need_rescan`]).
-fn interesting_event_paths(event: &Event, excluder: &PathExcluder) -> (Vec<PathBuf>, bool) {
+fn interesting_event_paths(event: &Event, filter: &WatchFilter) -> (Vec<PathBuf>, bool) {
+    let excluder = &filter.excluded;
     if matches!(event.kind, EventKind::Access(_)) {
         return (Vec::new(), event.need_rescan());
     }
@@ -236,11 +254,8 @@ fn interesting_event_paths(event: &Event, excluder: &PathExcluder) -> (Vec<PathB
             .filter(|name| {
                 let database = path.with_file_name(name);
                 crate::sources::opencode::is_database_path(name)
-                    || crate::sources::bob::is_configured_database(&database)
-                    || crate::sources::zcode::db_paths().contains(&database)
-                    || crate::sources::kilocode::db_paths().contains(&database)
-                    || crate::sources::goose::db_paths().contains(&database)
-                    || crate::sources::hermes::is_configured_database(&database)
+                    || filter.wal_targets.contains(&database)
+                    || crate::sources::hermes::is_database_in_roots(&database, &filter.hermes)
                     || (crate::sources::antigravity::is_db_path(&database)
                         && crate::sources::antigravity::source_profile(&database).is_some())
             })
@@ -372,7 +387,7 @@ pub(crate) struct WatchService {
     last_fire: Option<Instant>,
     resync_due: Instant,
     resync_needed: bool,
-    excluder: PathExcluder,
+    filter: WatchFilter,
     config: WatchConfig,
     stats: WatchStats,
     hot_databases: HashMap<PathBuf, Option<DatabaseSnapshot>>,
@@ -467,11 +482,12 @@ pub(crate) fn sweep_candidates(
 pub(crate) const HOT_WINDOW: Duration = Duration::from_secs(6 * 60 * 60);
 
 impl WatchService {
-    pub(crate) fn new(
-        roots: Vec<PathBuf>,
-        excluder: PathExcluder,
-        config: WatchConfig,
-    ) -> Result<Self> {
+    pub(crate) fn new(options: &IngestOptions, config: WatchConfig) -> Result<Self> {
+        let (roots, filter) = resolve_watches(options)?;
+        Self::with_roots(roots, filter, config)
+    }
+
+    fn with_roots(roots: Vec<PathBuf>, filter: WatchFilter, config: WatchConfig) -> Result<Self> {
         let (sender, receiver) = bounded(EVENT_QUEUE_CAPACITY);
         let callback_sender = sender.clone();
         let queue_overflow = Arc::new(AtomicBool::new(false));
@@ -496,7 +512,7 @@ impl WatchService {
             last_fire: None,
             resync_due,
             resync_needed: false,
-            excluder,
+            filter,
             config,
             stats: WatchStats::default(),
             hot_databases: HashMap::new(),
@@ -590,7 +606,9 @@ impl WatchService {
     /// Reconcile watches with freshly resolved roots (cheap; call on resync).
     /// Added roots activate on the next tick and force a resync ingest, which
     /// closes the gap between the root appearing and the watch arming.
-    pub(crate) fn ensure_roots(&mut self, roots: Vec<PathBuf>) {
+    pub(crate) fn ensure_roots(&mut self, options: &IngestOptions) -> Result<()> {
+        let (roots, filter) = resolve_watches(options)?;
+        self.filter = filter;
         let desired: HashSet<PathBuf> = roots
             .into_iter()
             .map(|root| canonical_root(&root))
@@ -602,12 +620,15 @@ impl WatchService {
             let _ = self.watcher.unwatch(root);
             false
         });
+        self.pending
+            .retain(|root| desired.contains(&canonical_root(root)));
         for root in desired {
             if !self.watched.contains(&root) && !self.pending.contains(&root) {
                 self.pending.push(root);
             }
         }
         self.sort_pending();
+        Ok(())
     }
 
     fn sort_pending(&mut self) {
@@ -678,7 +699,7 @@ impl WatchService {
                 }
             };
             self.stats.events_total += 1;
-            let (paths, rescan) = interesting_event_paths(&event, &self.excluder);
+            let (paths, rescan) = interesting_event_paths(&event, &self.filter);
             if rescan {
                 eprintln!("watch: backend requested rescan; scheduling full ingest");
                 self.request_resync();
@@ -803,17 +824,12 @@ impl WatchService {
             let reader = CheckpointReader::open(&paths.state.join("ingest.json"))?;
             sweep_candidates(&reader, cutoff)?
         };
-        // A Bob/ZCode/KiloCode database with no indexed session yet has no state key; seed it
-        // from the configuration whenever this daemon watches its directory, so the first
-        // commits through a held-open WAL are noticed too.
-        for database in crate::sources::bob::database_paths()
-            .into_iter()
-            .chain(crate::sources::zcode::db_paths())
-            .chain(crate::sources::kilocode::db_paths())
-            .chain(crate::sources::goose::db_paths())
-        {
+        // A database with no indexed session yet has no checkpoint key.
+        // Notice the first commits through a held-open WAL as well.
+        for database in &self.filter.databases {
             if database.is_file()
-                && crate::sources::bob::canonical_alias(&database)
+                && !self.filter.excluded.is_excluded(database)
+                && crate::sources::bob::canonical_alias(database)
                     .is_some_and(|alias| self.watched.iter().any(|root| alias.starts_with(root)))
             {
                 databases.insert(database.to_string_lossy().into_owned());
@@ -911,10 +927,14 @@ mod tests {
         }
     }
 
+    fn watch_excluder(options: &IngestOptions) -> Result<WatchFilter> {
+        Ok(resolve_watches(options)?.1)
+    }
+
     fn test_service() -> WatchService {
         let options = test_options();
         let excluder = watch_excluder(&options).expect("excluder");
-        WatchService::new(Vec::new(), excluder, WatchConfig::default()).expect("service")
+        WatchService::with_roots(Vec::new(), excluder, WatchConfig::default()).expect("service")
     }
 
     #[test]
@@ -1003,9 +1023,82 @@ mod tests {
     }
 
     #[test]
+    fn supplemental_database_watches_follow_globs_and_seed_wal_sweeps() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::pin_source_roots(temp.path());
+        let mut options = test_options();
+        options.extra_paths = toml::from_str(
+            r#"
+            bob_paths = ["~/archives/*/bob"]
+            zcode_paths = ["~/archives/*/zcode"]
+            kilocode_paths = ["~/archives/*/kilo"]
+            goose_paths = ["~/archives/*/goose"]
+            hermes_paths = ["~/archives/*/hermes"]
+            "#,
+        )
+        .unwrap();
+        let archives = temp.path().join("HOME/archives");
+        assert!(watch_roots(&options).contains(&archives));
+
+        let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+        paths.ensure_dirs().unwrap();
+        write_ingest_state(&paths.root, HashMap::new());
+        let account = archives.join("work");
+        let databases = [
+            "bob/bob.db",
+            "zcode/cli/db/db.sqlite",
+            "kilo/kilo.db",
+            "goose/sessions.db",
+        ]
+        .map(|name| account.join(name));
+        let hermes = account.join("hermes/profiles/team/state.db");
+        for path in databases.iter().chain([&hermes]) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        // Re-resolve before the databases exist, just as after a directory event.
+        let (roots, filter) = resolve_watches(&options).unwrap();
+        for path in &databases {
+            assert!(roots.contains(&path.parent().unwrap().to_path_buf()));
+        }
+        assert!(!roots.contains(&account.join("zcode")));
+        let wal = |path: &Path| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push("-wal");
+            PathBuf::from(name)
+        };
+        for path in databases.iter().chain([&hermes]) {
+            std::fs::write(path, "").unwrap();
+            let event = Event::new(EventKind::Any).add_path(wal(&path.canonicalize().unwrap()));
+            assert_eq!(
+                interesting_event_paths(&event, &filter).0,
+                [path.canonicalize().unwrap()]
+            );
+        }
+        let unrelated = Event::new(EventKind::Any).add_path(account.join("other/bob.db-wal"));
+        assert!(interesting_event_paths(&unrelated, &filter).0.is_empty());
+
+        let mut service =
+            WatchService::with_roots(vec![archives], filter, WatchConfig::default()).unwrap();
+        let seeded: HashSet<_> = service
+            .hot_sweep_dirty(&paths, HOT_WINDOW)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(seeded, HashSet::from(databases.clone()));
+        std::fs::write(wal(&databases[2]), "committed").unwrap();
+        assert_eq!(
+            service.hot_sweep_dirty(&paths, HOT_WINDOW).unwrap(),
+            [databases[2].clone()]
+        );
+    }
+
+    #[test]
     fn watch_roots_respect_disabled_sources() {
         let _guard = env_lock();
         let mut options = test_options();
+        options.extra_paths.goose_paths = vec!["~/archives/*/goose".into()];
+        options.extra_paths.muse_paths = vec!["~/archives/*/muse".into()];
         options.include_codex = false;
         options.include_opencode = false;
         options.include_cursor = false;
@@ -1347,7 +1440,7 @@ mod tests {
             dirty_cap: 4,
             ..WatchConfig::default()
         };
-        let mut service = WatchService::new(Vec::new(), excluder, config).expect("service");
+        let mut service = WatchService::with_roots(Vec::new(), excluder, config).expect("service");
         let start = Instant::now();
         let paths: Vec<PathBuf> = (0..8)
             .map(|index| PathBuf::from(format!("/tmp/sessions/{index}.jsonl")))
@@ -1394,7 +1487,7 @@ mod tests {
             resync_interval: Duration::from_millis(100),
             ..WatchConfig::default()
         };
-        let mut service = WatchService::new(Vec::new(), excluder, config).expect("service");
+        let mut service = WatchService::with_roots(Vec::new(), excluder, config).expect("service");
         assert_eq!(service.poll(), None);
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(service.poll(), Some(FireCause::Resync));
@@ -1510,7 +1603,8 @@ mod tests {
             resync_interval: Duration::from_secs(3600),
             ..WatchConfig::default()
         };
-        let mut service = WatchService::new(vec![root.clone()], excluder, config).expect("service");
+        let mut service =
+            WatchService::with_roots(vec![root.clone()], excluder, config).expect("service");
         assert!(!service.watched_roots().is_empty());
         // Drain the creation burst so the append below is the only dirty input.
         // Sleeps are generous on purpose: fseventsd delivery lag on a loaded
@@ -1726,7 +1820,8 @@ mod tests {
 
     #[test]
     fn checkpoint_artifacts_never_become_database_event_hints() {
-        let excluder = PathExcluder::build(&[]).unwrap();
+        let _guard = env_lock();
+        let excluder = watch_excluder(&test_options()).unwrap();
         for name in [
             "checkpoints.sqlite",
             "checkpoints.sqlite-wal",
@@ -1801,7 +1896,8 @@ mod tests {
         let options = test_options();
         let excluder = watch_excluder(&options).unwrap();
         let mut service =
-            WatchService::new(vec![bob_dir.clone()], excluder, WatchConfig::default()).unwrap();
+            WatchService::with_roots(vec![bob_dir.clone()], excluder, WatchConfig::default())
+                .unwrap();
         // No task indexed yet, but the database is configured and watched: it is polled.
         assert_eq!(
             service.hot_sweep_dirty(&paths, HOT_WINDOW).unwrap(),

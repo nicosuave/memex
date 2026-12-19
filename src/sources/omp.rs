@@ -110,7 +110,14 @@ pub(crate) fn session_roots() -> Vec<PathBuf> {
 }
 
 pub fn discover(walk: Option<&mut crate::ingest::directories::StampedWalk>) -> Vec<SourceFile> {
-    super::common::jsonl_files_with(session_roots(), walk)
+    discover_in(&session_roots(), walk)
+}
+
+pub(crate) fn discover_in(
+    roots: &[PathBuf],
+    walk: Option<&mut crate::ingest::directories::StampedWalk>,
+) -> Vec<SourceFile> {
+    super::common::jsonl_files_with(roots.iter().cloned(), walk)
         .into_iter()
         .map(|path| SourceFile {
             source: SourceKind::Omp,

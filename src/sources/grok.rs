@@ -35,6 +35,12 @@ pub fn discover_sessions() -> Vec<SourceFile> {
     discover_sessions_from_root(&session_root())
 }
 
+pub(crate) fn discover_in(roots: &[PathBuf]) -> Vec<SourceFile> {
+    super::common::discover_in_roots(roots, |home| {
+        discover_sessions_from_root(&home.join("sessions"))
+    })
+}
+
 pub fn discover_sessions_from_root(root: &Path) -> Vec<SourceFile> {
     let mut files = WalkDir::new(root)
         .min_depth(2)

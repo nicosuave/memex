@@ -4,7 +4,7 @@
 //! request-level accounting, but they are not authoritative subscription-limit telemetry.
 
 use crate::analytics::ProjectGrouping;
-use crate::types::SourceFilter;
+use crate::types::{SourceFilter, SourceKind};
 use clap::ValueEnum;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -98,44 +98,30 @@ pub struct UsageQuery {
     pub extra_paths: crate::config::ExtraSessionPaths,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct UsageRoots {
-    claude: Vec<PathBuf>,
-    codex: Vec<PathBuf>,
-    pi: Vec<PathBuf>,
-}
+/// Retain the exact root expansion that produced a snapshot, including glob matches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct UsageRoots([Vec<PathBuf>; SourceKind::COUNT]);
 
 impl UsageRoots {
     fn for_source(&self, source: SourceFilter) -> &[PathBuf] {
-        match source {
-            SourceFilter::Claude => &self.claude,
-            SourceFilter::Codex => &self.codex,
-            SourceFilter::Pi => &self.pi,
-            _ => &[],
-        }
+        &self.0[source.kind().idx()]
     }
 }
 
 impl UsageQuery {
     fn roots(&self) -> UsageRoots {
-        let enabled = |source| self.source.is_none_or(|filter| filter == source);
-        UsageRoots {
-            claude: if enabled(SourceFilter::Claude) {
-                self.claude_roots()
-            } else {
-                Vec::new()
-            },
-            codex: if enabled(SourceFilter::Codex) {
-                self.extra_paths.codex_homes()
-            } else {
-                Vec::new()
-            },
-            pi: if enabled(SourceFilter::Pi) {
-                self.extra_paths.pi_sessions()
-            } else {
-                Vec::new()
-            },
+        let mut roots = UsageRoots::default();
+        for source in SourceKind::ALL {
+            if self.source.is_some_and(|filter| !filter.matches(source)) {
+                continue;
+            }
+            roots.0[source.idx()] = match source {
+                SourceKind::Claude => self.claude_roots(),
+                SourceKind::Antigravity | SourceKind::Chatgpt | SourceKind::ClaudeAi => continue,
+                _ => self.extra_paths.roots(source),
+            };
         }
+        roots
     }
 
     pub(crate) fn claude_roots(&self) -> Vec<PathBuf> {

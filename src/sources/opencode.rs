@@ -83,11 +83,11 @@ fn parts_root_for_session(session_dir: &Path) -> PathBuf {
 }
 
 pub fn discover_sessions() -> anyhow::Result<Vec<SourceFile>> {
-    crate::profiling::span!("opencode.discover_legacy");
     discover_sessions_from_roots(&data_roots())
 }
 
 pub fn discover_sessions_from_roots(roots: &[PathBuf]) -> anyhow::Result<Vec<SourceFile>> {
+    crate::profiling::span!("opencode.discover_legacy");
     let mut files = Vec::new();
     for root in roots {
         files.extend(discover_sessions_from_root(&root.join("storage/message"))?);
@@ -125,11 +125,11 @@ pub fn discover_sessions_from_root(root: &Path) -> anyhow::Result<Vec<SourceFile
 /// OpenCode's data directory may be configured as a comma-separated list, so discovery is
 /// deliberately performed against every configured root and sorted globally for stable output.
 pub fn discover_databases() -> anyhow::Result<Vec<SourceFile>> {
-    crate::profiling::span!("opencode.discover_databases");
     discover_databases_from_roots(&data_roots())
 }
 
 pub(crate) fn discover_databases_from_roots(roots: &[PathBuf]) -> anyhow::Result<Vec<SourceFile>> {
+    crate::profiling::span!("opencode.discover_databases");
     let mut paths = HashSet::new();
     for root in roots {
         let entries = match std::fs::read_dir(root) {
@@ -876,10 +876,6 @@ fn default_session_links() -> SessionLinks {
         conversation_kind: Some("main".to_string()),
         ..SessionLinks::default()
     }
-}
-
-pub(crate) fn session_links_by_id() -> HashMap<String, SessionLinks> {
-    session_links_by_id_from_roots(&data_roots())
 }
 
 #[allow(dead_code)]
@@ -1925,10 +1921,13 @@ pub fn parse_database_session(
 /// Databases precede message files so duplicate reconciliation retains the database copy,
 /// matching OpenCode's pre-cache scan order.
 pub fn usage_files() -> Vec<PathBuf> {
-    let roots = data_roots();
+    usage_files_in(&data_roots())
+}
+
+pub(crate) fn usage_files_in(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut projected_roots = HashSet::new();
-    for root in &roots {
+    for root in roots {
         let mut databases = std::fs::read_dir(root)
             .into_iter()
             .flatten()
@@ -1964,7 +1963,7 @@ pub fn usage_files() -> Vec<PathBuf> {
         }
         files.extend(databases);
     }
-    for root in &roots {
+    for root in roots {
         if projected_roots.contains(root) {
             continue;
         }

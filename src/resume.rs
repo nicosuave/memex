@@ -36,11 +36,23 @@ impl ResumeRoots {
     pub fn new(config: &UserConfig) -> Self {
         let claude = config.claude_sources();
         let mut stores = config.antigravity_state_roots();
-        // Even before a home has sessions, worktrees inside it are real workspaces.
-        for home in config.extra_paths.codex_homes() {
-            stores.extend([home.join("sessions"), home.join("archived_sessions")]);
+        // The environment's own roots are already checked by is_state_store_dir.
+        for source in SourceKind::ALL {
+            if config.extra_paths.patterns(source).is_empty() {
+                continue;
+            }
+            for root in config.extra_paths.roots(source) {
+                match source {
+                    // Worktrees inside a Codex home are real workspaces.
+                    SourceKind::Codex => {
+                        stores.extend([root.join("sessions"), root.join("archived_sessions")])
+                    }
+                    SourceKind::Bob => stores.extend(root.parent().map(Path::to_path_buf)),
+                    SourceKind::Zcode => stores.push(root.join("cli/db")),
+                    _ => stores.push(root),
+                }
+            }
         }
-        stores.extend(config.extra_paths.pi_sessions());
         stores.extend_from_slice(&claude);
         Self { claude, stores }
     }

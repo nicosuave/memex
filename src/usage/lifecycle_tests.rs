@@ -246,10 +246,24 @@ fn extra_session_roots_invalidate_retained_and_disk_usage() {
     fs::write(home.join("pi/session.jsonl"), concat!(
         r#"{"type":"message","id":"a1","timestamp":"2026-07-03T01:02:05Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":10,"output":4}}}"#, "\n"
     )).unwrap();
+    fs::create_dir_all(home.join("work/jcode")).unwrap();
+    fs::write(
+        home.join("work/jcode/session_extra.json"),
+        serde_json::json!({
+            "id": "session_extra",
+            "messages": [{"id": "m1", "role": "assistant", "timestamp": 1788338819456u64,
+                "token_usage": {"input_tokens": 7, "output_tokens": 5}}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _writer = bob_usage_database(&home.join("work/bob.db"));
     for (source, total) in [
         (Some(SourceFilter::Codex), 15),
         (Some(SourceFilter::Pi), 14),
-        (None, 29),
+        (Some(SourceFilter::Jcode), 12),
+        (Some(SourceFilter::Bob), 120),
+        (None, 161),
     ] {
         let mut query = UsageQuery {
             source,
@@ -258,9 +272,21 @@ fn extra_session_roots_invalidate_retained_and_disk_usage() {
             ..UsageQuery::default()
         };
         assert_eq!(scan_usage(&query).unwrap().total_tokens, 0);
-        query.extra_paths.codex_paths = vec!["~/codex".into()];
-        query.extra_paths.pi_paths = vec!["~/pi".into()];
+        query.extra_paths = toml::from_str(
+            r#"
+            codex_paths = ["~/codex"]
+            pi_paths = ["~/pi"]
+            jcode_paths = ["~/*/jcode", "~/work/jcode"]
+            bob_paths = ["~/work"]
+        "#,
+        )
+        .unwrap();
         assert_eq!(scan_usage(&query).unwrap().total_tokens, total);
+        let from_disk = UsageQuery {
+            memo_ttl_ms: 0,
+            ..query.clone()
+        };
+        assert_eq!(scan_usage(&from_disk).unwrap().total_tokens, total);
         query.extra_paths = Default::default();
         assert_eq!(scan_usage(&query).unwrap().total_tokens, 0);
     }
@@ -930,15 +956,40 @@ fn cursor_mapping_only_changes_survive_retained_and_cold_fact_queries() {
     lock_partitions().remove(&(SourceFilter::Cursor, query.cache_path.clone()));
     let unmapped = scan_usage(&query).unwrap();
     assert_report_matches(&unmapped, &initial);
+
+    // A projects directory and a User directory from a second installation
+    // contribute attribution and usage independently of the default roots.
+    let archive = temp.path().join("archive");
+    let archived = archive.join("projects/work/agent-transcripts/composer-extra.jsonl");
+    fs::create_dir_all(archived.parent().unwrap()).unwrap();
+    fs::write(&archived, "\n").unwrap();
+    let extra_db = archive.join("User/globalStorage/state.vscdb");
+    fs::create_dir_all(extra_db.parent().unwrap()).unwrap();
+    Connection::open(extra_db).unwrap().execute_batch(
+        "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);
+         INSERT INTO cursorDiskKV VALUES ('composerData:composer-extra',
+           '{\"generationUUID\":\"gen-3\",\"createdAt\":1000,\"inputTokens\":30,\"outputTokens\":5}');",
+    ).unwrap();
+    let mut with_archive = query.clone();
+    with_archive.extra_paths =
+        toml::from_str(r#"cursor_paths = ["~/archive/User", "~/archive/projects"]"#).unwrap();
+    let combined = scan_usage(&with_archive).unwrap();
+    assert_eq!(combined.total_tokens, 75);
+    assert!(combined.details.iter().any(|event| {
+        event.session_id.as_deref() == Some("composer-extra")
+            && event.project.as_deref() == Some("work")
+    }));
+    fs::remove_file(archived).unwrap();
+    lock_partitions().remove(&(SourceFilter::Cursor, query.cache_path.clone()));
+    let updated = scan_usage(&with_archive).unwrap();
+    assert_eq!(updated.total_tokens, 75);
+    assert!(updated.details.iter().all(|event| event.project.is_none()));
+    assert_report_matches(&scan_usage(&query).unwrap(), &initial);
 }
 
-#[test]
-fn bob_usage_matches_through_uncached_and_canonical_fact_scans() {
+fn bob_usage_database(database: &std::path::Path) -> Connection {
     use crate::sources::bob::fixtures;
-    let _guard = env_lock();
-    let temp = tempfile::tempdir().unwrap();
-    let database = temp.path().join("bob.db");
-    let writer = fixtures::create(&database);
+    let writer = fixtures::create(database);
     fixtures::insert_task(&writer, "task", None, "normal", "file:/work/repo", "T", 1);
     fixtures::insert_message(
         &writer,
@@ -948,6 +999,15 @@ fn bob_usage_matches_through_uncached_and_canonical_fact_scans() {
         r#"{"role":"assistant","content":"done","_meta":{"timestamp":1700000000002,"spend":{"input":100,"output":20,"cost":0.0125}}}"#,
         1,
     );
+    writer
+}
+
+#[test]
+fn bob_usage_matches_through_uncached_and_canonical_fact_scans() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("bob.db");
+    let _writer = bob_usage_database(&database);
     let _env = EnvVarGuard::set_os(&[("MEMEX_BOB_DB", Some(database.as_os_str()))]);
     let query = UsageQuery {
         source: Some(SourceFilter::Bob),

@@ -819,7 +819,7 @@ pub(crate) fn validate_partition(
         fingerprint.push((path.to_string_lossy().to_string(), metadata.0, metadata.1));
         observed_metadata.push(metadata);
     }
-    append_source_context(filter, &mut fingerprint);
+    append_source_context(filter, roots, &mut fingerprint);
     fingerprint.sort();
     let valid = (|| {
         let Some(cache_path) = cache_path else {
@@ -924,9 +924,13 @@ fn check_snapshot_valid(
 /// Cursor attribution comes from transcripts independently of the usage DB.
 /// Checkpoint the mapping so additions/removals invalidate retained and cold
 /// facts without forcing an unchanged database to be parsed again.
-fn append_source_context(filter: SourceFilter, fingerprint: &mut FileFingerprint) {
+fn append_source_context(
+    filter: SourceFilter,
+    roots: &[PathBuf],
+    fingerprint: &mut FileFingerprint,
+) {
     if filter == SourceFilter::Cursor {
-        let mut projects: Vec<_> = crate::sources::cursor::project_by_session()
+        let mut projects: Vec<_> = crate::sources::cursor::project_by_session_in(roots)
             .into_iter()
             .collect();
         projects.sort();
@@ -947,7 +951,7 @@ pub(crate) fn discovery_fingerprint(filter: SourceFilter, roots: &[PathBuf]) -> 
             fingerprint.push((path.to_string_lossy().to_string(), metadata.0, metadata.1));
         }
     }
-    append_source_context(filter, &mut fingerprint);
+    append_source_context(filter, roots, &mut fingerprint);
     fingerprint.sort();
     usage_timing(start, || {
         format!("{} discovery fingerprint", filter.as_str())

@@ -293,25 +293,52 @@ resuming a tail-only copy preserves the history that exists only in the workflow
 
 The skill definitions are bundled in `skills/`.
 
-### Extra Codex and Pi roots
+### Additional session directories
 
-Add `codex_paths` and `pi_paths` at the top level of `config.toml` to keep
-archives or other accounts available to the daemon, token usage reports, and
-`memex index rebuild` even when your shell's environment is absent.
+To include another account or an archive, add the relevant keys at the top
+level of `config.toml`. Each list adds directories to the locations selected
+by the harness's environment or defaults. For example, this keeps three
+archives available to `memex index rebuild` even in a fresh shell.
 
-- `codex_paths` adds homes to the comma-separated `CODEX_HOME` list or its
-  default, `~/.codex`. Each home can contain `sessions/`, `archived_sessions/`
-  and `history.jsonl`. If neither sessions directory exists, Memex looks for
-  rollouts directly under the supplied directory and its subdirectories.
-- `pi_paths` adds directories containing Pi session files to the directory
-  selected by `PI_CODING_AGENT_SESSION_DIR`, Pi's `sessionDir` setting, or the
-  `sessions/` directory under `PI_CODING_AGENT_DIR` (default `~/.pi/agent`).
+```toml
+codex_paths = ["~/archives/*/codex"]
+copilot_paths = ["~/archives/work/.copilot"]
+goose_paths = ["~/archives/work/goose/sessions"]
+```
 
-Use `~/` for your home. Each wildcard matches one directory level and `**`
-is unsupported. The daemon watches the directory before the first wildcard,
-so choose a narrow prefix. Directories listed more than once, including
-symlink aliases, are scanned once. These settings only choose what Memex
-reads. Keep the original files available for rebuilds.
+| Key | Directory to list |
+| --- | --- |
+| `bob_paths` | Directory containing `bob.db`. For another filename, use `MEMEX_BOB_DB`. |
+| `codex_paths` | Codex home with `sessions/`, `archived_sessions/` or `history.jsonl`. Without either session directory, Memex searches the supplied tree for rollouts. |
+| `copilot_paths` | Copilot home with `session-state/` and optional `otel/` usage logs |
+| `cursor_paths` | Cursor projects directory containing project folders with `agent-transcripts/`. For usage, also list the Cursor `User` directory containing `globalStorage/` or `workspaceStorage/`. |
+| `goose_paths` | Directory containing `sessions.db` |
+| `grok_paths` | Grok home containing `sessions/` |
+| `hermes_paths` | Hermes home or profile with `state.db` or named profiles under `profiles/` |
+| `jcode_paths` | Sessions directory containing `session_*.json` |
+| `kilocode_paths` | Data directory containing `kilo.db` |
+| `kimi_paths` | Sessions directory containing workspace folders and their agent journals |
+| `kiro_paths` | Sessions directory containing `<workspace>/<session>/messages.jsonl` |
+| `muse_paths` | Sessions directory containing session folders with `session.jsonl` |
+| `omp_paths` | Oh My Pi session directories, such as `~/.omp/profiles/*/agent/sessions` |
+| `openclaw_paths` | State directory containing `agents/<agent>/sessions/` |
+| `opencode_paths` | Data directory containing `opencode*.db` or legacy `storage/` |
+| `pi_paths` | Pi session directory, such as `~/.pi/agent/sessions` |
+| `zcode_paths` | ZCode home containing `cli/db/db.sqlite` |
+
+Use `~/` for your home. Each wildcard matches one directory level. Recursive
+`**` patterns are unsupported. The daemon watches the directory before the
+first wildcard so it can discover new stores. Choose a narrow prefix.
+Repeated directories and symlink aliases are scanned once.
+
+Indexing, source audits, and usage reports use these directories. Keep the
+original files available for rebuilds. Adding a directory does not switch the
+account used by the harness when resuming a session.
+
+`claude_paths` and [`antigravity_paths`](#antigravity-profiles) retain their
+existing behavior. Each replaces its provider's default list, so include the
+normal profile explicitly to keep it. [Browser imports](browser-history.md)
+use snapshots saved by Memex.
 
 ### Antigravity profiles
 

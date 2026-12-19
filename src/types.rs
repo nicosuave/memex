@@ -221,28 +221,32 @@ pub enum SourceFilter {
 
 impl SourceFilter {
     pub fn matches(self, source: SourceKind) -> bool {
+        self.kind() == source
+    }
+
+    pub(crate) fn kind(self) -> SourceKind {
         match self {
-            SourceFilter::Claude => source == SourceKind::Claude,
-            SourceFilter::Codex => source == SourceKind::Codex,
-            SourceFilter::Opencode => source == SourceKind::Opencode,
-            SourceFilter::Cursor => source == SourceKind::Cursor,
-            SourceFilter::Pi => source == SourceKind::Pi,
-            SourceFilter::OpenClaw => source == SourceKind::OpenClaw,
-            SourceFilter::Copilot => source == SourceKind::Copilot,
-            SourceFilter::Omp => source == SourceKind::Omp,
-            SourceFilter::Grok => source == SourceKind::Grok,
-            SourceFilter::Hermes => source == SourceKind::Hermes,
-            SourceFilter::Jcode => source == SourceKind::Jcode,
-            SourceFilter::Muse => source == SourceKind::Muse,
-            SourceFilter::Antigravity => source == SourceKind::Antigravity,
-            SourceFilter::Bob => source == SourceKind::Bob,
-            SourceFilter::Zcode => source == SourceKind::Zcode,
-            SourceFilter::Kiro => source == SourceKind::Kiro,
-            SourceFilter::Kilocode => source == SourceKind::Kilocode,
-            SourceFilter::Kimi => source == SourceKind::Kimi,
-            SourceFilter::Goose => source == SourceKind::Goose,
-            SourceFilter::Chatgpt => source == SourceKind::Chatgpt,
-            SourceFilter::ClaudeAi => source == SourceKind::ClaudeAi,
+            SourceFilter::Claude => SourceKind::Claude,
+            SourceFilter::Codex => SourceKind::Codex,
+            SourceFilter::Opencode => SourceKind::Opencode,
+            SourceFilter::Cursor => SourceKind::Cursor,
+            SourceFilter::Pi => SourceKind::Pi,
+            SourceFilter::OpenClaw => SourceKind::OpenClaw,
+            SourceFilter::Copilot => SourceKind::Copilot,
+            SourceFilter::Omp => SourceKind::Omp,
+            SourceFilter::Grok => SourceKind::Grok,
+            SourceFilter::Hermes => SourceKind::Hermes,
+            SourceFilter::Jcode => SourceKind::Jcode,
+            SourceFilter::Muse => SourceKind::Muse,
+            SourceFilter::Antigravity => SourceKind::Antigravity,
+            SourceFilter::Bob => SourceKind::Bob,
+            SourceFilter::Zcode => SourceKind::Zcode,
+            SourceFilter::Kiro => SourceKind::Kiro,
+            SourceFilter::Kilocode => SourceKind::Kilocode,
+            SourceFilter::Kimi => SourceKind::Kimi,
+            SourceFilter::Goose => SourceKind::Goose,
+            SourceFilter::Chatgpt => SourceKind::Chatgpt,
+            SourceFilter::ClaudeAi => SourceKind::ClaudeAi,
         }
     }
 

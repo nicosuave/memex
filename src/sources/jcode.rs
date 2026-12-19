@@ -42,11 +42,15 @@ pub fn sessions_root() -> PathBuf {
 }
 
 pub fn discover() -> Vec<SourceFile> {
-    let root = sessions_root();
-    if !root.exists() {
-        return Vec::new();
-    }
-    let mut files = WalkDir::new(root)
+    discover_in(&[sessions_root()])
+}
+
+pub(crate) fn discover_in(roots: &[PathBuf]) -> Vec<SourceFile> {
+    super::common::discover_in_roots(roots, discover_from_root)
+}
+
+fn discover_from_root(root: &Path) -> Vec<SourceFile> {
+    WalkDir::new(root)
         .into_iter()
         .flatten()
         .filter(|entry| {
@@ -61,9 +65,7 @@ pub fn discover() -> Vec<SourceFile> {
             source: SourceKind::Jcode,
             path: entry.path().to_path_buf(),
         })
-        .collect::<Vec<_>>();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    files
+        .collect()
 }
 
 pub fn session_id_from_path(path: &Path) -> String {

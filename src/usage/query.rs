@@ -912,6 +912,7 @@ mod tests {
             ..UsageQuery::default()
         };
         let key = (SourceFilter::Hermes, Some(cache));
+        let roots = query.roots();
 
         let first = scan_usage(&query).expect("warm scan");
         assert!(first.events > 0, "seeded session is counted");
@@ -923,7 +924,7 @@ mod tests {
             key.0,
             key.1.as_deref(),
             Some(&fingerprint),
-            &crate::config::default_claude_sources()
+            roots.for_source(key.0)
         ));
         // Commits landing entirely in the WAL leave the main file's metadata
         // untouched: the listing fingerprint cannot see them, so only the
@@ -935,7 +936,7 @@ mod tests {
                 key.0,
                 key.1.as_deref(),
                 Some(&fingerprint),
-                &crate::config::default_claude_sources()
+                roots.for_source(key.0)
             ),
             "WAL-only change invalidates"
         );
@@ -944,7 +945,7 @@ mod tests {
             key.0,
             key.1.as_deref(),
             Some(&fingerprint),
-            &crate::config::default_claude_sources()
+            roots.for_source(key.0)
         ));
     }
 

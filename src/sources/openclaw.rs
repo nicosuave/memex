@@ -2,7 +2,6 @@ use super::{IndexParseOutput, IndexParseState, ParserVersions, SourceFile};
 use crate::types::{Record, SourceKind};
 use crate::usage::UsageEvent;
 use anyhow::Result;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 
@@ -31,18 +30,11 @@ pub fn state_dirs() -> Vec<PathBuf> {
 }
 
 pub fn discover() -> Vec<SourceFile> {
-    discover_from_state_dirs(&state_dirs())
+    discover_in(&state_dirs())
 }
 
-fn discover_from_state_dirs(roots: &[PathBuf]) -> Vec<SourceFile> {
-    let mut seen = HashSet::new();
-    let mut files = roots
-        .iter()
-        .flat_map(|root| discover_from_state_dir(root))
-        .filter(|file| seen.insert(file.path.clone()))
-        .collect::<Vec<_>>();
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-    files
+pub(crate) fn discover_in(roots: &[PathBuf]) -> Vec<SourceFile> {
+    super::common::discover_in_roots(roots, discover_from_state_dir)
 }
 
 fn discover_from_state_dir(root: &Path) -> Vec<SourceFile> {
@@ -66,7 +58,6 @@ fn discover_from_state_dir(root: &Path) -> Vec<SourceFile> {
             }
         }
     }
-    files.sort_by(|left, right| left.path.cmp(&right.path));
     files
 }
 
@@ -126,7 +117,7 @@ mod tests {
             fs::write(sessions.join(name), "{}\n").unwrap();
         }
 
-        let files = discover_from_state_dirs(&[current, legacy]);
+        let files = discover_in(&[current, legacy]);
         assert_eq!(files.len(), 2);
         assert!(
             files

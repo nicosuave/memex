@@ -104,6 +104,17 @@ pub fn jsonl_files(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     jsonl_files_with(roots, None)
 }
 
+/// A configured directory may also be below another root. Only parse each file once.
+pub(crate) fn discover_in_roots(
+    roots: &[PathBuf],
+    discover: impl Fn(&Path) -> Vec<super::SourceFile>,
+) -> Vec<super::SourceFile> {
+    let mut files: Vec<_> = roots.iter().flat_map(|root| discover(root)).collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.dedup_by(|a, b| a.path == b.path);
+    files
+}
+
 /// `.jsonl` files below `roots`, reusing directory stamps from `walk` when one is supplied.
 pub(crate) fn jsonl_files_with(
     roots: impl IntoIterator<Item = PathBuf>,

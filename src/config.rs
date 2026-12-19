@@ -2,6 +2,7 @@ use crate::embed::{
     EmbedRuntimeConfig, ExecutionProviderChoice, LocalModel, ModelChoice, RemoteEmbedConfig,
 };
 use crate::remote_embed::{MAX_BATCH_SIZE, MAX_DIMENSIONS, RemoteEndpoint};
+use crate::types::SourceKind;
 use anyhow::{Result, anyhow};
 use directories::BaseDirs;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -284,32 +285,102 @@ impl Default for IndexedToolContentLimits {
     }
 }
 
-/// Keep patterns until discovery so long-running services find new glob matches.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct ExtraSessionPaths {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub codex_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pi_paths: Vec<String>,
+// Declare each additive key once so deserialization, validation and discovery
+// cannot disagree about the spellings. Claude and Antigravity have their own
+// profile precedence and the two browser imports use Memex-managed snapshots.
+macro_rules! session_paths {
+    ($($kind:ident => $field:ident),+ $(,)?) => {
+        /// Keep patterns until discovery so long-running services find new glob matches.
+        #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+        pub struct ExtraSessionPaths {
+            $(
+                #[serde(default, skip_serializing_if = "Vec::is_empty")]
+                pub $field: Vec<String>,
+            )+
+        }
+
+        impl ExtraSessionPaths {
+            pub(crate) fn patterns(&self, source: SourceKind) -> &[String] {
+                match source {
+                    $(SourceKind::$kind => &self.$field,)+
+                    _ => &[],
+                }
+            }
+
+            fn entries(&self) -> impl Iterator<Item = (&'static str, &String)> {
+                [$( (stringify!($field), &self.$field), )+]
+                    .into_iter()
+                    .flat_map(|(key, paths)| paths.iter().map(move |p| (key, p)))
+            }
+        }
+    };
+}
+
+session_paths! {
+    Codex => codex_paths,
+    Opencode => opencode_paths,
+    Cursor => cursor_paths,
+    Pi => pi_paths,
+    OpenClaw => openclaw_paths,
+    Copilot => copilot_paths,
+    Omp => omp_paths,
+    Grok => grok_paths,
+    Hermes => hermes_paths,
+    Jcode => jcode_paths,
+    Muse => muse_paths,
+    Bob => bob_paths,
+    Zcode => zcode_paths,
+    Kiro => kiro_paths,
+    Kilocode => kilocode_paths,
+    Kimi => kimi_paths,
+    Goose => goose_paths,
 }
 
 impl ExtraSessionPaths {
-    pub(crate) fn codex_homes(&self) -> Vec<PathBuf> {
-        expand_paths(
-            crate::sources::codex::homes(),
-            &self.codex_paths,
-            &crate::sources::common::home(),
-            std::convert::identity,
-        )
-    }
-
-    pub(crate) fn pi_sessions(&self) -> Vec<PathBuf> {
-        expand_paths(
-            vec![crate::sources::pi::sessions_root()],
-            &self.pi_paths,
-            &crate::sources::common::home(),
-            std::convert::identity,
-        )
+    /// Prefer native spellings so adding an alias of a live store doesn't
+    /// change the path used in the index and checkpoints.
+    pub(crate) fn roots(&self, source: SourceKind) -> Vec<PathBuf> {
+        use crate::sources::*;
+        let mut roots = match source {
+            SourceKind::Codex => codex::homes(),
+            SourceKind::Opencode => opencode::data_roots(),
+            SourceKind::Cursor => vec![cursor::projects_root()],
+            SourceKind::Pi => vec![pi::sessions_root()],
+            SourceKind::OpenClaw => openclaw::state_dirs(),
+            SourceKind::Copilot => vec![copilot::root()],
+            SourceKind::Omp => omp::session_roots(),
+            SourceKind::Grok => vec![grok::root()],
+            SourceKind::Hermes => hermes::profile_roots(),
+            SourceKind::Jcode => vec![jcode::sessions_root()],
+            SourceKind::Muse => vec![muse::sessions_root()],
+            SourceKind::Bob => bob::database_paths(),
+            SourceKind::Zcode => zcode::roots(),
+            SourceKind::Kiro => vec![kiro::sessions_root()],
+            SourceKind::Kilocode => kilocode::roots(),
+            SourceKind::Kimi => vec![kimi::sessions_root()],
+            SourceKind::Goose => goose::roots(),
+            SourceKind::Claude
+            | SourceKind::Antigravity
+            | SourceKind::Chatgpt
+            | SourceKind::ClaudeAi => return Vec::new(),
+        };
+        let patterns = self.patterns(source);
+        if patterns.is_empty() {
+            return roots;
+        }
+        // MEMEX_BOB_DB names files (including custom basenames). bob_paths
+        // follows the same directory convention as the other config keys.
+        if source == SourceKind::Bob {
+            let dirs = expand_paths(
+                Vec::new(),
+                patterns,
+                &common::home(),
+                std::convert::identity,
+            );
+            roots.extend(dirs.into_iter().map(|dir| dir.join("bob.db")));
+            return unique_roots(roots);
+        }
+        expand_paths(roots, patterns, &common::home(), std::convert::identity)
     }
 }
 
@@ -730,13 +801,10 @@ impl UserConfig {
             .iter()
             .flatten()
             .map(|p| ("antigravity_paths", &p.path));
-        let extra = [
-            ("codex_paths", &config.extra_paths.codex_paths),
-            ("pi_paths", &config.extra_paths.pi_paths),
-        ]
-        .into_iter()
-        .flat_map(|(key, paths)| paths.iter().map(move |p| (key, p)));
-        for (key, pattern) in claude.chain(antigravity).chain(extra) {
+        for (key, pattern) in claude
+            .chain(antigravity)
+            .chain(config.extra_paths.entries())
+        {
             if key != "claude_paths"
                 && watch_prefix(Path::new(pattern.trim()))
                     .as_os_str()
@@ -1322,14 +1390,14 @@ mod tests {
         let serialized = toml::to_string(&UserConfig::load(&paths).unwrap()).unwrap();
         let config: UserConfig = toml::from_str(&serialized).unwrap();
         assert_eq!(
-            config.extra_paths.codex_homes(),
+            config.extra_paths.roots(SourceKind::Codex),
             [
                 temp.path().join("CODEX_HOME"),
                 home.join("archives/work/codex")
             ]
         );
         assert_eq!(
-            config.extra_paths.pi_sessions(),
+            config.extra_paths.roots(SourceKind::Pi),
             [
                 temp.path().join("PI_CODING_AGENT_SESSION_DIR"),
                 home.join("archives/work/pi")

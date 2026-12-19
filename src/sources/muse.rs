@@ -36,20 +36,21 @@ pub fn sessions_root() -> PathBuf {
 }
 
 pub fn discover(walk: Option<&mut crate::ingest::directories::StampedWalk>) -> Vec<SourceFile> {
-    let root = sessions_root();
-    if !root.exists() {
-        return Vec::new();
-    }
-    let mut files = super::common::files_under(&root, walk)
+    discover_in(&[sessions_root()], walk)
+}
+
+pub(crate) fn discover_in(
+    roots: &[PathBuf],
+    walk: Option<&mut crate::ingest::directories::StampedWalk>,
+) -> Vec<SourceFile> {
+    super::common::jsonl_files_with(roots.iter().cloned(), walk)
         .into_iter()
         .filter(|path| path.file_name().and_then(|n| n.to_str()) == Some("session.jsonl"))
         .map(|path| SourceFile {
             source: SourceKind::Muse,
             path,
         })
-        .collect::<Vec<_>>();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    files
+        .collect()
 }
 
 pub fn session_id_from_path(path: &Path) -> String {

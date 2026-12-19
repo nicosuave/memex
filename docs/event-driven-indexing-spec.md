@@ -156,7 +156,10 @@ fresher state.
 
 ## 5. Watch roots (must all be covered)
 
-Resolver output derives from the enabled-source flags in `IngestOptions`:
+Resolver output derives from the enabled-source flags in `IngestOptions`.
+For each enabled harness, [additional session directories](configuration.md#additional-session-directories)
+extend the native locations below. The daemon also watches each glob prefix for new matches.
+Claude and Antigravity retain their own profile selection rules.
 
 | Source | Roots to watch | Notes |
 | ------ | -------------- | ----- |
@@ -171,7 +174,10 @@ Resolver output derives from the enabled-source flags in `IngestOptions`:
 | Grok | `GROK_HOME` / `~/.grok/sessions` | |
 | Jcode | `JCODE_HOME` / `~/.jcode/sessions` | Single-JSON files: atomic reparse rule already exists; event just triggers it sooner. |
 | Muse | `MUSE_HOME` / `~/.local/share/muse/sessions` | |
-| Hermes | `HERMES_HOME` profiles | Currently discovery-only; include for free via `profile_roots()`. |
+| Hermes | `HERMES_HOME` profiles | Watch profile stores for `state.db` and WAL changes. |
+| Kiro, Kimi | Session directories | Include session metadata changes. |
+| Antigravity | Configured profiles and glob prefixes | Reconcile projections for the same conversation. |
+| ZCode, KiloCode, goose | Directories containing `cli/db/db.sqlite`, `kilo.db` and `sessions.db` respectively | Route WAL events to the owning database. |
 | Bob | `MEMEX_BOB_DB` parents / `~/.bob/db` | One shared database; tasks are virtual `<db>/<task_id>` paths. Main-file, WAL and journal events route to the database and narrow the refresh to a Bob task diff (no other source is rescanned). Ignore `-shm`. |
 | Memory docs | Inputs live in project memory directories, not just Memex's outputs. Refresh during full ingestion/reconciliation and the existing search-time refresh path; targeted transcript batches do not rediscover memory inputs. Memory documents are not independently watched in v1. |
 | Config | `~/.memex/config.toml` | Change → re-resolve roots (add/drop watches), re-read debounce/resync settings. Debounce this harder (5s); never trigger an ingest by itself. |

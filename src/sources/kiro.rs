@@ -28,11 +28,15 @@ pub fn matches_path(path: &str) -> bool {
 }
 
 pub fn discover() -> Vec<SourceFile> {
-    discover_from_root(&sessions_root())
+    discover_in(&[sessions_root()])
+}
+
+pub(crate) fn discover_in(roots: &[PathBuf]) -> Vec<SourceFile> {
+    super::common::discover_in_roots(roots, discover_from_root)
 }
 
 fn discover_from_root(root: &Path) -> Vec<SourceFile> {
-    let mut files = WalkDir::new(root)
+    WalkDir::new(root)
         .min_depth(3)
         .max_depth(3)
         .into_iter()
@@ -42,9 +46,7 @@ fn discover_from_root(root: &Path) -> Vec<SourceFile> {
             source: SourceKind::Kiro,
             path: entry.into_path(),
         })
-        .collect::<Vec<_>>();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    files
+        .collect()
 }
 
 #[derive(Default, serde::Serialize)]

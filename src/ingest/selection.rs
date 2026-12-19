@@ -62,7 +62,15 @@ impl Root {
         path.strip_prefix(&self.lexical)
             .or_else(|_| path.strip_prefix(&self.canonical))
             .ok()
-            .map(|relative| self.lexical.join(relative))
+            .map(|relative| {
+                // Joining an empty path appends a slash, making a database
+                // root look like a directory to stat and the SQLite reader.
+                if relative.as_os_str().is_empty() {
+                    self.lexical.clone()
+                } else {
+                    self.lexical.join(relative)
+                }
+            })
     }
 }
 
@@ -71,86 +79,56 @@ fn roots(options: &IngestOptions) -> Vec<Root> {
     for root in &options.claude_sources {
         roots.push(Root::new(root.clone(), Shape::Claude));
     }
-    if options.include_codex {
-        let homes = options.extra_paths.codex_homes();
+    for (source, paths) in options.session_roots() {
+        // A vanished glob match is absent from the expansion. Keep the
+        // parent for tombstone checks on removed trees.
         roots.extend(
-            sources::codex::rollout_roots(&homes)
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Jsonl(SourceKind::Codex))),
-        );
-        roots.extend(
-            homes
-                .into_iter()
-                .map(|root| Root::new(root, Shape::CodexHome)),
-        );
-        roots.extend(
-            crate::config::glob_watch_roots(&options.extra_paths.codex_paths)
+            crate::config::glob_watch_roots(options.extra_paths.patterns(source))
                 .map(|root| Root::new(root, Shape::GlobParent)),
         );
-    }
-    if options.include_opencode {
-        roots.extend(
-            sources::opencode::data_roots()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Opencode)),
-        );
-    }
-    if options.include_cursor {
-        roots.push(Root::new(sources::cursor::projects_root(), Shape::Cursor));
-    }
-    if options.include_pi {
-        roots.extend(
-            options
-                .extra_paths
-                .pi_sessions()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Jsonl(SourceKind::Pi))),
-        );
-        roots.extend(
-            crate::config::glob_watch_roots(&options.extra_paths.pi_paths)
-                .map(|root| Root::new(root, Shape::GlobParent)),
-        );
-        roots.push(Root::new(sources::pi::agent_root(), Shape::PiSettings));
-    }
-    if options.include_omp {
-        // This helper reads only profile entries, never transcript trees.
-        roots.extend(
-            sources::omp::session_roots()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Jsonl(SourceKind::Omp))),
-        );
-    }
-    if options.include_openclaw {
-        roots.extend(
-            sources::openclaw::state_dirs()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::OpenClaw)),
-        );
-    }
-    if options.include_copilot {
-        roots.push(Root::new(sources::copilot::session_root(), Shape::Copilot));
-    }
-    if options.include_grok {
-        roots.push(Root::new(sources::grok::session_root(), Shape::Grok));
-    }
-    if options.include_hermes {
-        roots.extend(
-            sources::hermes::profile_roots()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Hermes)),
-        );
-    }
-    if options.include_jcode {
-        roots.push(Root::new(sources::jcode::sessions_root(), Shape::Jcode));
-    }
-    if options.include_kiro {
-        roots.push(Root::new(sources::kiro::sessions_root(), Shape::Kiro));
-    }
-    if options.include_kimi {
-        roots.push(Root::new(sources::kimi::sessions_root(), Shape::Kimi));
-    }
-    if options.include_muse {
-        roots.push(Root::new(sources::muse::sessions_root(), Shape::Muse));
+        if source == SourceKind::Codex {
+            roots.extend(
+                sources::codex::rollout_roots(&paths)
+                    .into_iter()
+                    .map(|root| Root::new(root, Shape::Jsonl(source))),
+            );
+        } else if source == SourceKind::Pi {
+            roots.push(Root::new(sources::pi::agent_root(), Shape::PiSettings));
+        }
+        for mut path in paths {
+            let shape = match source {
+                SourceKind::Codex => Shape::CodexHome,
+                SourceKind::Opencode => Shape::Opencode,
+                SourceKind::Cursor => Shape::Cursor,
+                SourceKind::Pi | SourceKind::Omp => Shape::Jsonl(source),
+                SourceKind::OpenClaw => Shape::OpenClaw,
+                SourceKind::Copilot => {
+                    path.push("session-state");
+                    Shape::Copilot
+                }
+                SourceKind::Grok => {
+                    path.push("sessions");
+                    Shape::Grok
+                }
+                SourceKind::Hermes => Shape::Hermes,
+                SourceKind::Jcode => Shape::Jcode,
+                SourceKind::Kiro => Shape::Kiro,
+                SourceKind::Kimi => Shape::Kimi,
+                SourceKind::Muse => Shape::Muse,
+                SourceKind::Bob => Shape::Bob,
+                SourceKind::Zcode => {
+                    path.push("cli/db");
+                    Shape::Zcode
+                }
+                SourceKind::Kilocode => Shape::Kilocode,
+                SourceKind::Goose => Shape::Goose,
+                SourceKind::Claude
+                | SourceKind::Antigravity
+                | SourceKind::Chatgpt
+                | SourceKind::ClaudeAi => continue,
+            };
+            roots.push(Root::new(path, shape));
+        }
     }
     if options.include_antigravity {
         roots.extend(
@@ -165,34 +143,6 @@ fn roots(options: &IngestOptions) -> Vec<Root> {
                 roots.push(Root::new(entry.watch_root(), Shape::GlobParent));
             }
         }
-    }
-    if options.include_bob {
-        roots.extend(
-            sources::bob::roots()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Bob)),
-        );
-    }
-    if options.include_zcode {
-        roots.extend(
-            sources::zcode::db_dirs()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Zcode)),
-        );
-    }
-    if options.include_kilocode {
-        roots.extend(
-            sources::kilocode::db_dirs()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Kilocode)),
-        );
-    }
-    if options.include_goose {
-        roots.extend(
-            sources::goose::db_dirs()
-                .into_iter()
-                .map(|root| Root::new(root, Shape::Goose)),
-        );
     }
     roots
 }
@@ -296,10 +246,8 @@ fn classify(root: &Root, path: &Path) -> Match {
                 .then_some(SourceKind::Kimi)
         }
         Shape::Bob => {
-            // Every task shares one database and discovery diffs task aggregates
-            // itself, so a commit targets the database (`resolve` already routed WAL
-            // and journal hints to it). The shared-memory index is read noise.
-            return if parts.len() == 1 && sources::bob::is_configured_database(path) {
+            // Bob roots name the exact file, including any custom MEMEX_BOB_DB basename.
+            return if path == root.lexical {
                 Match::Database(path.to_path_buf())
             } else {
                 Match::Ignore
@@ -361,7 +309,7 @@ fn resolve(
     let mut files = Vec::new();
     let mut databases = Vec::new();
     for hint in dirty {
-        let hermes_database_hint = hint
+        let database_hint = hint
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| {
@@ -373,22 +321,21 @@ fn resolve(
         let mut known_unmatched = false;
         for root in roots {
             // A populated profile can arrive by a single rename of its parent.
-            if matches!(
-                root.shape,
-                Shape::Antigravity | Shape::CodexHome | Shape::Jsonl(SourceKind::Pi)
-            ) && (root.lexical.starts_with(hint) || root.canonical.starts_with(hint))
-                && root.lexical.is_dir()
+            if !matches!(root.shape, Shape::GlobParent | Shape::PiSettings)
+                && (root.lexical.starts_with(hint) || root.canonical.starts_with(hint))
+                && hint.is_dir()
                 && !excluder.is_excluded(hint)
             {
                 return Ok(DirtySelection::Resync);
             }
             // Normalize before remapping: a configured root can be the database
             // file itself, with the WAL beside it rather than beneath it.
-            let lookup = if matches!(root.shape, Shape::Hermes) {
-                hermes_database_hint.as_deref().unwrap_or(hint)
-            } else {
-                hint
-            };
+            let lookup =
+                if matches!(root.shape, Shape::Hermes | Shape::Bob) && !root.lexical.eq(hint) {
+                    database_hint.as_deref().unwrap_or(hint)
+                } else {
+                    hint
+                };
             let Some(mut path) = root.remap(lookup) else {
                 continue;
             };
@@ -425,16 +372,6 @@ fn resolve(
                     .filter(|name| name.ends_with(".db"))
                     .map(|name| path.with_file_name(name))
                     .unwrap_or(path),
-                Shape::Bob => path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| {
-                        name.strip_suffix("-wal")
-                            .or_else(|| name.strip_suffix("-journal"))
-                    })
-                    .map(|name| path.with_file_name(name))
-                    .filter(|database| sources::bob::is_configured_database(database))
-                    .unwrap_or(path),
                 Shape::Zcode => path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -470,7 +407,7 @@ fn resolve(
             if excluder.is_excluded(&path) {
                 continue;
             }
-            if path == root.lexical {
+            if path == root.lexical && !matches!(root.shape, Shape::Bob) {
                 return Ok(DirtySelection::Resync);
             }
             let classification = classify(root, &path);
@@ -523,7 +460,7 @@ fn resolve(
                     if !path.is_file() {
                         return Ok(DirtySelection::Resync);
                     }
-                    let source = if sources::bob::is_configured_database(&path) {
+                    let source = if matches!(root.shape, Shape::Bob) {
                         SourceKind::Bob
                     } else if matches!(root.shape, Shape::Zcode) {
                         SourceKind::Zcode
@@ -540,7 +477,7 @@ fn resolve(
             // WalkDir does not follow nested symlinks. A root symlink is valid,
             // but an interior alias must not introduce an undiscovered file.
             for ancestor in candidate.path.ancestors().skip(1) {
-                if ancestor == root.lexical {
+                if candidate.path == root.lexical || ancestor == root.lexical {
                     break;
                 }
                 if std::fs::symlink_metadata(ancestor)
@@ -583,10 +520,11 @@ pub(super) fn codex_session_ids(
         // The caller validates these same patterns before resolving a batch.
         return Ok(HashSet::new());
     };
-    let rollout_roots = sources::codex::rollout_roots(&options.extra_paths.codex_homes())
-        .into_iter()
-        .map(|root| Root::new(root, Shape::Jsonl(SourceKind::Codex)))
-        .collect::<Vec<_>>();
+    let rollout_roots =
+        sources::codex::rollout_roots(&options.extra_paths.roots(SourceKind::Codex))
+            .into_iter()
+            .map(|root| Root::new(root, Shape::Jsonl(SourceKind::Codex)))
+            .collect::<Vec<_>>();
     Ok(state
         .file_keys()?
         .iter()
@@ -838,7 +776,7 @@ mod tests {
         // A database that is not configured is ignored even with the default name.
         let stray = temp.path().join("other").join("bob.db");
         write(&stray);
-        let roots = [Root::new(temp.path().to_path_buf(), Shape::Bob)];
+        let roots = [Root::new(database.clone(), Shape::Bob)];
         let DirtySelection::Paths { files, databases } = select(&roots, &stray) else {
             panic!("unexpected resync for a stray database")
         };

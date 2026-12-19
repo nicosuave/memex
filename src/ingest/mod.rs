@@ -100,6 +100,37 @@ pub struct IngestOptions {
 }
 
 impl IngestOptions {
+    /// Watch the same enabled stores that can contribute to a dirty refresh.
+    /// Claude and Antigravity resolve their own profile selection rules.
+    pub(crate) fn enabled_session_sources(&self) -> impl Iterator<Item = SourceKind> {
+        [
+            (SourceKind::Codex, self.include_codex),
+            (SourceKind::Opencode, self.include_opencode),
+            (SourceKind::Cursor, self.include_cursor),
+            (SourceKind::Pi, self.include_pi),
+            (SourceKind::OpenClaw, self.include_openclaw),
+            (SourceKind::Copilot, self.include_copilot),
+            (SourceKind::Omp, self.include_omp),
+            (SourceKind::Grok, self.include_grok),
+            (SourceKind::Hermes, self.include_hermes),
+            (SourceKind::Jcode, self.include_jcode),
+            (SourceKind::Muse, self.include_muse),
+            (SourceKind::Bob, self.include_bob),
+            (SourceKind::Zcode, self.include_zcode),
+            (SourceKind::Kiro, self.include_kiro),
+            (SourceKind::Kilocode, self.include_kilocode),
+            (SourceKind::Kimi, self.include_kimi),
+            (SourceKind::Goose, self.include_goose),
+        ]
+        .into_iter()
+        .filter_map(|(source, enabled)| enabled.then_some(source))
+    }
+
+    pub(crate) fn session_roots(&self) -> impl Iterator<Item = (SourceKind, Vec<PathBuf>)> + '_ {
+        self.enabled_session_sources()
+            .map(|source| (source, self.extra_paths.roots(source)))
+    }
+
     /// The checkpoint version a `source` file is parsed under with these options.
     pub fn index_state_version(&self, source: SourceKind) -> u32 {
         self.redaction

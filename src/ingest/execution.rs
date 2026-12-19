@@ -1446,7 +1446,7 @@ pub(super) fn refresh_memories(
     let discovery = crate::memory::MemoryDiscoveryOptions {
         claude_project_roots: options.claude_sources.clone(),
         codex_homes: if options.include_codex {
-            options.extra_paths.codex_homes()
+            options.extra_paths.roots(SourceKind::Codex)
         } else {
             Vec::new()
         },

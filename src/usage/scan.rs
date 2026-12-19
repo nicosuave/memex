@@ -162,47 +162,32 @@ pub(crate) fn source_spec(filter: SourceFilter) -> SourceSpec {
 /// The file listing each source scans. Freshness checks use the same listing so a
 /// new, removed, or replaced file invalidates exactly when a rescan would reparse.
 pub(crate) fn source_files(filter: SourceFilter, roots: &[PathBuf]) -> Vec<PathBuf> {
+    use crate::sources;
+    let paths = |files: Vec<sources::SourceFile>| files.into_iter().map(|file| file.path).collect();
     match filter {
-        SourceFilter::Claude => crate::sources::claude::usage_files(roots),
-        SourceFilter::Codex => crate::sources::codex::discover_rollouts(roots, None)
-            .into_iter()
-            .map(|file| file.path)
+        SourceFilter::Claude => sources::claude::usage_files(roots),
+        SourceFilter::Codex => paths(sources::codex::discover_rollouts(roots, None)),
+        SourceFilter::Opencode => sources::opencode::usage_files_in(roots),
+        SourceFilter::Pi => paths(sources::pi::discover(roots, None)),
+        SourceFilter::Omp => paths(sources::omp::discover_in(roots, None)),
+        SourceFilter::OpenClaw => paths(sources::openclaw::discover_in(roots)),
+        SourceFilter::Cursor => sources::cursor::usage_databases_in(roots),
+        SourceFilter::Copilot => sources::copilot::usage_files_in(roots),
+        SourceFilter::Grok => paths(sources::grok::discover_in(roots)),
+        SourceFilter::Hermes => paths(sources::hermes::discover_from_roots(roots)),
+        SourceFilter::Jcode => paths(sources::jcode::discover_in(roots)),
+        SourceFilter::Muse => paths(sources::muse::discover_in(roots, None)),
+        SourceFilter::Antigravity => sources::antigravity::usage_files(),
+        SourceFilter::Bob => roots
+            .iter()
+            .filter(|path| path.is_file())
+            .cloned()
             .collect(),
-        SourceFilter::Opencode => crate::sources::opencode::usage_files(),
-        SourceFilter::Pi => crate::sources::pi::discover(roots, None)
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-        SourceFilter::Omp => crate::sources::omp::discover(None)
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-        SourceFilter::OpenClaw => crate::sources::openclaw::discover()
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-        SourceFilter::Cursor => crate::sources::cursor::usage_databases(),
-        SourceFilter::Copilot => crate::sources::copilot::usage_files(),
-        SourceFilter::Grok => crate::sources::grok::discover_sessions()
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-        SourceFilter::Hermes => crate::sources::hermes::discover()
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-        SourceFilter::Jcode => crate::sources::jcode::usage_files(),
-        SourceFilter::Muse => crate::sources::muse::usage_files(),
-        SourceFilter::Antigravity => crate::sources::antigravity::usage_files(),
-        SourceFilter::Bob => crate::sources::bob::usage_files(),
-        SourceFilter::Zcode => crate::sources::zcode::usage_files(),
-        SourceFilter::Kiro => crate::sources::kiro::discover()
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-        SourceFilter::Kilocode => crate::sources::kilocode::usage_files(),
-        SourceFilter::Kimi => crate::sources::kimi::usage_files(),
-        SourceFilter::Goose => crate::sources::goose::usage_files(),
+        SourceFilter::Zcode => sources::zcode::db_paths_for(roots),
+        SourceFilter::Kiro => paths(sources::kiro::discover_in(roots)),
+        SourceFilter::Kilocode => sources::kilocode::db_paths_for(roots),
+        SourceFilter::Kimi => paths(sources::kimi::discover_in(roots)),
+        SourceFilter::Goose => sources::goose::db_paths_for(roots),
         SourceFilter::Chatgpt | SourceFilter::ClaudeAi => Vec::new(),
     }
 }
@@ -710,7 +695,7 @@ pub(crate) fn scan_cursor(
     );
     crate::sources::cursor::apply_projects(
         &mut out[start..],
-        &crate::sources::cursor::project_by_session(),
+        &crate::sources::cursor::project_by_session_in(roots),
     );
     Ok(())
 }
@@ -851,9 +836,9 @@ fn scan_bob(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    _roots: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = crate::sources::bob::usage_files();
+    let files = source_files(SourceFilter::Bob, roots);
     scan_files_cached(
         SourceScan {
             source: "bob",

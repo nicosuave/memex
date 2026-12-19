@@ -25,121 +25,41 @@ pub fn audit_installed_sources(
     source: Option<SourceFilter>,
     config: &crate::config::UserConfig,
 ) -> Result<Vec<SourceAudit>> {
-    let mut groups = Vec::new();
-    let mut push = |kind: SourceKind, files: Vec<PathBuf>| {
-        if source.is_none_or(|filter| filter.matches(kind)) {
-            groups.push((kind, files));
+    let paths =
+        |files: Vec<super::SourceFile>| files.into_iter().map(|file| file.path).collect::<Vec<_>>();
+    let mut reports = Vec::new();
+    for kind in SourceKind::ALL {
+        if source.is_some_and(|filter| !filter.matches(kind)) {
+            continue;
         }
-    };
-
-    push(
-        SourceKind::Claude,
-        super::claude::usage_files(&config.claude_sources()),
-    );
-    push(
-        SourceKind::Codex,
-        super::codex::discover_rollouts(&config.extra_paths.codex_homes(), None)
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-    );
-    push(
-        SourceKind::Opencode,
-        super::opencode::discover_sessions()?
-            .into_iter()
-            .map(|file| file.path)
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
-            .collect(),
-    );
-    push(
-        SourceKind::Cursor,
-        super::cursor::discover_transcripts()
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-    );
-    push(
-        SourceKind::Pi,
-        super::pi::discover(&config.extra_paths.pi_sessions(), None)
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-    );
-    push(
-        SourceKind::OpenClaw,
-        super::openclaw::discover()
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-    );
-    push(
-        SourceKind::Copilot,
-        super::copilot::discover_sessions()
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-    );
-    push(
-        SourceKind::Grok,
-        super::grok::discover_sessions()
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-    );
-    push(
-        SourceKind::Hermes,
-        super::hermes::discover()
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-    );
-    push(
-        SourceKind::Jcode,
-        super::jcode::discover()
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-    );
-    push(
-        SourceKind::Kiro,
-        super::kiro::discover()
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-    );
-    push(SourceKind::Kimi, super::kimi::usage_files());
-    push(
-        SourceKind::Muse,
-        super::muse::discover(None)
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-    );
-    push(
-        SourceKind::Antigravity,
-        super::antigravity::discover_in(&super::antigravity::profile_roots_for(
-            config.antigravity_paths.as_deref(),
-        ))
-        .into_iter()
-        .map(|file| file.path)
-        .collect(),
-    );
-    push(SourceKind::Bob, super::bob::usage_files());
-    push(SourceKind::Zcode, super::zcode::usage_files());
-    push(SourceKind::Kilocode, super::kilocode::usage_files());
-    push(SourceKind::Goose, super::goose::usage_files());
-
-    push(
-        SourceKind::Omp,
-        super::omp::discover(None)
-            .into_iter()
-            .map(|file| file.path)
-            .collect(),
-    );
-    Ok(groups
-        .into_iter()
-        .map(|(kind, files)| audit_files(kind, &deduplicate(files)))
-        .collect())
+        let roots = config.extra_paths.roots(kind);
+        let files = match kind {
+            SourceKind::Claude => super::claude::usage_files(&config.claude_sources()),
+            SourceKind::Codex => paths(super::codex::discover_rollouts(&roots, None)),
+            SourceKind::Opencode => super::opencode::usage_files_in(&roots),
+            SourceKind::Cursor => paths(super::cursor::discover_in(&roots)),
+            SourceKind::Pi => paths(super::pi::discover(&roots, None)),
+            SourceKind::OpenClaw => paths(super::openclaw::discover_in(&roots)),
+            SourceKind::Copilot => paths(super::copilot::discover_in(&roots)),
+            SourceKind::Omp => paths(super::omp::discover_in(&roots, None)),
+            SourceKind::Grok => paths(super::grok::discover_in(&roots)),
+            SourceKind::Hermes => paths(super::hermes::discover_from_roots(&roots)),
+            SourceKind::Jcode => paths(super::jcode::discover_in(&roots)),
+            SourceKind::Kiro => paths(super::kiro::discover_in(&roots)),
+            SourceKind::Kimi => paths(super::kimi::discover_in(&roots)),
+            SourceKind::Muse => paths(super::muse::discover_in(&roots, None)),
+            SourceKind::Antigravity => paths(super::antigravity::discover_in(
+                &super::antigravity::profile_roots_for(config.antigravity_paths.as_deref()),
+            )),
+            SourceKind::Bob => roots.into_iter().filter(|path| path.is_file()).collect(),
+            SourceKind::Zcode => super::zcode::db_paths_for(&roots),
+            SourceKind::Kilocode => super::kilocode::db_paths_for(&roots),
+            SourceKind::Goose => super::goose::db_paths_for(&roots),
+            SourceKind::Chatgpt | SourceKind::ClaudeAi => continue,
+        };
+        reports.push(audit_files(kind, &deduplicate(files)));
+    }
+    Ok(reports)
 }
 
 fn deduplicate(files: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -172,6 +92,9 @@ fn audit_files(source: SourceKind, files: &[PathBuf]) -> SourceAudit {
             // content.
             continue;
         }
+        if source == SourceKind::Opencode && path.extension().is_some_and(|ext| ext == "db") {
+            continue;
+        }
         if source == SourceKind::Antigravity && crate::sources::antigravity::is_db_path(path) {
             // Conversation stores are SQLite; audit must not reinterpret the
             // database as JSON. The overview.txt / transcript.jsonl projections
@@ -182,12 +105,7 @@ fn audit_files(source: SourceKind, files: &[PathBuf]) -> SourceAudit {
             audit.unreadable_files += 1;
             continue;
         };
-        if source == SourceKind::Hermes {
-            // Hermes usage truth is SQLite aggregate data. Audit must not
-            // reinterpret the database as JSON, and in particular must not
-            // buffer it as lines or read transcript/message columns.
-            continue;
-        }
+
         if source == SourceKind::Jcode {
             audit_jcode_file(file, &mut audit);
             continue;
