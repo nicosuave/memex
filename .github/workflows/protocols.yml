@@ -1,0 +1,40 @@
+name: Deep protocol checks
+
+on:
+  schedule:
+    - cron: '27 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Check larger protocol bounds
+        run: bash scripts/check-tla.sh --deep
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mr-boxington-action@a20e1ffcd962370fb2b6045c13b7b349f7b03386
+        with:
+          version: 1.11.0
+          cache-generation: build-v2
+      - name: Compare random incremental histories with clean rebuilds
+        shell: bash
+        env:
+          MEMEX_DIFF_SEEDS: "8"
+          MEMEX_DIFF_STEPS: "24"
+        run: |
+          export MEMEX_DIFF_SEED=$(( (GITHUB_RUN_NUMBER - 1) * MEMEX_DIFF_SEEDS + 1 ))
+          mbx test --locked --lib -- --exact --color never \
+            ingest::tests::differential_tests::seeded_refreshes_match_clean_rebuilds | tee "$RUNNER_TEMP/differential.log"
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/differential.log"

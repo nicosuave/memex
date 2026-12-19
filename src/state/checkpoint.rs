@@ -105,6 +105,10 @@ impl CheckpointReader {
         matches!(self.backend, Backend::Sqlite { version: 2, .. })
     }
 
+    pub(super) fn validate_sidecar_authority(&self) -> Result<()> {
+        lifecycle::validate_sidecar_authority(self)
+    }
+
     pub(crate) fn header(&self) -> Result<CheckpointHeader> {
         if let Backend::Sqlite {
             connection,
@@ -166,6 +170,7 @@ impl CheckpointReader {
                 .map(String::into_bytes),
             _ => lifecycle::read_sidecar(&self.state_path, PENDING)?,
         };
+        self.validate_sidecar_authority()?;
         codec::pending_document(raw.as_deref())
     }
 
@@ -184,6 +189,7 @@ impl CheckpointReader {
                 .map(String::into_bytes),
             _ => lifecycle::read_sidecar(&self.state_path, SCAN_CACHE)?,
         };
+        self.validate_sidecar_authority()?;
         Ok(codec::scan_cache_document(raw.as_deref()))
     }
 
@@ -765,8 +771,12 @@ pub(super) fn save_legacy(state: &IngestState, state_path: &Path) -> Result<()> 
     lifecycle::save_legacy(state, state_path)
 }
 
-pub(crate) fn reset(state_path: &Path, lease: &IngestLease) -> Result<()> {
-    lifecycle::reset(state_path, lease)
+pub(crate) fn reset(
+    state_path: &Path,
+    lease: &IngestLease,
+    remove_derived_data: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    lifecycle::reset(state_path, lease, remove_derived_data)
 }
 
 pub(crate) fn has_authority(state_path: &Path) -> Result<bool> {

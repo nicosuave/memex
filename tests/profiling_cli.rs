@@ -319,12 +319,23 @@ fn explicit_indexing_schedules_compaction_once_small_segments_pass_the_threshold
     );
     assert!(!pending.exists());
 
+    // A competing compactor can own the lock when a new tier forms. Its
+    // exit without publication must leave work for the next no-op refresh.
+    let competing = CompactionLock::try_acquire(&paths).unwrap().unwrap();
     append("private-event-threshold".to_owned());
     let output = run_index(temp.path(), &root, false);
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(pending.is_file());
+    drop(competing);
+    let retry = run_index(temp.path(), &root, false);
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
     );
     // The refresh returns once it has spawned the detached `memex index compact`, which folds
     // the small segments into one and keeps the largest three. Wait for it to publish and let

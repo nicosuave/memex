@@ -2,6 +2,9 @@ use super::*;
 use crate::sources::antigravity;
 use crate::state::checkpoint::FileLoadScope;
 
+#[cfg(test)]
+mod recovery_tests;
+
 pub(super) const FILE_IDENTITY_PREFIX_BYTES: usize = 4096;
 
 pub(super) struct TranscriptDiscovery {
@@ -846,6 +849,14 @@ pub(super) fn discovered_metadata(path: &Path) -> Result<Option<std::fs::Metadat
     }
 }
 
+/// Check the file *after* opening its container. A root that came back
+/// since an earlier NotFound may still contain the file.
+pub(super) fn absent_from_readable_parent(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| std::fs::read_dir(parent).is_ok())
+        && matches!(path.try_exists(), Ok(false))
+}
+
 pub(super) fn is_not_found(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -862,7 +873,6 @@ pub(super) struct OpenCodeDiscovery {
     pub session_cwds: HashMap<SessionScope, String>,
     pub database_states: HashMap<String, crate::state::OpencodeDatabaseState>,
     pub database_paths_to_delete: Vec<String>,
-    pub database_outcomes: HashMap<String, OpencodeDatabaseOutcome>,
     pub legacy_paths_to_delete: Vec<String>,
     pub tasks: Vec<FileTask>,
     pub unchanged_identities: Vec<(String, FileIdentity)>,
@@ -882,9 +892,9 @@ pub(super) struct SessionDatabaseDiscovery {
     /// Virtual paths whose session vanished from a readable database, or whose database
     /// was itself deleted.
     pub missing_paths: Vec<String>,
-    /// Databases that exist but could not be read this refresh. Their sessions must not be
-    /// deleted on any path (pending recovery included) because no replacement is coming.
-    pub unreadable_databases: Vec<PathBuf>,
+    /// Only a successful inventory, exclusion or confirmed deletion can
+    /// authorize retiring a pending session without a replacement.
+    pub reconciled_databases: HashSet<PathBuf>,
     pub diagnostics: crate::sources::ParseDiagnostics,
 }
 
@@ -939,10 +949,8 @@ pub(super) fn discover_bob(
             // directory is still readable; an unmounted volume must not purge history,
             // and a pending replay must wait for it like any other unavailable database.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if database.parent().is_some_and(|parent| parent.is_dir()) {
+                if absent_from_readable_parent(&database) {
                     absent.push(database);
-                } else {
-                    result.unreadable_databases.push(database);
                 }
                 continue;
             }
@@ -952,7 +960,6 @@ pub(super) fn discover_bob(
                     .unreadable_sources
                     .push(database.to_string_lossy().into_owned());
                 result.files_skipped += 1;
-                result.unreadable_databases.push(database);
                 continue;
             }
             Ok(metadata) if !metadata.is_file() => continue,
@@ -968,7 +975,6 @@ pub(super) fn discover_bob(
                     .unreadable_sources
                     .push(database.to_string_lossy().into_owned());
                 result.files_skipped += 1;
-                result.unreadable_databases.push(database);
                 continue;
             }
         };
@@ -1058,6 +1064,8 @@ pub(super) fn discover_bob(
             }
         }
     }
+    result.reconciled_databases.extend(readable);
+    result.reconciled_databases.extend(absent);
     Ok(result)
 }
 
@@ -1090,9 +1098,10 @@ pub(super) fn discover_zcode(
         let missing = database
             .metadata()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        let absent = missing
-            && (database.parent().is_some_and(Path::is_dir)
-                || !has_indexed_zcode_sessions(state, &database)?);
+        let absent = missing && absent_from_readable_parent(&database);
+        if missing && !excluded && !absent && !has_indexed_zcode_sessions(state, &database)? {
+            continue;
+        }
         let sessions = if excluded || absent {
             Vec::new()
         } else {
@@ -1103,7 +1112,6 @@ pub(super) fn discover_zcode(
                         .diagnostics
                         .unreadable_sources
                         .push(database.to_string_lossy().into_owned());
-                    result.unreadable_databases.push(database);
                     result.files_skipped += 1;
                     continue;
                 }
@@ -1175,6 +1183,7 @@ pub(super) fn discover_zcode(
                 result.missing_paths.push(key);
             }
         }
+        result.reconciled_databases.insert(database);
     }
     Ok(result)
 }
@@ -1256,9 +1265,10 @@ pub(super) fn discover_kilocode(
         let missing = database
             .metadata()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        let absent = missing
-            && (database.parent().is_some_and(Path::is_dir)
-                || !has_indexed_kilocode_sessions(state, &database)?);
+        let absent = missing && absent_from_readable_parent(&database);
+        if missing && !excluded && !absent && !has_indexed_kilocode_sessions(state, &database)? {
+            continue;
+        }
         let sessions = if excluded || absent {
             Vec::new()
         } else {
@@ -1269,7 +1279,6 @@ pub(super) fn discover_kilocode(
                         .diagnostics
                         .unreadable_sources
                         .push(database.to_string_lossy().into_owned());
-                    result.unreadable_databases.push(database);
                     result.files_skipped += 1;
                     continue;
                 }
@@ -1343,6 +1352,7 @@ pub(super) fn discover_kilocode(
                 result.missing_paths.push(key);
             }
         }
+        result.reconciled_databases.insert(database);
     }
     Ok(result)
 }
@@ -1402,9 +1412,10 @@ pub(super) fn discover_goose(
         let missing = database
             .metadata()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        let absent = missing
-            && (database.parent().is_some_and(Path::is_dir)
-                || !has_indexed_goose_sessions(state, &database)?);
+        let absent = missing && absent_from_readable_parent(&database);
+        if missing && !excluded && !absent && !has_indexed_goose_sessions(state, &database)? {
+            continue;
+        }
         let sessions = if excluded || absent {
             Vec::new()
         } else {
@@ -1415,7 +1426,6 @@ pub(super) fn discover_goose(
                         .diagnostics
                         .unreadable_sources
                         .push(database.to_string_lossy().into_owned());
-                    result.unreadable_databases.push(database);
                     result.files_skipped += 1;
                     continue;
                 }
@@ -1488,6 +1498,7 @@ pub(super) fn discover_goose(
                 result.missing_paths.push(key);
             }
         }
+        result.reconciled_databases.insert(database);
     }
     Ok(result)
 }
@@ -1643,6 +1654,28 @@ pub(super) fn discover_opencode(
         }
         opencode_ready_databases.sort_by(|left, right| left.path.cmp(&right.path));
 
+        // A missing root is not a successful inventory of its databases.
+        // A first publication can have pending scopes but no saved owner yet.
+        for path in state.opencode_databases.keys().chain(
+            deferred_pending_scopes
+                .iter()
+                .map(|scope| &scope.source_path),
+        ) {
+            if !full_scan
+                || opencode_discovered_database_paths.contains(path)
+                || opencode_database_outcomes.contains_key(path)
+            {
+                continue;
+            }
+            let db = Path::new(path);
+            let confirmed_absent = excluder.is_excluded(db) || absent_from_readable_parent(db);
+            let outcome = if confirmed_absent {
+                OpencodeDatabaseOutcome::ConfirmedAbsent
+            } else {
+                OpencodeDatabaseOutcome::Failed
+            };
+            opencode_database_outcomes.insert(path.clone(), outcome);
+        }
         let mut owner_by_session = HashMap::<String, String>::new();
         let mut failed_previous = state
             .opencode_databases
@@ -1739,28 +1772,21 @@ pub(super) fn discover_opencode(
                 },
             );
         }
-        if let Some(pending) = &pending_recovery {
-            deferred_pending_scopes = pending
-                .session_scopes
-                .iter()
-                .filter(|scope| {
-                    classify_opencode_database_outcome(
-                        opencode_database_outcomes.get(&scope.source_path).copied(),
-                        opencode_discovered_database_paths.contains(&scope.source_path),
-                        full_scan,
-                    ) == OpencodeDatabaseOutcome::Failed
-                })
-                .cloned()
-                .collect();
-            for scope in &pending.session_scopes {
-                if matches!(
-                    opencode_database_outcomes.get(&scope.source_path),
-                    Some(OpencodeDatabaseOutcome::Ready)
-                ) {
-                    opencode_scope_targets.push(scope.clone());
-                }
+        deferred_pending_scopes.retain(|scope| {
+            let outcome = classify_opencode_database_outcome(
+                opencode_database_outcomes.get(&scope.source_path).copied(),
+                opencode_discovered_database_paths.contains(&scope.source_path),
+                full_scan,
+            );
+            if matches!(
+                outcome,
+                OpencodeDatabaseOutcome::Ready | OpencodeDatabaseOutcome::ConfirmedAbsent
+            ) {
+                opencode_scope_targets.push(scope.clone());
+                return false;
             }
-        }
+            true
+        });
         opencode_scope_targets.sort_by(|left, right| {
             left.source_path
                 .cmp(&right.source_path)
@@ -1824,7 +1850,12 @@ pub(super) fn discover_opencode(
             }
             if database_owns_legacy(&path) {
                 let path_key = path.to_string_lossy().to_string();
-                if state.contains_file(&path_key)? || legacy_cleanup.contains(&path_key) {
+                if state.contains_file(&path_key)?
+                    || legacy_cleanup.contains(&path_key)
+                    || pending_recovery
+                        .as_ref()
+                        .is_some_and(|pending| pending.source_paths.contains(&path_key))
+                {
                     state.delete_file(&path_key);
                     opencode_legacy_paths_to_delete.push(path_key);
                 }
@@ -1862,7 +1893,6 @@ pub(super) fn discover_opencode(
         session_cwds: opencode_session_cwds,
         database_states: opencode_database_states,
         database_paths_to_delete: opencode_database_paths_to_delete,
-        database_outcomes: opencode_database_outcomes,
         legacy_paths_to_delete: opencode_legacy_paths_to_delete,
         tasks,
         unchanged_identities,
@@ -1934,11 +1964,9 @@ pub(super) struct PreparedRefresh {
     pub opencode_diagnostics: crate::sources::ParseDiagnostics,
     pub opencode_scope_targets: Vec<SessionScope>,
     pub opencode_session_cwds: HashMap<SessionScope, String>,
-    pub opencode_database_paths_to_delete: Vec<String>,
     pub opencode_session_links: HashMap<String, crate::sources::opencode::SessionLinks>,
     pub recover_embeddings: bool,
     pub reconcile_pending_vector_ids: bool,
-    pub recover_vector_cleanup: bool,
     pub delete_paths: Vec<String>,
     pub vector_delete_paths: HashSet<String>,
     pub installed_opencode_states: HashMap<String, crate::state::OpencodeDatabaseState>,
@@ -1949,6 +1977,8 @@ pub(super) struct PreparedRefresh {
     pub selection: ResolvedSelection,
     /// Previously failing files discovery left untouched this refresh.
     pub deferred_paths: Vec<String>,
+    /// Failure entries this refresh can retire after it commits.
+    pub settled_failures: Vec<String>,
     /// Tasks whose parse failure must fail the refresh instead of being isolated.
     pub pinned_paths: HashSet<PathBuf>,
 }
@@ -2004,6 +2034,7 @@ pub(super) fn prepare_refresh(
         carried_missing_paths,
     } = recovered;
     let recovering_pending_ingest = pending_recovery.is_some();
+    let failure_log = failures::FailureLog::load(&paths.state)?;
     let state_path = paths.state.join("ingest.json");
     let selected = if let Some(dirty) = dirty
         && !recovering_pending_ingest
@@ -2030,12 +2061,25 @@ pub(super) fn prepare_refresh(
         {
             let (cursor, hints) = journal_hints(journal, &state, options)?;
             let narrowed = match hints {
-                Some(hints) => match selection::resolve_dirty(options, &hints, &state)? {
-                    selection::DirtySelection::Paths { files, databases } => {
-                        Some((files, databases))
+                Some(mut hints) => {
+                    // The cursor may already cover the only event for a file that
+                    // failed before it acquired a checkpoint. Retry it when due
+                    // even if this replay and the hot-file sweep are both empty.
+                    let now = failures::now_secs();
+                    for failure in failure_log
+                        .files()
+                        .filter(|failure| failure.retry_at <= now)
+                    {
+                        let path = Path::new(&failure.path);
+                        hints.insert(virtual_database(path).unwrap_or_else(|| path.to_owned()));
                     }
-                    selection::DirtySelection::Resync => None,
-                },
+                    match selection::resolve_dirty(options, &hints, &state)? {
+                        selection::DirtySelection::Paths { files, databases } => {
+                            Some((files, databases))
+                        }
+                        selection::DirtySelection::Resync => None,
+                    }
+                }
                 None => None,
             };
             match narrowed {
@@ -2111,7 +2155,6 @@ pub(super) fn prepare_refresh(
     // Reuse reconstructs an unchanged directory from the rows the last successful refresh
     // persisted. Session-level deletes (pending-intent recovery) and clears must not hide files
     // that are still on disk, so they never feed the walk.
-    let failure_log = failures::FailureLog::load(&paths.state)?;
     let mut walk = if full_scan {
         let fingerprint = discovery_fingerprint(options);
         let (previous, mut known) = if state.clears_files() {
@@ -2235,8 +2278,12 @@ pub(super) fn prepare_refresh(
         let analytics = AnalyticsStore::open_read_only(analytics_path(&paths.state))?;
         superseded_paths.extend(analytics.source_paths(&transcripts.superseded_projections)?);
     }
+    let mut settled_failures = Vec::new();
     for path in transcripts.superseded_projections {
-        if state.contains_file(&path)? {
+        if failure_log.contains(&path) {
+            settled_failures.push(path.clone());
+        }
+        if state.contains_file(&path)? || pending_paths.contains(path.as_str()) {
             superseded_paths.insert(path);
         }
     }
@@ -2271,139 +2318,33 @@ pub(super) fn prepare_refresh(
             }
             None => (None, None, None, None, None),
         };
-    let discovery::SessionDatabaseDiscovery {
-        tasks: mut bob_tasks,
-        unchanged_identities: bob_unchanged_identities,
-        files_scanned: bob_files_scanned,
-        files_skipped: bob_files_skipped,
-        total_bytes: bob_total_bytes,
-        missing_paths: bob_missing_paths,
-        unreadable_databases: bob_unreadable_databases,
-        diagnostics: bob_diagnostics,
-    } = discovery::discover_bob(options, &excluder, &mut state, bob_selected.as_deref())?;
-    if let Some(pending) = &pending_recovery {
-        // Recovery replays every task named by the pending intent from scratch (its state
-        // was already dropped), so an unreadable database would publish the deletions
-        // with no replacement. Nothing has been committed yet: abort and retry once it
-        // reads again.
-        if let Some(path) = pending.source_paths.iter().find(|path| {
-            crate::sources::bob::split_virtual_path(Path::new(path))
-                .is_some_and(|(database, _)| bob_unreadable_databases.contains(&database))
-        }) {
-            anyhow::bail!(
-                "Bob task {path} has an interrupted replay to recover but its database cannot be read; refresh aborted so its indexed records survive"
-            );
-        }
-        // The same tasks look brand-new to discovery, yet their records may still be
-        // indexed: mark them as replacements so a parse failure refuses to publish the
-        // pending deletion on its own.
-        for task in &mut bob_tasks {
-            if pending
-                .source_paths
-                .iter()
-                .any(|path| *path == task.path.to_string_lossy())
-            {
+    let mut reconciled_databases = HashSet::new();
+    let mut missing_sessions = Vec::new();
+    let mut database_diagnostics = crate::sources::ParseDiagnostics::default();
+    for database in [
+        discover_bob(options, &excluder, &mut state, bob_selected.as_deref())?,
+        discover_zcode(options, &excluder, &mut state, zcode_selected.as_deref())?,
+        discover_kilocode(options, &excluder, &mut state, kilocode_selected.as_deref())?,
+        discover_goose(options, &excluder, &mut state, goose_selected.as_deref())?,
+    ] {
+        for mut task in database.tasks {
+            // Recovery hid these checkpoints, but their records can still
+            // be live. Never publish just the deletion after a parse error.
+            if deferral.pinned(&task) {
                 task.change = FileChange::Replaced;
+            } else if deferral.defers(&task) {
+                continue;
             }
+            tasks.push(task);
         }
+        unchanged_identities.extend(database.unchanged_identities);
+        files_scanned += database.files_scanned;
+        files_skipped += database.files_skipped;
+        total_bytes += database.total_bytes;
+        missing_sessions.extend(database.missing_paths);
+        reconciled_databases.extend(database.reconciled_databases);
+        database_diagnostics.merge(database.diagnostics);
     }
-    deferral.retain(&mut bob_tasks);
-    tasks.extend(bob_tasks);
-    unchanged_identities.extend(bob_unchanged_identities);
-    files_scanned += bob_files_scanned;
-    files_skipped += bob_files_skipped;
-    total_bytes += bob_total_bytes;
-
-    let mut zcode = discover_zcode(options, &excluder, &mut state, zcode_selected.as_deref())?;
-    if let Some(pending) = &pending_recovery {
-        for path in &pending.source_paths {
-            let database = crate::sources::zcode::split_virtual_path(Path::new(path))
-                .map(|(database, _)| database)
-                .unwrap_or_else(|| PathBuf::from(path));
-            if zcode.unreadable_databases.contains(&database) {
-                anyhow::bail!(
-                    "ZCode source {path} has an interrupted replay but its database cannot be read"
-                );
-            }
-        }
-        for task in &mut zcode.tasks {
-            let database = crate::sources::zcode::split_virtual_path(&task.path)
-                .unwrap()
-                .0;
-            if pending.source_paths.iter().any(|path| {
-                *path == task.path.to_string_lossy() || *path == database.to_string_lossy()
-            }) {
-                task.change = FileChange::Replaced;
-            }
-        }
-    }
-    deferral.retain(&mut zcode.tasks);
-    tasks.extend(zcode.tasks);
-    unchanged_identities.extend(zcode.unchanged_identities);
-    files_scanned += zcode.files_scanned;
-    files_skipped += zcode.files_skipped;
-    total_bytes += zcode.total_bytes;
-
-    let mut kilocode =
-        discover_kilocode(options, &excluder, &mut state, kilocode_selected.as_deref())?;
-    if let Some(pending) = &pending_recovery {
-        for path in &pending.source_paths {
-            let database = crate::sources::kilocode::split_virtual_path(Path::new(path))
-                .map(|(database, _)| database)
-                .unwrap_or_else(|| PathBuf::from(path));
-            if kilocode.unreadable_databases.contains(&database) {
-                anyhow::bail!(
-                    "KiloCode source {path} has an interrupted replay but its database cannot be read"
-                );
-            }
-        }
-        for task in &mut kilocode.tasks {
-            let database = crate::sources::kilocode::split_virtual_path(&task.path)
-                .unwrap()
-                .0;
-            if pending.source_paths.iter().any(|path| {
-                *path == task.path.to_string_lossy() || *path == database.to_string_lossy()
-            }) {
-                task.change = FileChange::Replaced;
-            }
-        }
-    }
-    deferral.retain(&mut kilocode.tasks);
-    tasks.extend(kilocode.tasks);
-    unchanged_identities.extend(kilocode.unchanged_identities);
-    files_scanned += kilocode.files_scanned;
-    files_skipped += kilocode.files_skipped;
-    total_bytes += kilocode.total_bytes;
-
-    let mut goose = discover_goose(options, &excluder, &mut state, goose_selected.as_deref())?;
-    if let Some(pending) = &pending_recovery {
-        for path in &pending.source_paths {
-            let database = crate::sources::goose::split_virtual_path(Path::new(path))
-                .map(|(database, _)| database)
-                .unwrap_or_else(|| PathBuf::from(path));
-            if goose.unreadable_databases.contains(&database) {
-                anyhow::bail!(
-                    "goose source {path} has an interrupted replay but its database cannot be read"
-                );
-            }
-        }
-        for task in &mut goose.tasks {
-            let database = crate::sources::goose::split_virtual_path(&task.path)
-                .unwrap()
-                .0;
-            if pending.source_paths.iter().any(|path| {
-                *path == task.path.to_string_lossy() || *path == database.to_string_lossy()
-            }) {
-                task.change = FileChange::Replaced;
-            }
-        }
-    }
-    deferral.retain(&mut goose.tasks);
-    tasks.extend(goose.tasks);
-    unchanged_identities.extend(goose.unchanged_identities);
-    files_scanned += goose.files_scanned;
-    files_skipped += goose.files_skipped;
-    total_bytes += goose.total_bytes;
 
     let Some(opencode) = discovery::discover_opencode(
         paths,
@@ -2417,10 +2358,7 @@ pub(super) fn prepare_refresh(
     else {
         // Database discovery above already dropped vanished sessions from `state`.
         let mut carried_missing_paths = carried_missing_paths;
-        carried_missing_paths.extend(bob_missing_paths);
-        carried_missing_paths.extend(zcode.missing_paths);
-        carried_missing_paths.extend(kilocode.missing_paths);
-        carried_missing_paths.extend(goose.missing_paths);
+        carried_missing_paths.extend(missing_sessions);
         return prepare_refresh(
             paths,
             index,
@@ -2445,15 +2383,11 @@ pub(super) fn prepare_refresh(
     let opencode_ready_databases = opencode.ready_databases;
     let opencode_ready_owned_sessions = opencode.ready_owned_sessions;
     let mut opencode_diagnostics = opencode.diagnostics;
-    opencode_diagnostics.merge(bob_diagnostics);
-    opencode_diagnostics.merge(zcode.diagnostics);
-    opencode_diagnostics.merge(kilocode.diagnostics);
-    opencode_diagnostics.merge(goose.diagnostics);
+    opencode_diagnostics.merge(database_diagnostics);
     let opencode_scope_targets = opencode.scope_targets;
     let opencode_session_cwds = opencode.session_cwds;
     let opencode_database_states = opencode.database_states;
     let opencode_database_paths_to_delete = opencode.database_paths_to_delete;
-    let opencode_database_outcomes = opencode.database_outcomes;
     let opencode_legacy_paths_to_delete = opencode.legacy_paths_to_delete;
 
     // Discovery inventories can be incomplete when a source is disabled or a root is
@@ -2469,37 +2403,61 @@ pub(super) fn prepare_refresh(
             .iter()
             .filter(|root| root.is_dir() && std::fs::read_dir(root).is_ok())
             .collect::<Vec<_>>();
+        let confirmed_missing = |path: &Path| {
+            absent_from_readable_parent(path)
+                || crate::sources::claude::project_relative_path(path).is_some_and(|relative| {
+                    claude_roots
+                        .iter()
+                        .any(|root| !path.starts_with(root) && root.join(&relative).is_file())
+                })
+        };
+        // Recovery deletes every pending path. A disabled source or skipped
+        // directory can leave even an existing file without a replacement.
+        // Only retire virtual sessions after their owner was reconciled.
+        if !pending_paths.is_empty() {
+            let replayed = tasks
+                .iter()
+                .map(|task| task.path.as_path())
+                .chain(opencode_ready_databases.iter().map(|db| db.path.as_path()))
+                .chain(opencode_legacy_paths_to_delete.iter().map(Path::new))
+                .collect::<HashSet<_>>();
+            for &key in &pending_paths {
+                let path = Path::new(key);
+                if replayed.contains(path)
+                    || excluder.is_excluded(path)
+                    || superseded_paths.contains(key)
+                    || reconciled_databases.contains(path)
+                {
+                    continue;
+                }
+                if let Some(database) = virtual_database(path) {
+                    anyhow::ensure!(
+                        reconciled_databases.contains(&database) || excluder.is_excluded(&database),
+                        "cannot confirm database inventory for {key} during interrupted replay"
+                    );
+                } else {
+                    anyhow::ensure!(
+                        matches!(path.try_exists(), Ok(false)) && confirmed_missing(path),
+                        "cannot confirm removal of {key} during interrupted replay"
+                    );
+                }
+            }
+        }
         for path in state.file_keys()? {
             // Goose virtual paths sit beside sessions.db rather than beneath it.
             // Their absence on disk says nothing about whether the session exists.
             if crate::sources::goose::split_virtual_path(Path::new(&path)).is_some() {
                 continue;
             }
-            let confirmed_missing = match Path::new(&path).metadata() {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    let path = Path::new(&path);
-                    path.parent()
-                        .is_some_and(|parent| parent.metadata().is_ok_and(|meta| meta.is_dir()))
-                        || crate::sources::claude::project_relative_path(path).is_some_and(
-                            |relative| {
-                                claude_roots.iter().any(|root| {
-                                    !path.starts_with(root) && root.join(&relative).is_file()
-                                })
-                            },
-                        )
-                }
-                _ => false,
-            };
-            if confirmed_missing {
+            if let Ok(false) = Path::new(&path).try_exists()
+                && confirmed_missing(Path::new(&path))
+            {
                 state.delete_file(&path);
                 missing_state_paths.push(path);
             }
         }
     }
-    missing_state_paths.extend(bob_missing_paths);
-    missing_state_paths.extend(zcode.missing_paths);
-    missing_state_paths.extend(kilocode.missing_paths);
-    missing_state_paths.extend(goose.missing_paths);
+    missing_state_paths.extend(missing_sessions);
     missing_state_paths.extend(carried_missing_paths);
 
     // Previously indexed records under now-excluded paths must be deleted even
@@ -2546,40 +2504,22 @@ pub(super) fn prepare_refresh(
                             .any(|source| source == path.as_ref())
                 }))
     });
-    // Pure deletion recovery needs no embedder, but it still crossed the vector
-    // publication boundary and must remove every vector that is no longer live.
-    let reconcile_pending_vector_ids = pending_recovery
-        .as_ref()
-        .is_some_and(|pending| pending.vector_publication);
-    let pending_ready_scope_recovery = pending_recovery.as_ref().is_some_and(|pending| {
-        pending.session_scopes.iter().any(|scope| {
-            matches!(
-                opencode_database_outcomes.get(&scope.source_path),
-                Some(OpencodeDatabaseOutcome::Ready)
-            )
-        })
+    // A previous replay may already have retired the original IDs, so a
+    // lookup by path alone cannot find every orphan in an existing store.
+    let reconcile_pending_vector_ids = pending_recovery.as_ref().is_some_and(|pending| {
+        pending.vector_publication
+            || (!pending.source_paths.is_empty()
+                && crate::vector::VectorIndex::exists(&paths.vectors))
     });
-    let recover_vector_cleanup = pending_ready_scope_recovery
-        || pending_recovery.as_ref().is_some_and(|pending| {
-            pending
-                .source_paths
-                .iter()
-                .any(|path| crate::sources::opencode::is_database_path(path))
-        });
     let mut vector_delete_paths: HashSet<String> = pending_recovery
         .as_ref()
         .map(|pending| pending.vector_delete_paths.iter().cloned().collect())
         .unwrap_or_default();
-    // Markers written before `vector_delete_paths` existed only recorded OpenCode
-    // database deletions; preserve that recovery behavior.
+    // Replay deletes the entire path and assigns fresh document IDs, even if
+    // the interrupted operation was a lexical-only append. Retire its old
+    // vectors before the original IDs disappear from the lexical index.
     if let Some(pending) = &pending_recovery {
-        vector_delete_paths.extend(
-            pending
-                .source_paths
-                .iter()
-                .filter(|path| crate::sources::opencode::is_database_path(path))
-                .cloned(),
-        );
+        vector_delete_paths.extend(pending.source_paths.iter().cloned());
     }
     vector_delete_paths.extend(opencode_database_paths_to_delete.iter().cloned());
     vector_delete_paths.extend(opencode_legacy_paths_to_delete.iter().cloned());
@@ -2644,8 +2584,37 @@ pub(super) fn prepare_refresh(
         .collect();
     let deferred_paths = deferral.deferred;
     files_skipped += deferred_paths.len();
+    // A stamp can survive an unavailable root. If it returns after the
+    // walk, the failure log may be the only record of an unindexed file.
+    // Settle by observed outcomes, never by the root being readable later.
+    if !failure_log.is_empty() {
+        let parsed = tasks
+            .iter()
+            .map(|task| task.path.as_path())
+            .collect::<HashSet<_>>();
+        for failure in failure_log.files() {
+            let key = &failure.path;
+            let path = Path::new(key);
+            if deferred_paths.contains(key) {
+                continue;
+            }
+            if parsed.contains(path)
+                || delete_paths.binary_search(key).is_ok()
+                || excluder.is_excluded(path)
+                || match virtual_database(path) {
+                    Some(database) => reconciled_databases.contains(&database),
+                    None => full_scan && absent_from_readable_parent(path),
+                }
+            {
+                settled_failures.push(key.clone());
+            }
+        }
+    }
     let mut identities_changed = false;
     for (path, identity) in unchanged_identities {
+        if failure_log.contains(&path) {
+            settled_failures.push(path.clone());
+        }
         if let Some(previous) = state.file(&path)
             && previous.identity != identity
         {
@@ -2674,11 +2643,9 @@ pub(super) fn prepare_refresh(
         opencode_diagnostics,
         opencode_scope_targets,
         opencode_session_cwds,
-        opencode_database_paths_to_delete,
         opencode_session_links,
         recover_embeddings,
         reconcile_pending_vector_ids,
-        recover_vector_cleanup,
         delete_paths,
         vector_delete_paths,
         installed_opencode_states,
@@ -2686,6 +2653,7 @@ pub(super) fn prepare_refresh(
         identities_changed,
         selection,
         deferred_paths,
+        settled_failures,
         pinned_paths,
     })
 }
@@ -2718,10 +2686,6 @@ impl Deferral<'_> {
             self.deferred.push(task.path.to_string_lossy().into_owned());
         }
         deferred
-    }
-
-    fn retain(&mut self, tasks: &mut Vec<FileTask>) {
-        tasks.retain(|task| !self.defers(task));
     }
 }
 

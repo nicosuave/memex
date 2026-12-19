@@ -72,6 +72,8 @@ enum Authority {
     Marker { identity: String, version: i64 },
 }
 
+const RESET_MARKER: &str = "memex-checkpoints:reset";
+
 fn authority(path: &Path) -> Result<Authority> {
     let raw = match fs::read(path) {
         Ok(raw) => raw,
@@ -83,6 +85,10 @@ fn authority(path: &Path) -> Result<Authority> {
     let value: Value =
         serde_json::from_slice(&raw).context("invalid ingest checkpoint authority")?;
     if let Some(marker) = value.as_str() {
+        ensure!(
+            marker != RESET_MARKER,
+            "checkpoint reset interrupted; retry the explicit index rebuild"
+        );
         let marker = marker
             .strip_prefix(MARKER_PREFIX)
             .context("unknown ingest checkpoint marker")?;
@@ -336,6 +342,29 @@ pub(super) fn open_reader(state_path: &Path) -> Result<CheckpointReader> {
     }
 }
 
+// A read-only legacy open cannot create a lifecycle lock. Recheck after
+// reading the sidecar, even on NotFound: a migration may have activated
+// SQLite and removed the file after the reader selected legacy authority.
+pub(super) fn validate_sidecar_authority(reader: &CheckpointReader) -> Result<()> {
+    let Backend::Legacy(snapshot) = &reader.backend else {
+        // SQLite v1 readers already hold a shared lifecycle lease.
+        return Ok(());
+    };
+    let unchanged = match authority(&reader.state_path)? {
+        Authority::Legacy { value, .. } => &value == snapshot,
+        Authority::Missing => {
+            validate_missing(&reader.state_path)?;
+            snapshot == &serde_json::to_value(IngestState::default())?
+        }
+        Authority::Marker { .. } => false,
+    };
+    ensure!(
+        unchanged,
+        "checkpoint authority changed while reading a sidecar; reopen the checkpoint"
+    );
+    Ok(())
+}
+
 fn open_active(
     state_path: &Path,
     identity: &str,
@@ -389,7 +418,8 @@ fn validate_missing(state_path: &Path) -> Result<()> {
         matches!(authority(state_path)?, Authority::Missing),
         "checkpoint authority changed while opening"
     );
-    validate_bootstrap(state_path, &mut lease)
+    validate_bootstrap(state_path, &mut lease)?;
+    Ok(())
 }
 
 fn bootstrap_identity(lease: &mut File) -> Result<String> {
@@ -406,7 +436,12 @@ fn bootstrap_identity(lease: &mut File) -> Result<String> {
     Ok(identity.to_owned())
 }
 
-fn validate_bootstrap(state_path: &Path, lease: &mut File) -> Result<()> {
+enum Bootstrap {
+    Empty,
+    ImportedSidecars,
+}
+
+fn validate_bootstrap(state_path: &Path, lease: &mut File) -> Result<Bootstrap> {
     let identity = bootstrap_identity(lease)?;
     let connection = open_connection(state_path, false, false)?;
     let tables: i64 = connection.query_row(
@@ -415,7 +450,7 @@ fn validate_bootstrap(state_path: &Path, lease: &mut File) -> Result<()> {
         |row| row.get(0),
     )?;
     if tables == 0 {
-        return Ok(());
+        return Ok(Bootstrap::Empty);
     }
     let version = validate(&connection, &identity, 1)?;
     // `empty` proves this database is our own fresh bootstrap (its origin
@@ -429,16 +464,19 @@ fn validate_bootstrap(state_path: &Path, lease: &mut File) -> Result<()> {
     // idempotent — but only when the stored sidecars match the sidecar files
     // they were imported from. Anything else is unexplained content in an
     // authority-less database.
-    let explained: bool = version == 1
+    let no_import = version == 1
         || connection.query_row(
             "SELECT pending_json IS NULL AND scancache_json IS NULL FROM metadata WHERE singleton=1", [], |row| row.get(0),
-        )?
-        || sidecars_match_imported_files(&connection, state_path)?;
+        )?;
     ensure!(
-        empty && explained,
+        empty && (no_import || sidecars_match_imported_files(&connection, state_path)?),
         "populated checkpoint database has no authority; restore a consistent snapshot or rebuild"
     );
-    Ok(())
+    Ok(if no_import {
+        Bootstrap::Empty
+    } else {
+        Bootstrap::ImportedSidecars
+    })
 }
 
 /// Compare stored sidecars against the sidecar files an import would read.
@@ -822,11 +860,23 @@ pub(super) fn checkpoint(connection: &Connection) -> Result<()> {
 
 pub(super) fn save_sidecar(path: &Path, data: Option<&[u8]>) -> Result<()> {
     let state_path = path.with_file_name("ingest.json");
-    let _lease = lifecycle_lock(&state_path, false, true)?;
-    ensure!(
-        super::sidecar_reader(path)?.is_none(),
-        "cannot write checkpoint v2 sidecar; use the lease-bearing API"
-    );
+    let mut lease = lifecycle_lock(&state_path, false, true)?;
+    if !state_path.try_exists()? && location(&state_path, DATABASE)?.try_exists()? {
+        // An interrupted import is recoverable only while the source files
+        // still match both committed columns. Preserve that evidence.
+        ensure!(
+            matches!(
+                validate_bootstrap(&state_path, &mut lease)?,
+                Bootstrap::Empty
+            ),
+            "checkpoint bootstrap imported sidecars; finish indexing before changing them"
+        );
+    } else {
+        ensure!(
+            super::sidecar_reader(path)?.is_none(),
+            "cannot write checkpoint v2 sidecar; use the lease-bearing API"
+        );
+    }
     if let Some(data) = data {
         return super::super::atomic_write(path, data);
     }
@@ -856,18 +906,31 @@ pub(super) fn save_legacy(state: &IngestState, state_path: &Path) -> Result<()> 
     super::super::atomic_write(state_path, serde_json::to_string_pretty(state)?.as_bytes())
 }
 
-pub(super) fn reset(state_path: &Path, _ingest_lease: &IngestLease) -> Result<()> {
+pub(super) fn reset(
+    state_path: &Path,
+    _ingest_lease: &IngestLease,
+    remove_derived_data: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let _lease = lifecycle_lock(state_path, true, true)?;
-    for path in std::iter::once(state_path.to_owned()).chain(
-        ACTIVE_ARTIFACTS
-            .iter()
-            .map(|name| state_path.with_file_name(name)),
-    ) {
+    // Without a marker, a crash after deleting the database could revive
+    // stale sidecars. Only an explicit reset can finish this transition.
+    super::super::atomic_write(state_path, &serde_json::to_vec(RESET_MARKER)?)?;
+    for name in ACTIVE_ARTIFACTS {
+        let path = state_path.with_file_name(name);
+        if path == state_path {
+            continue;
+        }
         match fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
-    super::super::sync_directory(super::super::parent_directory(state_path)?)
+    // Restarting the allocator at 1 is safe only after all stores that
+    // reference the previous document IDs have been removed.
+    remove_derived_data()?;
+    let parent = super::super::parent_directory(state_path)?;
+    super::super::sync_directory(parent)?;
+    fs::remove_file(state_path)?;
+    super::super::sync_directory(parent)
 }

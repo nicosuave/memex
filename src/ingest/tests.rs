@@ -35,10 +35,14 @@ use crate::vector::VectorIndex;
 use std::fs;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[path = "differential_tests.rs"]
+mod differential_tests;
 #[path = "parser_version_tests.rs"]
 mod parser_version_tests;
+#[path = "protocol_replay.rs"]
+pub(super) mod protocol_replay;
 
-fn ingest_options(embeddings: bool, model: ModelChoice) -> IngestOptions {
+pub(super) fn ingest_options(embeddings: bool, model: ModelChoice) -> IngestOptions {
     IngestOptions {
         claude_sources: vec![PathBuf::from("/does/not/exist")],
         exclude_patterns: Vec::new(),
@@ -508,8 +512,6 @@ fn assert_recovers_cross_store_crash(lexical_advanced: bool) {
         ingest_all(&paths, &index, &options, &lease).expect("initial ingest");
     }
     save_vector_store(&paths, "unavailable-test-model", 4);
-    let untouched_vector_pointer =
-        fs::read(paths.vectors.join("current.json")).expect("vector pointer");
 
     fs::write(
             &transcript,
@@ -597,11 +599,11 @@ fn assert_recovers_cross_store_crash(lexical_advanced: bool) {
         PendingIngest::load(&pending_ingest_path(&paths)).expect("pending marker"),
         None
     );
-    assert_eq!(
-        fs::read(paths.vectors.join("current.json")).expect("untouched vector pointer"),
-        untouched_vector_pointer,
-        "lexical-only recovery must not initialize or publish vectors"
-    );
+    // ID 1 is gone in both crash orders. No embedder is available, so
+    // recovery must retire that vector without trying to embed its replacement.
+    let vectors = VectorIndex::open(&paths.vectors).unwrap();
+    assert!(vectors.is_empty());
+    assert_eq!(vectors.model(), Some("unavailable-test-model"));
 }
 
 #[test]
@@ -1033,10 +1035,82 @@ fn transcript_removed_after_discovery_is_skipped() {
         &next_doc_id,
         &progress,
     );
-    finish_file_task(&task, &progress, &skipped, parse_result)
+    finish_file_task(&task, &progress, &skipped, true, parse_result)
         .expect("removed transcript should be skipped");
 
     assert_eq!(skipped.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn disappearing_replacement_cancels_publication_after_discovery() {
+    for recovering in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("claude");
+        fs::create_dir(&source).unwrap();
+        let transcript = source.join("session.jsonl");
+        append_claude_message(&transcript, "original");
+        let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+        paths.ensure_dirs().unwrap();
+        let lease = ingest_lease(&paths);
+        let mut options = ingest_options(false, ModelChoice::gemma());
+        options.claude_sources = vec![source.clone()];
+        let open = || SearchIndex::open_or_create_for_continuous_ingest(&paths.index).unwrap();
+        ingest_all(&paths, &open(), &options, &lease).unwrap();
+        let state_path = paths.state.join("ingest.json");
+        let before = IngestState::load(&state_path).unwrap();
+        let marker = pending_ingest_path(&paths);
+        let pending = recovering.then(|| PendingIngest {
+            next_doc_id: before.next_doc_id,
+            source_paths: vec![transcript.to_string_lossy().into_owned()],
+            session_scopes: vec![],
+            vector_delete_paths: vec![],
+            vector_publication: false,
+            embedding_publication: Some(false),
+        });
+        if let Some(intent) = &pending {
+            intent.save_with_lease(&marker, &lease).unwrap();
+        }
+        fs::remove_file(&transcript).unwrap();
+        append_claude_message(&transcript, "new");
+        let index = open();
+        let pool = parser_thread_pool().unwrap();
+        let recovered = recover_checkpoint(&paths, &index, &lease, None).unwrap();
+        let prepared = prepare_refresh(
+            &paths,
+            &index,
+            &options,
+            &pool,
+            recovered,
+            Narrowing::None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(prepared.tasks.len(), 1);
+        assert_eq!(prepared.delete_paths, [transcript.to_string_lossy()]);
+        let offline = temp.path().join("offline");
+        fs::rename(&source, &offline).unwrap();
+        let error = execute_refresh(
+            prepared,
+            &paths,
+            &index,
+            &options,
+            Arc::new(crate::repository::RepositoryResolver::default()),
+            &pool,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.is::<failures::ParseFailures>(),
+            !recovering,
+            "{error:#}"
+        );
+        assert_eq!(indexed_texts(&paths), ["original"]);
+        assert_eq!(IngestState::load(&state_path).unwrap().files, before.files);
+        assert_eq!(PendingIngest::load(&marker).unwrap(), pending);
+        fs::rename(offline, &source).unwrap();
+        ingest_all(&paths, &open(), &options, &lease).unwrap();
+        assert_eq!(indexed_texts(&paths), ["new"]);
+        assert!(PendingIngest::load(&marker).unwrap().is_none());
+    }
 }
 
 #[test]
@@ -1080,14 +1154,12 @@ fn cancelled_writer_does_not_publish_staged_records() {
     let (decision_tx, decision_rx) = bounded(1);
     decision_tx.send(WriterDecision::Cancel).expect("cancel");
     let ctx = WriterContext {
-        index_root: PathBuf::new(),
+        paths: paths.clone(),
         input_bytes: None,
         embedding_budget: None,
         embeddings: false,
         do_backfill_embeddings: false,
         reset_vector_store: false,
-        vector_dir: paths.vectors.clone(),
-        analytics_path: analytics_path(&paths.state),
         progress: Arc::new(Progress::new([0; SOURCE_COUNT], [0; SOURCE_COUNT], false)),
         model: ModelChoice::default(),
         embed_runtime: EmbedRuntimeConfig::default(),
@@ -1157,14 +1229,12 @@ fn checkpoint_only_writer_skips_embedding_initialization() {
         decisions,
         Vec::new(),
         WriterContext {
-            index_root: paths.index.clone(),
+            paths: paths.clone(),
             embedding_budget: None,
             input_bytes: Some(0),
             embeddings: true,
             do_backfill_embeddings: false,
             reset_vector_store: false,
-            vector_dir: paths.vectors.clone(),
-            analytics_path: analytics_path(&paths.state),
             progress: Arc::new(Progress::new([0; SOURCE_COUNT], [0; SOURCE_COUNT], true)),
             model: ModelChoice::gemma(),
             embed_runtime: EmbedRuntimeConfig::default(),
@@ -1181,6 +1251,29 @@ fn checkpoint_only_writer_skips_embedding_initialization() {
     assert_eq!(outcome, WriterOutcome::CheckpointsOnly);
     assert_eq!(fs::read(paths.index.join("CURRENT")).unwrap(), generation);
     assert!(!VectorIndex::exists(&paths.vectors));
+}
+
+#[test]
+fn replacement_excludes_first_backfill_without_marking_vector_work() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+    paths.ensure_dirs().unwrap();
+    let (replacement, publish) = execution::vector_publication_lease(&paths, false, true).unwrap();
+    assert!(!publish);
+    assert!(matches!(
+        IngestLease::try_acquire_embedding(&paths, "backfill").unwrap(),
+        crate::lease::LeaseAttempt::Busy(_)
+    ));
+    drop(replacement);
+    let _worker =
+        IngestLease::acquire_embedding(&paths, "backfill", Duration::from_secs(1)).unwrap();
+    let (append, publish) = execution::vector_publication_lease(&paths, false, false).unwrap();
+    assert!(append.is_none() && !publish);
+    assert!(
+        execution::vector_publication_lease(&paths, false, true)
+            .unwrap_err()
+            .is::<crate::lease::EmbeddingBusy>()
+    );
 }
 
 #[test]
@@ -1295,14 +1388,12 @@ fn parser_cancellation_preserves_active_vectors() {
         .send(WriterDecision::Cancel)
         .expect("cancel after parser failure");
     let ctx = WriterContext {
-        index_root: PathBuf::new(),
+        paths: paths.clone(),
         input_bytes: None,
         embedding_budget: None,
         embeddings: true,
         do_backfill_embeddings: false,
         reset_vector_store: true,
-        vector_dir: paths.vectors.clone(),
-        analytics_path: analytics_path(&paths.state),
         progress: Arc::new(Progress::new([0; SOURCE_COUNT], [0; SOURCE_COUNT], true)),
         model: ModelChoice::potion(),
         embed_runtime: EmbedRuntimeConfig::default(),
@@ -1523,6 +1614,73 @@ fn no_publish_refresh_retains_deferred_scopes_and_updates_cache_atomically() {
 }
 
 #[test]
+fn first_opencode_replay_only_removes_a_confirmed_missing_database() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("opencode");
+    let _env = EnvVarGuard::set_os(&[("OPENCODE_DATA_DIR", Some(root.as_os_str()))]);
+    let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+    paths.ensure_dirs().unwrap();
+    let lease = ingest_lease(&paths);
+    let mut options = ingest_options(false, ModelChoice::gemma());
+    options.include_opencode = true;
+    let mut message = record(1, "user", "interrupted");
+    message.source = SourceKind::Opencode;
+    message.source_path = root.join("opencode.db").to_string_lossy().into_owned();
+    let scope = SessionScope {
+        source_path: message.source_path.clone(),
+        session_id: message.session_id.clone(),
+    };
+    let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+    let mut writer = index.writer().unwrap();
+    index.add_record(&mut writer, &message).unwrap();
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+    index.publish_generation().unwrap();
+    save_vector_store(&paths, "fixture", 3);
+    let pointer = fs::read(paths.vectors.join("current.json")).unwrap();
+    IngestState::default()
+        .save_with_lease(&paths.state.join("ingest.json"), &lease)
+        .unwrap();
+    PendingIngest {
+        next_doc_id: 2,
+        source_paths: vec![],
+        vector_delete_paths: vec![],
+        session_scopes: vec![scope.clone()],
+        vector_publication: true,
+        embedding_publication: Some(false),
+    }
+    .save_with_lease(&pending_ingest_path(&paths), &lease)
+    .unwrap();
+    let refresh = || {
+        let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+        ingest_all(&paths, &index, &options, &lease).unwrap();
+    };
+    refresh();
+    assert_eq!(indexed_texts(&paths), ["interrupted"]);
+    assert_eq!(
+        fs::read(paths.vectors.join("current.json")).unwrap(),
+        pointer
+    );
+    assert_eq!(
+        PendingIngest::load(&pending_ingest_path(&paths))
+            .unwrap()
+            .unwrap()
+            .session_scopes,
+        [scope]
+    );
+    fs::create_dir(&root).unwrap();
+    refresh();
+    assert!(indexed_texts(&paths).is_empty());
+    assert!(VectorIndex::open(&paths.vectors).unwrap().is_empty());
+    assert!(
+        PendingIngest::load(&pending_ingest_path(&paths))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn pending_session_scopes_retain_database_state_for_recovery() {
     let temp = tempfile::tempdir().unwrap();
     let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
@@ -1725,6 +1883,110 @@ fn empty_index_rebuild_persists_cleared_database_state() {
 }
 
 #[test]
+fn recovery_finishes_last_record_deletion_with_other_file_checkpoints() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("claude");
+    fs::create_dir_all(&source).unwrap();
+    let transcript = source.join("session.jsonl");
+    append_claude_message(&transcript, "only message");
+    let progress = source.join("progress.jsonl");
+    append_claude_progress(&progress);
+    let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+    paths.ensure_dirs().unwrap();
+    let lease = ingest_lease(&paths);
+    let mut options = ingest_options(false, ModelChoice::gemma());
+    options.claude_sources = vec![source];
+    let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+    ingest_all(&paths, &index, &options, &lease).unwrap();
+    let before = IngestState::load(&paths.state.join("ingest.json")).unwrap();
+    assert_eq!(before.files.len(), 2);
+    let mut vectors = VectorIndex::open_or_create(&paths.vectors, 3, Some("fixture")).unwrap();
+    index
+        .for_each_record(|record| vectors.add(record.doc_id, &[0.25, 0.5, 0.75]))
+        .unwrap();
+    assert_eq!(vectors.len(), 1);
+    vectors.save().unwrap();
+    drop(vectors);
+
+    // Last record deleted and CURRENT flipped, but vectors still point to
+    // the old generation. The progress-only file keeps its checkpoint.
+    fs::remove_file(&transcript).unwrap();
+    let path = transcript.to_string_lossy().into_owned();
+    PendingIngest {
+        next_doc_id: before.next_doc_id,
+        source_paths: vec![path.clone()],
+        vector_delete_paths: vec![path.clone()],
+        session_scopes: vec![],
+        vector_publication: true,
+        embedding_publication: Some(false),
+    }
+    .save_with_lease(&pending_ingest_path(&paths), &lease)
+    .unwrap();
+    let interrupted = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+    let mut writer = interrupted.writer().unwrap();
+    interrupted.delete_by_source_path(&mut writer, &path);
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+    interrupted.publish_generation().unwrap();
+
+    let recovery = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+    assert_eq!(recovery.doc_count().unwrap(), 0);
+    ingest_all(&paths, &recovery, &options, &lease).unwrap();
+    assert!(VectorIndex::open(&paths.vectors).unwrap().is_empty());
+    assert!(
+        PendingIngest::load(&pending_ingest_path(&paths))
+            .unwrap()
+            .is_none()
+    );
+    let after = IngestState::load(&paths.state.join("ingest.json")).unwrap();
+    assert_eq!(after.files.len(), 1);
+    assert!(after.files.contains_key(progress.to_str().unwrap()));
+}
+
+#[test]
+fn replay_of_the_only_file_cannot_discard_vectors_when_current_is_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("claude");
+    fs::create_dir_all(&source).unwrap();
+    let transcript = source.join("session.jsonl");
+    append_claude_message(&transcript, "original");
+    let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+    paths.ensure_dirs().unwrap();
+    let lease = ingest_lease(&paths);
+    let mut options = ingest_options(false, ModelChoice::gemma());
+    options.claude_sources = vec![source];
+    let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+    ingest_all(&paths, &index, &options, &lease).unwrap();
+    drop(index);
+    save_vector_store(&paths, "fixture", 3);
+    let pointer = fs::read(paths.vectors.join("current.json")).unwrap();
+    append_claude_message(&transcript, "append");
+    let pending = PendingIngest {
+        next_doc_id: 3,
+        source_paths: vec![transcript.to_string_lossy().into_owned()],
+        vector_delete_paths: vec![],
+        session_scopes: vec![],
+        vector_publication: false,
+        embedding_publication: Some(false),
+    };
+    pending
+        .save_with_lease(&pending_ingest_path(&paths), &lease)
+        .unwrap();
+    fs::remove_file(paths.index.join("CURRENT")).unwrap();
+    let empty = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+    let error = ingest_all(&paths, &empty, &options, &lease).unwrap_err();
+    assert!(error.to_string().contains("refusing to discard"));
+    assert_eq!(
+        fs::read(paths.vectors.join("current.json")).unwrap(),
+        pointer
+    );
+    assert_eq!(
+        PendingIngest::load(&pending_ingest_path(&paths)).unwrap(),
+        Some(pending)
+    );
+}
+
+#[test]
 fn empty_index_recovery_preserves_existing_vectors_and_checkpoint() {
     let temp = tempfile::tempdir().unwrap();
     let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
@@ -1751,6 +2013,31 @@ fn empty_index_recovery_preserves_existing_vectors_and_checkpoint() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("refusing to discard"));
+    // A pending deletion alone cannot vouch for a missing lexical generation.
+    let lease = ingest_lease(&paths);
+    let pending = PendingIngest {
+        next_doc_id: 57,
+        source_paths: vec!["deleted.jsonl".into()],
+        vector_delete_paths: vec!["deleted.jsonl".into()],
+        session_scopes: vec![],
+        vector_publication: true,
+        embedding_publication: Some(false),
+    };
+    pending
+        .save_with_lease(&pending_ingest_path(&paths), &lease)
+        .unwrap();
+    let error = ingest_all(
+        &paths,
+        &index,
+        &ingest_options(false, ModelChoice::default()),
+        &lease,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("refusing to discard"));
+    assert_eq!(
+        PendingIngest::load(&pending_ingest_path(&paths)).unwrap(),
+        Some(pending)
+    );
     assert_eq!(
         fs::read(paths.vectors.join("current.json")).unwrap(),
         pointer
@@ -4745,14 +5032,12 @@ fn writer_loop_accepts_copilot_source_progress() {
 
     let progress = Arc::new(Progress::new([0; SOURCE_COUNT], [0; SOURCE_COUNT], false));
     let ctx = WriterContext {
-        index_root: PathBuf::new(),
+        paths: Paths::new(Some(tmp.path().to_path_buf())).unwrap(),
         input_bytes: None,
         embedding_budget: None,
         embeddings: false,
         do_backfill_embeddings: false,
         reset_vector_store: false,
-        vector_dir,
-        analytics_path: tmp.path().join("state").join("analytics.sqlite"),
         progress,
         model: ModelChoice::default(),
         embed_runtime: EmbedRuntimeConfig::default(),
@@ -4801,6 +5086,38 @@ fn append_claude_message(path: &Path, text: &str) {
         })
     )
     .unwrap();
+}
+
+#[test]
+fn eligible_generation_records_compaction_before_the_scheduler_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(Some(tmp.path().join("memex"))).unwrap();
+    paths.ensure_dirs().unwrap();
+    let source = tmp.path().join("claude");
+    fs::create_dir(&source).unwrap();
+    let file = source.join("session.jsonl");
+    let mut options = ingest_options(false, ModelChoice::gemma());
+    options.claude_sources = vec![source];
+    for n in 0..128 {
+        append_claude_message(&file, &format!("seed-{n}"));
+    }
+    let lease = ingest_lease(&paths);
+    let threshold = crate::index::COMPACTION_RETAINED_SEGMENTS
+        + crate::index::SEARCH_REFRESH_COMPACTION_SMALL_SEGMENTS;
+    for n in 0..=threshold {
+        if n > 0 {
+            append_claude_message(&file, &format!("append-{n}"));
+        }
+        let index = SearchIndex::open_or_create_for_continuous_ingest(&paths.index).unwrap();
+        ingest_all(&paths, &index, &options, &lease).unwrap();
+        assert_eq!(crate::machine::compaction_pending(&paths), n == threshold);
+    }
+    assert!(
+        SearchIndex::open_existing(&paths.index)
+            .unwrap()
+            .needs_compaction()
+            .unwrap()
+    );
 }
 
 fn append_claude_progress(path: &Path) {
@@ -6764,6 +7081,8 @@ fn checkpoint_failure_after_publication_keeps_pending_recoverable() {
     fs::create_dir_all(&source).unwrap();
     let transcript = source.join("session.jsonl");
     append_claude_message(&transcript, "original");
+    let other = source.join("other.jsonl");
+    append_claude_message(&other, "unrelated");
     let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
     paths.ensure_dirs().unwrap();
     let lease = ingest_lease(&paths);
@@ -6773,6 +7092,19 @@ fn checkpoint_failure_after_publication_keeps_pending_recoverable() {
     ingest_all(&paths, &index, &options, &lease).unwrap();
     let state_path = paths.state.join("ingest.json");
     let before = IngestState::load(&state_path).unwrap();
+    // A lexical-only append leaves the original record (and its vector) in place.
+    // Replaying the pending path, however, assigns fresh IDs to the entire file.
+    let mut vectors = VectorIndex::open_or_create(&paths.vectors, 3, Some("fixture")).unwrap();
+    let original_id = index
+        .doc_ids_by_source_path(transcript.to_str().unwrap())
+        .unwrap()[0];
+    let other_id = index
+        .doc_ids_by_source_path(other.to_str().unwrap())
+        .unwrap()[0];
+    vectors.add(original_id, &[0.25, 0.5, 0.75]).unwrap();
+    vectors.add(other_id, &[0.75, 0.5, 0.25]).unwrap();
+    vectors.save().unwrap();
+    drop(vectors);
     let cache_path = paths.state.join("scan_cache.json");
     ScanCache {
         last_scan_ts: 1,
@@ -6805,13 +7137,44 @@ fn checkpoint_failure_after_publication_keeps_pending_recoverable() {
         !pending_ingest_path(&paths).exists(),
         "intent must be durable in SQLite"
     );
-    assert_eq!(indexed_texts(&paths), ["appended", "original"]);
+    assert_eq!(indexed_texts(&paths), ["appended", "original", "unrelated"]);
+    assert_eq!(
+        VectorIndex::inventory(&paths.vectors)
+            .unwrap()
+            .unwrap()
+            .doc_ids,
+        HashSet::from([original_id, other_id])
+    );
     database
         .execute_batch("DROP TRIGGER fail_checkpoint;")
         .unwrap();
+    let offline = temp.path().join("offline");
+    fs::rename(&options.claude_sources[0], &offline).unwrap();
+    let index = SearchIndex::open_or_create_for_continuous_ingest(&paths.index).unwrap();
+    let error = ingest_all(&paths, &index, &options, &lease).unwrap_err();
+    assert!(error.to_string().contains("interrupted replay"));
+    assert_eq!(indexed_texts(&paths), ["appended", "original", "unrelated"]);
+    assert!(
+        PendingIngest::load(&pending_ingest_path(&paths))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        VectorIndex::open(&paths.vectors)
+            .unwrap()
+            .contains(original_id)
+    );
+    fs::rename(&offline, &options.claude_sources[0]).unwrap();
     let index = SearchIndex::open_or_create_for_continuous_ingest(&paths.index).unwrap();
     ingest_all(&paths, &index, &options, &lease).unwrap();
-    assert_eq!(indexed_texts(&paths), ["appended", "original"]);
+    assert_eq!(indexed_texts(&paths), ["appended", "original", "unrelated"]);
+    assert_eq!(
+        VectorIndex::inventory(&paths.vectors)
+            .unwrap()
+            .unwrap()
+            .doc_ids,
+        HashSet::from([other_id])
+    );
     assert!(
         PendingIngest::load(&pending_ingest_path(&paths))
             .unwrap()
@@ -6989,8 +7352,11 @@ fn journal_refreshes_narrow_to_changed_paths_and_walk_after_a_directory_rename()
     options.claude_sources = vec![root.clone()];
     let settle = || std::thread::sleep(Duration::from_millis(150));
     let refresh = || {
+        // Test actual FSEvents selection independently of the 50 ms read
+        // budget. Concurrent writes elsewhere on the volume can delay
+        // every replay beyond that budget, legitimately forcing a walk.
         let journal = discovery::start_journal_replay(&paths, &options);
-        journal.wait_until_streaming(journal::REPLAY_BUDGET);
+        let (fingerprint, replay) = journal.wait(journal::REPLAY_TIMEOUT);
         let index = open_search_index(&paths);
         ingest_selected(
             &paths,
@@ -6998,7 +7364,7 @@ fn journal_refreshes_narrow_to_changed_paths_and_walk_after_a_directory_rename()
             &options,
             &lease,
             Narrowing::Journal {
-                replay: journal,
+                replay: journal::ReplayHandle::ready(fingerprint, replay),
                 walk: true,
             },
             None,
@@ -7031,21 +7397,12 @@ fn journal_refreshes_narrow_to_changed_paths_and_walk_after_a_directory_rename()
     drop(appended);
     fs::write(project.join("second.jsonl"), line("gamma")).unwrap();
     settle();
-    // fseventsd occasionally holds a replay past the budget, which legitimately falls back
-    // to a walk; a narrowed refresh must arrive within a few attempts.
-    let mut added = 0;
-    let mut narrowed = false;
-    for _ in 0..5 {
-        let refreshed = refresh();
-        added += refreshed.report.records_added;
-        narrowed = !refreshed.full_scan;
-        settle();
-        if narrowed {
-            break;
-        }
-    }
-    assert!(narrowed, "a journaled interval narrows the refresh");
-    assert_eq!(added, 2);
+    let refreshed = refresh();
+    assert!(
+        !refreshed.full_scan,
+        "a journaled interval narrows the refresh"
+    );
+    assert_eq!(refreshed.report.records_added, 2);
     assert_eq!(indexed(), vec!["alpha", "beta", "gamma"]);
 
     fs::rename(&project, root.join("renamed")).unwrap();
@@ -8542,14 +8899,12 @@ fn budgeted_embedding_writer(
         })
         .expect("commit");
     let ctx = WriterContext {
-        index_root: paths.index.clone(),
+        paths: paths.clone(),
         input_bytes: None,
         embedding_budget,
         embeddings: true,
         do_backfill_embeddings: false,
         reset_vector_store: false,
-        vector_dir: paths.vectors.clone(),
-        analytics_path: analytics_path(&paths.state),
         progress: Arc::new(Progress::new([0; SOURCE_COUNT], [0; SOURCE_COUNT], true)),
         model: ModelChoice::Remote("test-model".to_string()),
         embed_runtime: EmbedRuntimeConfig {

@@ -205,13 +205,11 @@ enum OpencodeDatabaseOutcome {
 }
 
 struct WriterContext {
-    index_root: PathBuf,
+    paths: Paths,
     input_bytes: Option<u64>,
     embeddings: bool,
     do_backfill_embeddings: bool,
     reset_vector_store: bool,
-    vector_dir: PathBuf,
-    analytics_path: PathBuf,
     progress: Arc<Progress>,
     model: ModelChoice,
     embed_runtime: EmbedRuntimeConfig,
@@ -454,12 +452,7 @@ fn ingest_selected(
         }
         let selection = prepared.selection.clone();
         let deferred = prepared.deferred_paths.clone();
-        let settled = prepared
-            .tasks
-            .iter()
-            .map(|task| task.path.to_string_lossy().into_owned())
-            .chain(prepared.delete_paths.iter().cloned())
-            .collect::<Vec<_>>();
+        let settled = prepared.settled_failures.clone();
         let error = match execution::execute_refresh(
             prepared,
             paths,
@@ -469,10 +462,7 @@ fn ingest_selected(
             &pool,
         ) {
             Ok(mut report) => {
-                failure_log.settle(
-                    settled.iter().map(String::as_str),
-                    full_scan.then_some(deferred.as_slice()),
-                );
+                failure_log.settle(&settled);
                 failure_log.save(&paths.state)?;
                 // Files this refresh just failed on are reported as failures, not deferrals.
                 report.files_deferred = deferred

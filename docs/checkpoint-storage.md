@@ -25,6 +25,10 @@ Every writer configures and reads back WAL mode, `synchronous=FULL`, `fullfsync=
 
 After lexical/vector publication and the existing analytics completion step, `commit_delta` atomically applies explicit file changes, allocator/OpenCode updates, optional scan-cache replacement, and `PendingChange::{Keep, Replace, Clear}`. Deferred recovery replaces intent; completed recovery clears it in this final transaction. Pending-only finalization supports vector-only recovery. Full scans may commit cache-only changes; targeted runs leave cache unchanged. A completely empty delta opens no write transaction. Failed finalization rolls back every field and leaves early intent available for recovery.
 
+Replaying a pending transcript replaces its entire set of document IDs, even after a lexical-only append. Recovery reconciles existing vectors against live IDs. Cleanup alone needs no embedder. A mixed batch with an appended transcript and a deletion can require embedding again to restore coverage. Replacements and deletions hold the embedding lease even before the first vector store exists.
+
+If a deletion published an empty lexical generation before vector cleanup, the pending deletion and published generation allow recovery to finish while retaining unrelated checkpoints. An unavailable transcript root leaves the replay pending. An unavailable OpenCode database defers its pending scopes until discovery can confirm their status. See the [ingest recovery model](../specs/README.md#ingestrecovery).
+
 ## Authority and migration
 
 `state/ingest.json` is either a legacy state object or a JSON marker string:
@@ -38,6 +42,7 @@ The marker identity must equal `metadata.store_id`. Its string shape makes old s
 | Marker/database | Pending and cache authority |
 | --- | --- |
 | Missing or legacy JSON | Legacy sidecars; read-only access does not initialize storage. |
+| `"memex-checkpoints:reset"` | Interrupted explicit reset. Only a retry of the rebuild may finish cleanup. |
 | v1/v1 | Legacy sidecars until a writer upgrades. |
 | v1/v2, matching identity and complete valid v2 metadata | Database columns only; readers do not mutate and writers finish activation without reimport. |
 | v2/v2 | Database columns only; stale sidecars never override them. |
@@ -52,11 +57,13 @@ Under the caller's ingest lease and an exclusive lifecycle lease:
 
 A crash after the v1 upgrade transaction but before marker replacement leaves the certified v1/v2 transition. Retrying finishes synchronization and marker activation without reimporting stale sidecars. Old v1 writers reject database version 2 before configuring writes, and reject marker version 2. Interrupted legacy imports still retry from the current authoritative legacy documents rather than archived backups. Backups alone never authorize recovery or rollback.
 
-Missing authority permits initialization at document ID 1 only after the caller validates an empty index or pending-intent coverage of all indexed records and document IDs. Existing vector-recovery requirements still apply. Missing-authority first-ingest recovery can read legacy intent before writer bootstrap. Interrupted empty initialization requires a matching durable `bootstrap:<store-id>` receipt in the lifecycle lock, empty metadata/files, and NULL pending/cache columns. Unexplained intent/cache, populated state, or an unidentified database requires a consistent restore or explicit rebuild.
+Missing authority permits initialization at document ID 1 only after the caller validates an empty index or pending-intent coverage of all indexed records and document IDs. Existing vector-recovery requirements still apply. Missing-authority first-ingest recovery can read legacy intent before writer bootstrap. Interrupted empty initialization requires a matching durable `bootstrap:<store-id>` receipt in the lifecycle lock and empty allocator, file and ownership state. The pending and cache columns must both be NULL or match the documents a retry would import. Legacy setters refuse to change an already imported pair until activation. Unexplained intent/cache, populated state, or an unidentified database requires a consistent restore or explicit rebuild.
 
 ## Lifecycle and compatibility
 
-The persistent `state/.checkpoints.lock` protects database-handle lifetime. Connections hold shared leases. Upgrade, initialization, stale-sidecar cleanup, and reset take exclusive leases after the ingest lease; shared leases are never upgraded. Lock and SQLite contention produce bounded errors. Reset removes active checkpoint artifacts and legacy sidecars while retaining archives and the lifecycle lock inode. Live readers must close before reset can finish.
+The persistent `state/.checkpoints.lock` protects database-handle lifetime. Connections hold shared leases. Upgrade, initialization, stale-sidecar cleanup, and reset take exclusive leases after the ingest lease. Shared leases are never upgraded. Lock and SQLite contention produce bounded errors. Legacy readers recheck authority after reading a sidecar, including a missing file, so activation during the read requires reopening the checkpoint.
+
+Reset first publishes the reset marker. It retains archives and the lifecycle lock inode while removing the active checkpoint artifacts, legacy sidecars, lexical index, vectors, backfill and other derived data. The marker is removed only after cleanup and directory synchronization, so a failed rebuild cannot restart the document allocator against old embeddings. Live database readers must close before reset can finish. See [CheckpointMigration](../specs/README.md#checkpointmigration).
 
 `IngestState::load` remains a read-only full-snapshot adapter. `save` writes legacy JSON only and refuses marker replacement. `save_with_lease` updates the ingest snapshot without changing pending/cache state. Ordinary ingestion uses sparse deltas.
 

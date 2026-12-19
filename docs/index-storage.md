@@ -46,6 +46,8 @@ Failure-injection tests check synchronization order, unchanged `CURRENT` after a
 
 The current generation, leased readers, and live staging generations retain their shared references. Normal pruning removes unleased generations before collecting unreachable shared files. Offline GC also sweeps orphaned files and reports `shared_files_removed`.
 
+Shared generations require a live `.lease`. A reader that observes partial pruning between reading `CURRENT` and acquiring its lease retries against the updated pointer. For a current full-directory generation predating leases, readers and normal pruning lock the immutable `meta.json` instead. See the [generation model](../specs/README.md#indexgenerations).
+
 Each cleanup pass requests its trailing directory `fsync` only after a removal attempt. Current/leased generations and other no-candidate passes skip that synchronization. Attempts count conservatively because recursive deletion can partially succeed before a permission error. Empty shared-owner directory removal also triggers synchronization, even when the file-removal count is zero; dry runs never synchronize. Publication and recovery barriers are unchanged. A crash after failed cleanup can leave unreachable garbage for a later scan to reclaim without invalidating the durable `CURRENT`.
 
 Malformed references, unsupported versions, traversal paths, missing referenced files, and symlinked shared data fail closed. Shared files are reclaimed only when no retained generation or staging manifest references them.

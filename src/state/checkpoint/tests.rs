@@ -630,6 +630,55 @@ fn bootstrap_retry_resumes_committed_sidecar_import() {
 }
 
 #[test]
+fn interrupted_bootstrap_protects_imported_sidecars_until_activation() {
+    let (_temp, path, lease) = fixture();
+    let (intent, scan_cache) = extended_sidecars(&path);
+    assert!(
+        lifecycle::open_writer(
+            &path,
+            &lease,
+            true,
+            lifecycle::MigrationFailure::At("after_import_commit")
+        )
+        .is_err()
+    );
+    let pending_path = path.with_file_name(PENDING);
+    let cache_path = path.with_file_name(SCAN_CACHE);
+    assert!(PendingIngest::clear(&pending_path).is_err());
+    assert!(pending().save(&pending_path).is_err());
+    assert!(cache().save(&cache_path).is_err());
+    assert!(PendingIngest::clear_with_lease(&pending_path, &lease).is_err());
+    assert!(pending().save_with_lease(&pending_path, &lease).is_err());
+    assert!(cache().save_with_lease(&cache_path, &lease).is_err());
+    let writer = CheckpointWriter::open(&path, &lease, true).unwrap();
+    assert_eq!(writer.reader().export_pending_json().unwrap(), Some(intent));
+    assert_eq!(
+        writer.reader().export_scan_cache_json().unwrap(),
+        Some(scan_cache)
+    );
+}
+
+#[test]
+fn interrupted_bootstrap_without_import_still_allows_legacy_sidecars() {
+    let (_temp, path, lease) = fixture();
+    assert!(
+        lifecycle::open_writer(
+            &path,
+            &lease,
+            true,
+            lifecycle::MigrationFailure::At("after_import_commit")
+        )
+        .is_err()
+    );
+    pending().save(&path.with_file_name(PENDING)).unwrap();
+    cache().save(&path.with_file_name(SCAN_CACHE)).unwrap();
+    let writer = CheckpointWriter::open(&path, &lease, true).unwrap();
+    let header = writer.reader().header().unwrap();
+    assert_eq!(header.pending, Some(pending()));
+    assert_eq!(header.scan_cache.last_scan_ts, cache().last_scan_ts);
+}
+
+#[test]
 fn missing_authority_rejects_populated_database_even_with_archived_backup() {
     let (_temp, path, lease) = fixture();
     extended_legacy(&path);
@@ -718,10 +767,10 @@ fn reset_waits_for_readers_preserves_lock_inode_and_archives() {
     let reader = CheckpointReader::open(&path).unwrap();
     #[cfg(unix)]
     let inode = fs::metadata(path.with_file_name(LOCK)).unwrap().ino();
-    assert!(reset(&path, &lease).is_err());
+    assert!(reset(&path, &lease, || Ok(())).is_err());
     assert!(path.exists());
     drop(reader);
-    reset(&path, &lease).unwrap();
+    reset(&path, &lease, || Ok(())).unwrap();
     assert!(!path.exists());
     assert!(!path.with_file_name(DATABASE).exists());
     assert!(path.with_file_name(LOCK).exists());
@@ -752,7 +801,7 @@ fn reset_serializes_with_concurrent_reader_lifetime() {
         std::thread::sleep(Duration::from_millis(70));
         assert_eq!(reader.header().unwrap().next_doc_id, 1);
     });
-    reset(&path, &lease).unwrap();
+    reset(&path, &lease, || Ok(())).unwrap();
     held.join().unwrap();
     assert!(!path.exists());
 }
@@ -1329,6 +1378,70 @@ fn unexplained_bootstrap_pending_or_cache_cannot_be_reinitialized() {
 }
 
 #[test]
+fn legacy_reader_does_not_lose_intent_during_activation() {
+    for bootstrap in [false, true] {
+        let (_temp, path, lease) = fixture();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if !bootstrap {
+            extended_legacy(&path);
+        }
+        let (pending, cache) = extended_sidecars(&path);
+        let held = CheckpointReader::open(&path).unwrap();
+        assert_eq!(held.export_pending_json().unwrap().as_ref(), Some(&pending));
+        let writer = CheckpointWriter::open(&path, &lease, bootstrap).unwrap();
+        assert!(!path.with_file_name(PENDING).exists());
+        assert!(!path.with_file_name(SCAN_CACHE).exists());
+        assert!(held.header().is_err());
+        assert!(held.export_pending_json().is_err());
+        assert!(held.export_scan_cache_json().is_err());
+        assert_eq!(
+            writer.reader().export_pending_json().unwrap(),
+            Some(pending)
+        );
+        assert_eq!(
+            writer.reader().export_scan_cache_json().unwrap(),
+            Some(cache)
+        );
+    }
+}
+
+#[test]
+fn interrupted_reset_fails_closed_until_explicit_retry() {
+    for sqlite in [false, true] {
+        let (_temp, path, lease) = fixture();
+        extended_legacy(&path);
+        if sqlite {
+            drop(CheckpointWriter::open(&path, &lease, false).unwrap());
+        }
+        // Fail unlink after any active database has already been removed.
+        let blocked = path.with_file_name(PENDING);
+        fs::create_dir(&blocked).unwrap();
+        fs::write(
+            path.with_file_name(SCAN_CACHE),
+            serde_json::to_vec(&cache()).unwrap(),
+        )
+        .unwrap();
+        assert!(reset(&path, &lease, || Ok(())).is_err());
+        fs::remove_dir(&blocked).unwrap();
+        assert!(CheckpointReader::open(&path).is_err());
+        assert!(CheckpointWriter::open(&path, &lease, true).is_err());
+        assert!(ScanCache::load(&path.with_file_name(SCAN_CACHE)).is_err());
+        assert!(IngestState::default().save(&path).is_err());
+        reset(&path, &lease, || Ok(())).unwrap();
+        assert!(!path.exists());
+        assert!(!path.with_file_name(SCAN_CACHE).exists());
+        assert!(
+            CheckpointReader::open(&path)
+                .unwrap()
+                .header()
+                .unwrap()
+                .pending
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn reset_removes_active_sidecars_but_keeps_all_archives_and_lock_inode() {
     let (_temp, path, lease) = fixture();
     extended_legacy(&path);
@@ -1347,7 +1460,7 @@ fn reset_removes_active_sidecars_but_keeps_all_archives_and_lock_inode() {
     }
     assert!(is_checkpoint_artifact_name(OsStr::new(PENDING)));
     assert!(is_checkpoint_artifact_name(OsStr::new(SCAN_CACHE)));
-    reset(&path, &lease).unwrap();
+    reset(&path, &lease, || Ok(())).unwrap();
     for name in ACTIVE_ARTIFACTS {
         assert!(!path.with_file_name(name).exists());
     }
@@ -1424,7 +1537,7 @@ fn marker_backed_mutations_never_recreate_a_missing_lifecycle_lock() {
                 "leased-pending-clear" => PendingIngest::clear_with_lease(&pending_path, &lease),
                 "leased-cache-save" => cache().save_with_lease(&cache_path, &lease),
                 "legacy-save" => IngestState::default().save(&path),
-                "reset" => reset(&path, &lease),
+                "reset" => reset(&path, &lease, || Ok(())),
                 _ => unreachable!(),
             };
             assert!(result.is_err(), "{mode}: {operation}");
@@ -1492,7 +1605,7 @@ fn missing_authority_cannot_recreate_a_lost_database_bootstrap_lock() {
             .is_err()
     );
     assert!(IngestState::default().save(&path).is_err());
-    assert!(reset(&path, &lease).is_err());
+    assert!(reset(&path, &lease, || Ok(())).is_err());
     assert!(!lock_path.exists());
     assert_eq!(snapshot(), before);
 }

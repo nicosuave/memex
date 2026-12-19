@@ -13,6 +13,17 @@ fn cleanup_current_only_generation_does_not_sync() {
 
 #[cfg(unix)]
 #[test]
+fn lease_metadata_failure_cannot_authorize_pruning() {
+    let temp = tempfile::tempdir().unwrap();
+    let old = temp.path().join(GENERATIONS_DIR).join("old");
+    fs::create_dir_all(&old).unwrap();
+    std::os::unix::fs::symlink(GENERATION_LEASE_FILE, old.join(GENERATION_LEASE_FILE)).unwrap();
+    assert!(prune_superseded_generations(temp.path(), "current").is_err());
+    assert!(old.exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn cleanup_keeps_leased_and_ambiguous_generations_without_syncing() {
     let temp = tempfile::tempdir().unwrap();
     let generations = temp.path().join(GENERATIONS_DIR);
