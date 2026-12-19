@@ -20,6 +20,27 @@ The main search, indexing, and maintenance commands are organized as follows:
 | Browser UI | `memex web serve`, `memex web open` (`memex web` also serves) |
 | Retrieval diagnostics | `memex debug eval-retrieval DATASET` |
 
+## Transcript retention
+
+Memex builds its index from source files. When a scan confirms that a transcript
+was deleted, its records leave the index. A rebuild can only recover history
+from sources available to that run. Back up the original transcripts if you
+want to keep an independent archive.
+
+Claude Code normally deletes inactive CLI transcripts, including subagent
+transcripts, after 30 days. For longer retention, set
+[`cleanupPeriodDays`](https://code.claude.com/docs/en/settings-reference#cleanupperioddays)
+in your Claude Code `~/.claude/settings.json` or the corresponding profile's
+`settings.json`. For example, to keep transcripts for about ten years, add
+`"cleanupPeriodDays": 3650` to the existing JSON object. Changing this setting
+only protects files that still exist. Desktop and Cowork sessions have separate
+cleanup rules.
+
+When indexing Claude Code sessions, Memex prints a reminder to stderr if an
+updated profile has a cleanup period of 30 days or less, or if it cannot read
+a value. It checks only the profile settings. Project and managed settings
+can change the effective policy. Memex never edits Claude Code settings.
+
 ## Search quality evaluation
 
 Single-query conversation relevance search favors matching user/assistant text over matching

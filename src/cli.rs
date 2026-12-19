@@ -3089,6 +3089,9 @@ fn run_index_selection(
             report.records_added, report.files_scanned, report.files_skipped
         );
     }
+    if report.records_added > 0 {
+        warn_claude_retention(&report.claude_config_dirs);
+    }
     for path in &report.diagnostics.unreadable_sources {
         eprintln!("warning: skipped unreadable source {path}; its indexed records are kept");
     }
@@ -3105,6 +3108,36 @@ fn run_index_selection(
         );
     }
     Ok(full_scan)
+}
+
+fn warn_claude_retention(profiles: &HashSet<PathBuf>) {
+    // The daemon uses the same reporting path for every refresh.
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if WARNED.is_completed() || profiles.is_empty() {
+        return;
+    }
+    // A profile setting is a hint, not the effective policy. Project and managed
+    // settings can override it, and we may be reading a copied transcript tree.
+    let needs_hint = profiles.iter().any(|dir| {
+        let path = dir.join("settings.json");
+        if !path.is_file() {
+            return true;
+        }
+        let days = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|settings| settings.get("cleanupPeriodDays")?.as_u64());
+        days.is_none_or(|days| days <= 30)
+    });
+    if needs_hint {
+        WARNED.call_once(|| {
+            eprintln!(
+                "warning: Claude Code cleans up inactive CLI transcripts after 30 days by default. \
+                 Memex removes their records when it confirms deletion. For longer history, \
+                 raise `cleanupPeriodDays` in Claude Code's settings.json."
+            );
+        });
+    }
 }
 
 /// A rebuild removes the current index before writing the new one, so running out of space

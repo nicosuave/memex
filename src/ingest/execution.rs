@@ -1880,7 +1880,17 @@ pub(super) fn execute_refresh(
 
         let mut diagnostics = shared_diagnostics.lock().unwrap().clone();
         let mut updated_files = HashMap::new();
+        let mut claude_config_dirs = HashSet::new();
         for mut update in updates {
+            if update.session_id.is_some()
+                && let Some(dir) = crate::resume::claude_config_dir(
+                    update.source,
+                    &update.path,
+                    &options.claude_sources,
+                )
+            {
+                claude_config_dirs.insert(dir);
+            }
             verdicts.persist(&update.path, &mut update.state.pending_tool_calls);
             updated_files.insert(update.path.clone(), update.state.clone());
             diagnostics.merge(update.diagnostics);
@@ -1902,6 +1912,7 @@ pub(super) fn execute_refresh(
         Ok(IngestReport {
             records_added,
             records_embedded,
+            claude_config_dirs,
             files_scanned,
             files_skipped: files_skipped + parse_skipped.load(Ordering::Relaxed),
             diagnostics,

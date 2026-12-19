@@ -118,6 +118,8 @@ pub const READ_REFRESH_EMBEDDING_BUDGET: std::time::Duration = std::time::Durati
 pub struct IngestReport {
     pub records_added: usize,
     pub records_embedded: usize,
+    /// Claude Code profiles with session updates in this refresh.
+    pub claude_config_dirs: HashSet<PathBuf>,
     pub files_scanned: usize,
     pub files_skipped: usize,
     pub diagnostics: crate::sources::ParseDiagnostics,
