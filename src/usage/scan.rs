@@ -161,15 +161,15 @@ pub(crate) fn source_spec(filter: SourceFilter) -> SourceSpec {
 
 /// The file listing each source scans. Freshness checks use the same listing so a
 /// new, removed, or replaced file invalidates exactly when a rescan would reparse.
-pub(crate) fn source_files(filter: SourceFilter, claude_sources: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn source_files(filter: SourceFilter, roots: &[PathBuf]) -> Vec<PathBuf> {
     match filter {
-        SourceFilter::Claude => crate::sources::claude::usage_files(claude_sources),
-        SourceFilter::Codex => crate::sources::codex::discover_rollouts(None)
+        SourceFilter::Claude => crate::sources::claude::usage_files(roots),
+        SourceFilter::Codex => crate::sources::codex::discover_rollouts(roots, None)
             .into_iter()
             .map(|file| file.path)
             .collect(),
         SourceFilter::Opencode => crate::sources::opencode::usage_files(),
-        SourceFilter::Pi => crate::sources::pi::discover(None)
+        SourceFilter::Pi => crate::sources::pi::discover(roots, None)
             .into_iter()
             .map(|file| file.path)
             .collect(),
@@ -468,9 +468,9 @@ pub(crate) fn scan_claude(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Claude, claude_sources);
+    let files = source_files(SourceFilter::Claude, roots);
     scan_files_cached(
         SourceScan {
             source: "claude",
@@ -580,9 +580,9 @@ pub(crate) fn scan_codex(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Codex, claude_sources);
+    let files = source_files(SourceFilter::Codex, roots);
     let parents = crate::sources::codex::UsageParentIndex::new(&files);
     scan_files_cached_with(
         SourceScan {
@@ -604,9 +604,9 @@ pub(crate) fn scan_pi(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Pi, claude_sources);
+    let files = source_files(SourceFilter::Pi, roots);
     scan_files_cached(
         SourceScan {
             source: "pi",
@@ -626,9 +626,9 @@ pub(crate) fn scan_omp(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Omp, claude_sources);
+    let files = source_files(SourceFilter::Omp, roots);
     scan_files_cached(
         SourceScan {
             source: "omp",
@@ -648,9 +648,9 @@ pub(crate) fn scan_openclaw(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::OpenClaw, claude_sources);
+    let files = source_files(SourceFilter::OpenClaw, roots);
     scan_files_cached(
         SourceScan {
             source: "openclaw",
@@ -670,9 +670,9 @@ pub(crate) fn scan_opencode(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Opencode, claude_sources);
+    let files = source_files(SourceFilter::Opencode, roots);
     scan_files_cached(
         SourceScan {
             source: "opencode",
@@ -692,9 +692,9 @@ pub(crate) fn scan_cursor(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let databases = source_files(SourceFilter::Cursor, claude_sources);
+    let databases = source_files(SourceFilter::Cursor, roots);
     let start = out.len();
     scan_files_cached(
         SourceScan {
@@ -719,9 +719,9 @@ pub(crate) fn scan_copilot(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Copilot, claude_sources);
+    let files = source_files(SourceFilter::Copilot, roots);
     scan_files_cached(
         SourceScan {
             source: "copilot",
@@ -741,9 +741,9 @@ pub(crate) fn scan_grok(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Grok, claude_sources);
+    let files = source_files(SourceFilter::Grok, roots);
     scan_files_cached(
         SourceScan {
             source: "grok",
@@ -763,9 +763,9 @@ pub(crate) fn scan_hermes(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Hermes, claude_sources);
+    let files = source_files(SourceFilter::Hermes, roots);
     scan_files_cached(
         SourceScan {
             source: "hermes",
@@ -785,9 +785,9 @@ pub(crate) fn scan_jcode(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Jcode, claude_sources);
+    let files = source_files(SourceFilter::Jcode, roots);
     scan_files_cached(
         SourceScan {
             source: "jcode",
@@ -807,9 +807,9 @@ pub(crate) fn scan_muse(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Muse, claude_sources);
+    let files = source_files(SourceFilter::Muse, roots);
     scan_files_cached(
         SourceScan {
             source: "muse",
@@ -829,9 +829,9 @@ pub(crate) fn scan_antigravity(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Antigravity, claude_sources);
+    let files = source_files(SourceFilter::Antigravity, roots);
     scan_files_cached(
         SourceScan {
             source: "antigravity",
@@ -851,7 +851,7 @@ fn scan_bob(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    _claude_sources: &[PathBuf],
+    _roots: &[PathBuf],
 ) -> Result<()> {
     let files = crate::sources::bob::usage_files();
     scan_files_cached(
@@ -875,9 +875,9 @@ fn scan_zcode(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Zcode, claude_sources);
+    let files = source_files(SourceFilter::Zcode, roots);
     scan_files_cached(
         SourceScan {
             source: "zcode",
@@ -899,9 +899,9 @@ fn scan_kilocode(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Kilocode, claude_sources);
+    let files = source_files(SourceFilter::Kilocode, roots);
     scan_files_cached(
         SourceScan {
             source: "kilocode",
@@ -923,9 +923,9 @@ fn scan_goose(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Goose, claude_sources);
+    let files = source_files(SourceFilter::Goose, roots);
     scan_files_cached(
         SourceScan {
             source: "goose",
@@ -947,9 +947,9 @@ fn scan_kimi(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Kimi, claude_sources);
+    let files = source_files(SourceFilter::Kimi, roots);
     scan_files_cached(
         SourceScan {
             source: "kimi",
@@ -969,9 +969,9 @@ fn scan_kiro(
     out: &mut Vec<UsageEvent>,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<()> {
-    let files = source_files(SourceFilter::Kiro, claude_sources);
+    let files = source_files(SourceFilter::Kiro, roots);
     scan_files_cached(
         SourceScan {
             source: "kiro",
@@ -1039,13 +1039,13 @@ pub(crate) fn run_partition_scanner(
     scanner: SourceScanner,
     warnings: &mut Vec<String>,
     cache: Option<&mut UsageCache>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Vec<UsageEvent> {
     let scanner_start = Instant::now();
     // Reconcile each source's partition before combining so Claude's keep
     // bitmap and multi-pass scans cover only its own events, not all history.
     let mut partition = Vec::new();
-    let result = scanner(&mut partition, warnings, cache, claude_sources);
+    let result = scanner(&mut partition, warnings, cache, roots);
     if let Err(error) = result {
         warnings.push(format!("{} scanner: {error:#}", filter.as_str()));
         partition.clear();

@@ -2878,6 +2878,7 @@ fn usage_query(paths: &Paths, spec: &UsageSpec) -> Result<UsageQuery> {
         SessionKindFilter::All | SessionKindFilter::Regular => None,
         kind => Some(usage_session_keys_for_kind(paths, kind)?),
     };
+    let config = UserConfig::load(paths)?;
     Ok(UsageQuery {
         source: spec.source,
         project: spec.project.clone(),
@@ -2890,7 +2891,8 @@ fn usage_query(paths: &Paths, spec: &UsageSpec) -> Result<UsageQuery> {
         include_reviews: spec.kind == Some(SessionKindFilter::All),
         cache_path: Some(paths.state.join("usage-cache.sqlite3")),
         memo_ttl_ms: spec.memo_ttl_ms,
-        claude_sources: Some(UserConfig::load(paths)?.claude_sources()),
+        claude_sources: Some(config.claude_sources()),
+        extra_paths: config.extra_paths,
     })
 }
 
@@ -3528,6 +3530,7 @@ fn local_ingest_options(config: &UserConfig) -> Result<IngestOptions> {
         include_muse: true,
         include_antigravity: true,
         antigravity_paths: config.antigravity_paths.clone(),
+        extra_paths: config.extra_paths.clone(),
         include_bob: true,
         include_zcode: true,
         include_kilocode: true,

@@ -459,3 +459,115 @@ fn a_resumed_tail_copy_preserves_workflow_history_and_usage() {
     );
     assert_eq!(indexed_texts(&root), ["second", "third"]);
 }
+
+#[test]
+fn extra_session_roots_survive_rebuild_without_environment_overrides() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let root = home.join("memex");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("config.toml"),
+        r#"
+        auto_index_on_search = false
+        codex_paths = ["~/archives/*/codex", "~/archives/work/codex"]
+        pi_paths = ["~/archives/*/pi", "~/archives/work/pi"]
+    "#,
+    )
+    .unwrap();
+    let write = |dir: &str, file: &str, contents: String| {
+        fs::create_dir_all(home.join(dir)).unwrap();
+        fs::write(home.join(dir).join(file), contents).unwrap();
+    };
+    for (dir, id) in [
+        (".codex/sessions", "11111111-1111-4111-8111-111111111111"),
+        (
+            "archives/work/codex/archived_sessions",
+            "22222222-2222-4222-8222-222222222222",
+        ),
+    ] {
+        write(
+            dir,
+            &format!("rollout-{id}.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/tmp"}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"rootprobe"}]}}),
+            ),
+        );
+    }
+    write(
+        "archives/work/codex",
+        "history.jsonl",
+        r#"{"session_id":"history-only","text":"rootprobe","ts":1}"#.to_string(),
+    );
+    for (dir, id) in [
+        (".pi/agent/sessions/project", "local"),
+        ("archives/work/pi/project", "archived"),
+        ("archives/work/unrelated", "ignored"),
+    ] {
+        write(
+            dir,
+            "session.jsonl",
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session","id":id,"cwd":"/tmp"}),
+                serde_json::json!({"type":"message","id":"u1","timestamp":"2026-10-13T00:00:06Z","message":{"role":"user","content":[{"type":"text","text":"rootprobe"}]}}),
+            ),
+        );
+    }
+    for command in [&["index"][..], &["index", "rebuild"][..]] {
+        run(
+            home,
+            &root,
+            &[
+                command,
+                &[
+                    "--only-source",
+                    "codex",
+                    "--only-source",
+                    "pi",
+                    "--no-embeddings",
+                ],
+            ]
+            .concat(),
+        );
+        let output = run(
+            home,
+            &root,
+            &[
+                "search",
+                "rootprobe",
+                "--machine",
+                "local",
+                "--format",
+                "jsonl",
+            ],
+        );
+        let mut paths = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let hit: Value = serde_json::from_str(line).unwrap();
+                let path = Path::new(hit["source_path"].as_str().unwrap());
+                path.strip_prefix(home)
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .to_path_buf()
+            })
+            .collect::<Vec<_>>();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                ".codex/sessions",
+                ".pi/agent/sessions/project",
+                "archives/work/codex",
+                "archives/work/codex/archived_sessions",
+                "archives/work/pi/project",
+            ]
+            .map(std::path::PathBuf::from)
+        );
+    }
+}

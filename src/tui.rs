@@ -1228,6 +1228,7 @@ impl App {
                     include_muse: true,
                     include_antigravity: true,
                     antigravity_paths: config.antigravity_paths.clone(),
+                    extra_paths: config.extra_paths.clone(),
                     include_bob: true,
                     include_zcode: true,
                     include_kilocode: true,
@@ -1621,6 +1622,7 @@ impl App {
         );
         query.include_reviews = session_kind == crate::analytics::SessionKindFilter::All;
         query.claude_sources = Some(config.claude_sources());
+        query.extra_paths = config.extra_paths.clone();
         std::thread::spawn(move || {
             if !config.machines.is_empty() {
                 let result = federated_usage_activity(
@@ -4001,6 +4003,7 @@ fn home_token_usage_query(
         include_reviews: false,
         cache_path: Some(cache_path),
         claude_sources: None,
+        extra_paths: Default::default(),
         // Keystrokes and result updates re-run this query with different post-assembly
         // filters; reuse the assembled scan between them instead of re-reading logs. On a
         // large corpus assembly takes seconds even warm, so favor staleness (the chart lags

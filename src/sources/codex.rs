@@ -56,16 +56,16 @@ pub fn homes() -> Vec<PathBuf> {
         .unwrap_or_else(|| vec![super::common::home().join(".codex")])
 }
 
-pub fn rollout_roots() -> Vec<PathBuf> {
-    homes()
-        .into_iter()
+pub fn rollout_roots(homes: &[PathBuf]) -> Vec<PathBuf> {
+    homes
+        .iter()
         .flat_map(|home| {
             let active = home.join("sessions");
             let archived = home.join("archived_sessions");
             if active.exists() || archived.exists() {
                 vec![active, archived]
             } else {
-                vec![home]
+                vec![home.clone()]
             }
         })
         .collect()
@@ -111,18 +111,20 @@ pub fn preferred_rollout(path: PathBuf) -> PathBuf {
 }
 
 pub fn discover_rollouts(
+    homes: &[PathBuf],
     walk: Option<&mut crate::ingest::directories::StampedWalk>,
 ) -> Vec<SourceFile> {
-    discover_rollouts_with_shadowed(walk).0
+    discover_rollouts_with_shadowed(homes, walk).0
 }
 
 /// Every rollout under [`rollout_roots`] at its [`preferred_rollout`] path, plus the
 /// compressed copies left out because their plain original is still present.
 pub fn discover_rollouts_with_shadowed(
+    homes: &[PathBuf],
     mut walk: Option<&mut crate::ingest::directories::StampedWalk>,
 ) -> (Vec<SourceFile>, Vec<PathBuf>) {
     let mut paths = Vec::new();
-    for root in rollout_roots() {
+    for root in rollout_roots(homes) {
         if root.exists() {
             paths.extend(
                 super::common::files_under(&root, walk.as_deref_mut())
@@ -151,9 +153,9 @@ pub fn discover_rollouts_with_shadowed(
     (files, shadowed)
 }
 
-pub fn history_paths() -> Vec<PathBuf> {
-    homes()
-        .into_iter()
+pub fn history_paths(homes: &[PathBuf]) -> Vec<PathBuf> {
+    homes
+        .iter()
         .map(|home| home.join("history.jsonl"))
         .filter(|path| path.exists())
         .collect()

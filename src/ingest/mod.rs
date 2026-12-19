@@ -59,6 +59,7 @@ const RECORD_CHANNEL_CAPACITY: usize = 8;
 #[derive(Debug, Clone)]
 pub struct IngestOptions {
     pub claude_sources: Vec<PathBuf>,
+    pub extra_paths: crate::config::ExtraSessionPaths,
     pub include_agents: bool,
     pub include_reasoning: bool,
     pub include_codex: bool,

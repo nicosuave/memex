@@ -49,12 +49,13 @@ pub(super) fn discover_transcripts(
     // Compressed rollouts whose plain original is still on disk and owns the session.
     let mut shadowed_rollouts = Vec::new();
     if options.include_codex && full_scan {
+        let homes = options.extra_paths.codex_homes();
         let (rollouts, shadowed) =
-            crate::sources::codex::discover_rollouts_with_shadowed(walk.as_deref_mut());
+            crate::sources::codex::discover_rollouts_with_shadowed(&homes, walk.as_deref_mut());
         files.extend(rollouts);
         shadowed_rollouts = shadowed;
         files.extend(
-            crate::sources::codex::history_paths()
+            crate::sources::codex::history_paths(&homes)
                 .into_iter()
                 .map(|path| crate::sources::SourceFile {
                     source: SourceKind::Codex,
@@ -66,7 +67,10 @@ pub(super) fn discover_transcripts(
         files.extend(crate::sources::cursor::discover_transcripts());
     }
     if options.include_pi && full_scan {
-        files.extend(crate::sources::pi::discover(walk.as_deref_mut()));
+        files.extend(crate::sources::pi::discover(
+            &options.extra_paths.pi_sessions(),
+            walk.as_deref_mut(),
+        ));
     }
     if options.include_omp && full_scan {
         files.extend(crate::sources::omp::discover(walk.as_deref_mut()));
@@ -380,14 +384,23 @@ fn discovery_fingerprint(options: &IngestOptions) -> String {
     for root in &options.claude_sources {
         feed(root.as_os_str().as_encoded_bytes());
     }
-    for root in crate::sources::codex::rollout_roots() {
+    let homes = options.extra_paths.codex_homes();
+    let pi_sessions = options.extra_paths.pi_sessions();
+    // Distinguish source boundaries while preserving existing stamps without extra roots.
+    if !options.extra_paths.codex_paths.is_empty() || !options.extra_paths.pi_paths.is_empty() {
+        feed(b"extra-session-roots");
+        feed(&(homes.len() as u64).to_le_bytes());
+        for home in &homes {
+            feed(home.as_os_str().as_encoded_bytes());
+        }
+        feed(&(pi_sessions.len() as u64).to_le_bytes());
+    }
+    for root in crate::sources::codex::rollout_roots(&homes) {
         feed(root.as_os_str().as_encoded_bytes());
     }
-    feed(
-        crate::sources::pi::sessions_root()
-            .as_os_str()
-            .as_encoded_bytes(),
-    );
+    for root in pi_sessions {
+        feed(root.as_os_str().as_encoded_bytes());
+    }
     for root in crate::sources::omp::session_roots() {
         feed(root.as_os_str().as_encoded_bytes());
     }

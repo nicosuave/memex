@@ -21,7 +21,7 @@ use crate::types::SourceFilter;
 use anyhow::Result;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -98,12 +98,7 @@ fn try_cold_serve_points(
     if query.memo_ttl_ms != 0 {
         // Retaining callers answer from the assembly we load here. Reading
         // points first would scan the same facts twice on the first query.
-        populate_snapshots_from_facts(
-            query.source,
-            cache_path,
-            &ready.per_source,
-            &query.claude_roots(),
-        );
+        populate_snapshots_from_facts(query.source, cache_path, &ready);
         return Ok(None);
     }
     let Ok(points) = read_fact_points(query, cache_path) else {
@@ -118,6 +113,7 @@ fn try_cold_serve_points(
 /// Cold-start prerequisites: no usable in-memory snapshot, but facts current on
 /// disk for the whole scope, plus the stored warnings to answer with.
 struct ColdFacts {
+    roots: super::UsageRoots,
     warnings: Vec<String>,
     per_source: Vec<ColdSource>,
 }
@@ -148,7 +144,7 @@ impl ColdFacts {
 /// any doubt returns `None` and the normal path rebuilds instead.
 fn cold_facts_ready(query: &UsageQuery) -> Option<ColdFacts> {
     let cache_path = query.cache_path.as_deref()?;
-    let claude_sources = query.claude_roots();
+    let roots = query.roots();
     let ttl = Duration::from_millis(query.memo_ttl_ms);
     if !ttl.is_zero() {
         // Usable snapshots beat facts reads (borrowed views, no mapping), so
@@ -157,7 +153,7 @@ fn cold_facts_ready(query: &UsageQuery) -> Option<ColdFacts> {
             Some(filter) => {
                 if lock_partitions()
                     .get(&(filter, query.cache_path.clone()))
-                    .is_some_and(|entry| entry.matches_roots(filter, &claude_sources))
+                    .is_some_and(|entry| entry.roots == roots.for_source(filter))
                 {
                     return None;
                 }
@@ -170,7 +166,7 @@ fn cold_facts_ready(query: &UsageQuery) -> Option<ColdFacts> {
                 if SCANNERS.iter().all(|(filter, _)| {
                     store
                         .get(&(*filter, query.cache_path.clone()))
-                        .is_some_and(|entry| entry.matches_roots(*filter, &claude_sources))
+                        .is_some_and(|entry| entry.roots == roots.for_source(*filter))
                 }) {
                     // All partitions resident: the normal path only re-checks and
                     // merges, which is cheaper than a facts read.
@@ -188,14 +184,15 @@ fn cold_facts_ready(query: &UsageQuery) -> Option<ColdFacts> {
             continue;
         }
         let generation = cache.fact_generation(filter.as_str()).ok()??;
-        let observed = validate_partition(filter, Some(cache_path), None, &claude_sources)?;
+        let observed =
+            validate_partition(filter, Some(cache_path), None, roots.for_source(filter))?;
         if !observed.valid {
             if !ttl.is_zero() && query.source == Some(filter) {
                 populate_after_failed_validation(
                     filter,
                     cache_path,
                     observed.fingerprint,
-                    &claude_sources,
+                    roots.for_source(filter),
                 );
             }
             return None;
@@ -214,6 +211,7 @@ fn cold_facts_ready(query: &UsageQuery) -> Option<ColdFacts> {
         .flat_map(|source| source.warnings.iter().cloned())
         .collect();
     Some(ColdFacts {
+        roots,
         warnings,
         per_source,
     })
@@ -226,8 +224,7 @@ fn cold_facts_ready(query: &UsageQuery) -> Option<ColdFacts> {
 fn populate_snapshots_from_facts(
     source: Option<SourceFilter>,
     cache_path: &Path,
-    per_source: &[ColdSource],
-    claude_sources: &[PathBuf],
+    ready: &ColdFacts,
 ) {
     let Ok(_refresh) = USAGE_SCAN_LOCK.try_lock() else {
         return;
@@ -235,11 +232,14 @@ fn populate_snapshots_from_facts(
     let Ok(cache) = UsageCache::open(cache_path) else {
         return;
     };
-    for source in per_source {
+    // A glob may have gained a match since validation. Only label these facts
+    // with the roots that produced their fingerprint.
+    let roots = &ready.roots;
+    for source in &ready.per_source {
         let filter = &source.filter;
         if lock_partitions()
             .get(&(*filter, Some(cache_path.to_path_buf())))
-            .is_some_and(|entry| entry.matches_roots(*filter, claude_sources))
+            .is_some_and(|entry| entry.roots == roots.for_source(*filter))
         {
             continue;
         }
@@ -269,13 +269,13 @@ fn populate_snapshots_from_facts(
                 fact_generation: Some(source.generation.clone()),
                 assembly,
                 warnings: Arc::new(source.warnings.clone()),
-                claude_sources: claude_sources.to_vec(),
+                roots: roots.for_source(*filter).to_vec(),
             },
         );
     }
     if source.is_none() {
         // Index over the fresh assemblies; partition checks inside reuse them.
-        refresh_merged(&Some(cache_path.to_path_buf()), claude_sources);
+        refresh_merged(&Some(cache_path.to_path_buf()), roots);
     }
 }
 
@@ -343,12 +343,7 @@ fn try_cold_serve_report(query: &UsageQuery) -> Result<Option<UsageReport>> {
         .as_deref()
         .expect("cold serve needs a cache");
     if query.memo_ttl_ms != 0 {
-        populate_snapshots_from_facts(
-            query.source,
-            cache_path,
-            &ready.per_source,
-            &query.claude_roots(),
-        );
+        populate_snapshots_from_facts(query.source, cache_path, &ready);
         return Ok(None);
     }
     let Ok(report) = scan_usage_from_facts(query, cache_path, &ready.warnings) else {
@@ -634,12 +629,7 @@ mod tests {
         let cache_path = query.cache_path.as_deref().unwrap();
         {
             let _refresh = USAGE_SCAN_LOCK.lock().unwrap();
-            populate_snapshots_from_facts(
-                query.source,
-                cache_path,
-                &ready.per_source,
-                &query.claude_roots(),
-            );
+            populate_snapshots_from_facts(query.source, cache_path, &ready);
             assert!(!lock_partitions().contains_key(&key));
         }
         std::fs::write(&transcript, line(800)).unwrap();
@@ -653,12 +643,7 @@ mod tests {
             800,
         );
         assert!(!ready.generations_current(cache_path));
-        populate_snapshots_from_facts(
-            query.source,
-            cache_path,
-            &ready.per_source,
-            &query.claude_roots(),
-        );
+        populate_snapshots_from_facts(query.source, cache_path, &ready);
         assert!(!lock_partitions().contains_key(&key));
         assert_eq!(scan_usage(&query).unwrap().total_tokens, 800);
     }

@@ -128,7 +128,10 @@ pub(crate) fn watch_roots(options: &IngestOptions) -> Vec<PathBuf> {
         roots.extend(options.claude_sources.iter().cloned());
     }
     if options.include_codex {
-        roots.extend(crate::sources::codex::homes());
+        roots.extend(options.extra_paths.codex_homes());
+        roots.extend(crate::config::glob_watch_roots(
+            &options.extra_paths.codex_paths,
+        ));
     }
     if options.include_opencode {
         roots.extend(crate::sources::opencode::data_roots());
@@ -137,7 +140,10 @@ pub(crate) fn watch_roots(options: &IngestOptions) -> Vec<PathBuf> {
         roots.push(crate::sources::cursor::projects_root());
     }
     if options.include_pi {
-        roots.push(crate::sources::pi::sessions_root());
+        roots.extend(options.extra_paths.pi_sessions());
+        roots.extend(crate::config::glob_watch_roots(
+            &options.extra_paths.pi_paths,
+        ));
         roots.push(crate::sources::pi::agent_root());
     }
     if options.include_omp {
@@ -883,6 +889,7 @@ mod tests {
             include_muse: true,
             include_antigravity: true,
             antigravity_paths: None,
+            extra_paths: Default::default(),
             include_bob: true,
             include_zcode: true,
             include_kilocode: true,

@@ -84,7 +84,15 @@ pub fn default_claude_source() -> PathBuf {
 /// directories that hold a `projects` directory now; a literal entry is kept even while it
 /// is missing, like the defaults, so the watcher notices when it appears.
 fn expand_claude_paths(patterns: &[String], home: &Path) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+    expand_paths(Vec::new(), patterns, home, claude_projects_dir)
+}
+
+fn expand_paths(
+    mut roots: Vec<PathBuf>,
+    patterns: &[String],
+    home: &Path,
+    normalize: fn(PathBuf) -> PathBuf,
+) -> Vec<PathBuf> {
     for pattern in patterns
         .iter()
         .map(|pattern| pattern.trim())
@@ -95,11 +103,11 @@ fn expand_claude_paths(patterns: &[String], home: &Path) -> Vec<PathBuf> {
             roots.extend(
                 glob_directories(&path)
                     .into_iter()
-                    .map(claude_projects_dir)
+                    .map(normalize)
                     .filter(|root| root.is_dir()),
             );
         } else {
-            roots.push(claude_projects_dir(path));
+            roots.push(normalize(path));
         }
     }
     unique_roots(roots)
@@ -276,6 +284,50 @@ impl Default for IndexedToolContentLimits {
     }
 }
 
+/// Keep patterns until discovery so long-running services find new glob matches.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ExtraSessionPaths {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codex_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pi_paths: Vec<String>,
+}
+
+impl ExtraSessionPaths {
+    pub(crate) fn codex_homes(&self) -> Vec<PathBuf> {
+        expand_paths(
+            crate::sources::codex::homes(),
+            &self.codex_paths,
+            &crate::sources::common::home(),
+            std::convert::identity,
+        )
+    }
+
+    pub(crate) fn pi_sessions(&self) -> Vec<PathBuf> {
+        expand_paths(
+            vec![crate::sources::pi::sessions_root()],
+            &self.pi_paths,
+            &crate::sources::common::home(),
+            std::convert::identity,
+        )
+    }
+}
+
+fn watch_prefix(pattern: &Path) -> PathBuf {
+    pattern
+        .components()
+        .take_while(|part| !component_has_glob(&part.as_os_str().to_string_lossy()))
+        .collect()
+}
+
+pub(crate) fn glob_watch_roots(patterns: &[String]) -> impl Iterator<Item = PathBuf> + '_ {
+    let home = crate::sources::common::home();
+    patterns.iter().filter_map(move |pattern| {
+        let path = expand_home(pattern.trim(), &home);
+        path_has_glob(&path).then(|| watch_prefix(&path))
+    })
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AntigravityPath {
@@ -294,10 +346,7 @@ impl AntigravityPath {
     }
 
     pub(crate) fn watch_root(&self) -> PathBuf {
-        self.pattern()
-            .components()
-            .take_while(|part| !component_has_glob(&part.as_os_str().to_string_lossy()))
-            .collect()
+        watch_prefix(&self.pattern())
     }
 
     /// Match the same single-directory globs as discovery without requiring
@@ -453,6 +502,8 @@ pub struct UserConfig {
     /// and the defaults. Entries may start with `~/` and use one-level globs, such as
     /// `~/.claude-profiles/*`, which every full scan re-expands.
     pub claude_paths: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub extra_paths: ExtraSessionPaths,
     /// Profile directories or parents of named profiles, in preference order.
     pub antigravity_paths: Option<Vec<AntigravityPath>>,
     /// Multi-machine search and control defaults.
@@ -679,7 +730,22 @@ impl UserConfig {
             .iter()
             .flatten()
             .map(|p| ("antigravity_paths", &p.path));
-        for (key, pattern) in claude.chain(antigravity) {
+        let extra = [
+            ("codex_paths", &config.extra_paths.codex_paths),
+            ("pi_paths", &config.extra_paths.pi_paths),
+        ]
+        .into_iter()
+        .flat_map(|(key, paths)| paths.iter().map(move |p| (key, p)));
+        for (key, pattern) in claude.chain(antigravity).chain(extra) {
+            if key != "claude_paths"
+                && watch_prefix(Path::new(pattern.trim()))
+                    .as_os_str()
+                    .is_empty()
+            {
+                return Err(anyhow!(
+                    "{key} entry {pattern:?} needs a directory before any glob"
+                ));
+            }
             for component in Path::new(pattern.trim()).components() {
                 let text = component.as_os_str().to_string_lossy();
                 if text.contains("**") {
@@ -691,14 +757,6 @@ impl UserConfig {
                     globset::Glob::new(&text)
                         .map_err(|error| anyhow!("{key} entry {pattern:?}: {error}"))?;
                 }
-            }
-        }
-        for entry in config.antigravity_paths.iter().flatten() {
-            if entry.watch_root().as_os_str().is_empty() {
-                return Err(anyhow!(
-                    "antigravity_paths entry {:?} needs a directory before any glob",
-                    entry.path
-                ));
             }
         }
         Ok(config)
@@ -1240,6 +1298,55 @@ mod tests {
                 home.join(".claude-profiles/work/projects"),
             ]
         );
+    }
+
+    #[test]
+    fn extra_session_paths_round_trip_and_supplement_environment_roots() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::pin_source_roots(temp.path());
+        let paths = Paths::new(Some(temp.path().to_path_buf())).unwrap();
+        let config_file = paths.root.join("config.toml");
+        let home = temp.path().join("HOME");
+        fs::create_dir_all(home.join("archives/work/codex")).unwrap();
+        fs::create_dir_all(home.join("archives/work/pi")).unwrap();
+        fs::write(
+            &config_file,
+            r#"
+            codex_paths = ["~/archives/*/codex", "~/archives/work/codex"]
+            pi_paths = ["~/archives/*/pi", "~/archives/work/pi"]
+            claude_paths = ["~/claude"]
+        "#,
+        )
+        .unwrap();
+        let serialized = toml::to_string(&UserConfig::load(&paths).unwrap()).unwrap();
+        let config: UserConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(
+            config.extra_paths.codex_homes(),
+            [
+                temp.path().join("CODEX_HOME"),
+                home.join("archives/work/codex")
+            ]
+        );
+        assert_eq!(
+            config.extra_paths.pi_sessions(),
+            [
+                temp.path().join("PI_CODING_AGENT_SESSION_DIR"),
+                home.join("archives/work/pi")
+            ]
+        );
+        assert_eq!(config.claude_sources(), [home.join("claude/projects")]);
+        for key in ["codex_paths", "pi_paths"] {
+            for pattern in ["", "~/profiles/[", "~/profiles/**/store", "*/store"] {
+                fs::write(&config_file, format!("{key} = [{pattern:?}]")).unwrap();
+                assert!(
+                    UserConfig::load(&paths)
+                        .unwrap_err()
+                        .to_string()
+                        .contains(key)
+                );
+            }
+        }
     }
 
     #[test]

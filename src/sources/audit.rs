@@ -38,7 +38,7 @@ pub fn audit_installed_sources(
     );
     push(
         SourceKind::Codex,
-        super::codex::discover_rollouts(None)
+        super::codex::discover_rollouts(&config.extra_paths.codex_homes(), None)
             .into_iter()
             .map(|file| file.path)
             .collect(),
@@ -60,7 +60,7 @@ pub fn audit_installed_sources(
     );
     push(
         SourceKind::Pi,
-        super::pi::discover(None)
+        super::pi::discover(&config.extra_paths.pi_sessions(), None)
             .into_iter()
             .map(|file| file.path)
             .collect(),

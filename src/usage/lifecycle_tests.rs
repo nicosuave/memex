@@ -232,6 +232,41 @@ fn expire(query: &UsageQuery) {
 }
 
 #[test]
+fn extra_session_roots_invalidate_retained_and_disk_usage() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let _env = crate::test_support::pin_source_roots(temp.path());
+    let home = temp.path().join("HOME");
+    fs::create_dir_all(home.join("codex/archived_sessions")).unwrap();
+    fs::create_dir_all(home.join("pi")).unwrap();
+    fs::write(home.join("codex/archived_sessions/rollout.jsonl"), concat!(
+        r#"{"type":"session_meta","payload":{"id":"archived","cwd":"/tmp"}}"#, "\n",
+        r#"{"type":"event_msg","timestamp":"2026-07-03T01:02:05Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":5},"total_token_usage":{"input_tokens":10,"output_tokens":5}}}}"#, "\n"
+    )).unwrap();
+    fs::write(home.join("pi/session.jsonl"), concat!(
+        r#"{"type":"message","id":"a1","timestamp":"2026-07-03T01:02:05Z","message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6","usage":{"input":10,"output":4}}}"#, "\n"
+    )).unwrap();
+    for (source, total) in [
+        (Some(SourceFilter::Codex), 15),
+        (Some(SourceFilter::Pi), 14),
+        (None, 29),
+    ] {
+        let mut query = UsageQuery {
+            source,
+            memo_ttl_ms: 60_000,
+            cache_path: Some(temp.path().join(format!("{source:?}.sqlite3"))),
+            ..UsageQuery::default()
+        };
+        assert_eq!(scan_usage(&query).unwrap().total_tokens, 0);
+        query.extra_paths.codex_paths = vec!["~/codex".into()];
+        query.extra_paths.pi_paths = vec!["~/pi".into()];
+        assert_eq!(scan_usage(&query).unwrap().total_tokens, total);
+        query.extra_paths = Default::default();
+        assert_eq!(scan_usage(&query).unwrap().total_tokens, 0);
+    }
+}
+
+#[test]
 fn retaining_queries_distinguish_claude_roots_in_partitions_and_merged_views() {
     use super::snapshot::{USAGE_SCAN_LOCK, lock_merged};
 

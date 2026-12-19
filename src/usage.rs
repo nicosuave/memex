@@ -95,9 +95,49 @@ pub struct UsageQuery {
     /// Claude `projects` directories to scan, such as `UserConfig::claude_sources`; `None`
     /// reads the environment's (`default_claude_sources`).
     pub claude_sources: Option<Vec<PathBuf>>,
+    pub extra_paths: crate::config::ExtraSessionPaths,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UsageRoots {
+    claude: Vec<PathBuf>,
+    codex: Vec<PathBuf>,
+    pi: Vec<PathBuf>,
+}
+
+impl UsageRoots {
+    fn for_source(&self, source: SourceFilter) -> &[PathBuf] {
+        match source {
+            SourceFilter::Claude => &self.claude,
+            SourceFilter::Codex => &self.codex,
+            SourceFilter::Pi => &self.pi,
+            _ => &[],
+        }
+    }
 }
 
 impl UsageQuery {
+    fn roots(&self) -> UsageRoots {
+        let enabled = |source| self.source.is_none_or(|filter| filter == source);
+        UsageRoots {
+            claude: if enabled(SourceFilter::Claude) {
+                self.claude_roots()
+            } else {
+                Vec::new()
+            },
+            codex: if enabled(SourceFilter::Codex) {
+                self.extra_paths.codex_homes()
+            } else {
+                Vec::new()
+            },
+            pi: if enabled(SourceFilter::Pi) {
+                self.extra_paths.pi_sessions()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
     pub(crate) fn claude_roots(&self) -> Vec<PathBuf> {
         self.claude_sources
             .clone()

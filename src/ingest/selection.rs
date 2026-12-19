@@ -33,7 +33,7 @@ enum Shape {
     Jcode,
     Muse,
     Antigravity,
-    AntigravityWatch,
+    GlobParent,
     Bob,
     Zcode,
     Kiro,
@@ -72,15 +72,20 @@ fn roots(options: &IngestOptions) -> Vec<Root> {
         roots.push(Root::new(root.clone(), Shape::Claude));
     }
     if options.include_codex {
+        let homes = options.extra_paths.codex_homes();
         roots.extend(
-            sources::codex::rollout_roots()
+            sources::codex::rollout_roots(&homes)
                 .into_iter()
                 .map(|root| Root::new(root, Shape::Jsonl(SourceKind::Codex))),
         );
         roots.extend(
-            sources::codex::homes()
+            homes
                 .into_iter()
                 .map(|root| Root::new(root, Shape::CodexHome)),
+        );
+        roots.extend(
+            crate::config::glob_watch_roots(&options.extra_paths.codex_paths)
+                .map(|root| Root::new(root, Shape::GlobParent)),
         );
     }
     if options.include_opencode {
@@ -94,10 +99,17 @@ fn roots(options: &IngestOptions) -> Vec<Root> {
         roots.push(Root::new(sources::cursor::projects_root(), Shape::Cursor));
     }
     if options.include_pi {
-        roots.push(Root::new(
-            sources::pi::sessions_root(),
-            Shape::Jsonl(SourceKind::Pi),
-        ));
+        roots.extend(
+            options
+                .extra_paths
+                .pi_sessions()
+                .into_iter()
+                .map(|root| Root::new(root, Shape::Jsonl(SourceKind::Pi))),
+        );
+        roots.extend(
+            crate::config::glob_watch_roots(&options.extra_paths.pi_paths)
+                .map(|root| Root::new(root, Shape::GlobParent)),
+        );
         roots.push(Root::new(sources::pi::agent_root(), Shape::PiSettings));
     }
     if options.include_omp {
@@ -150,7 +162,7 @@ fn roots(options: &IngestOptions) -> Vec<Root> {
         // watch parent for the same tombstone check as any other deleted tree.
         for entry in options.antigravity_paths.iter().flatten() {
             if crate::config::path_has_glob(&entry.pattern()) {
-                roots.push(Root::new(entry.watch_root(), Shape::AntigravityWatch));
+                roots.push(Root::new(entry.watch_root(), Shape::GlobParent));
             }
         }
     }
@@ -322,7 +334,7 @@ fn classify(root: &Root, path: &Path) -> Match {
         }
         Shape::Antigravity => sources::antigravity::is_source_file_in_profile(&root.lexical, path)
             .then_some(SourceKind::Antigravity),
-        Shape::AntigravityWatch => None,
+        Shape::GlobParent => None,
     };
     source.map_or(Match::Ignore, Match::File)
 }
@@ -361,8 +373,10 @@ fn resolve(
         let mut known_unmatched = false;
         for root in roots {
             // A populated profile can arrive by a single rename of its parent.
-            if matches!(root.shape, Shape::Antigravity)
-                && (root.lexical.starts_with(hint) || root.canonical.starts_with(hint))
+            if matches!(
+                root.shape,
+                Shape::Antigravity | Shape::CodexHome | Shape::Jsonl(SourceKind::Pi)
+            ) && (root.lexical.starts_with(hint) || root.canonical.starts_with(hint))
                 && root.lexical.is_dir()
                 && !excluder.is_excluded(hint)
             {
@@ -462,7 +476,7 @@ fn resolve(
             let classification = classify(root, &path);
             let metadata = std::fs::symlink_metadata(&path);
             if matches!(classification, Match::Ignore) {
-                if matches!(root.shape, Shape::AntigravityWatch) && metadata.is_ok() {
+                if matches!(root.shape, Shape::GlobParent) && metadata.is_ok() {
                     continue;
                 }
                 // These broad watches only own a specific file (history or
@@ -569,7 +583,7 @@ pub(super) fn codex_session_ids(
         // The caller validates these same patterns before resolving a batch.
         return Ok(HashSet::new());
     };
-    let rollout_roots = sources::codex::rollout_roots()
+    let rollout_roots = sources::codex::rollout_roots(&options.extra_paths.codex_homes())
         .into_iter()
         .map(|root| Root::new(root, Shape::Jsonl(SourceKind::Codex)))
         .collect::<Vec<_>>();
@@ -630,6 +644,7 @@ mod tests {
             include_muse: false,
             include_antigravity: false,
             antigravity_paths: None,
+            extra_paths: Default::default(),
             include_bob: false,
             include_zcode: false,
             include_kilocode: false,
@@ -1198,16 +1213,19 @@ mod tests {
             panic!("regular source files should resolve directly")
         };
         let mut discovered = sources::claude::discover(&claude, false, None).unwrap();
-        discovered.extend(sources::codex::discover_rollouts(None));
+        discovered.extend(sources::codex::discover_rollouts(
+            &sources::codex::homes(),
+            None,
+        ));
         discovered.extend(
-            sources::codex::history_paths()
+            sources::codex::history_paths(&sources::codex::homes())
                 .into_iter()
                 .map(|path| SourceFile {
                     source: SourceKind::Codex,
                     path,
                 }),
         );
-        discovered.extend(sources::pi::discover(None));
+        discovered.extend(sources::pi::discover(&[sources::pi::sessions_root()], None));
         discovered.sort_by(|left, right| left.path.cmp(&right.path));
         assert_eq!(files, discovered);
         assert_eq!(databases, sources::opencode::discover_databases().unwrap());
@@ -1235,7 +1253,10 @@ mod tests {
         .unwrap() else {
             panic!("fallback Codex root should resolve directly")
         };
-        assert_eq!(files, sources::codex::discover_rollouts(None));
+        assert_eq!(
+            files,
+            sources::codex::discover_rollouts(&sources::codex::homes(), None)
+        );
         assert!(databases.is_empty());
     }
 

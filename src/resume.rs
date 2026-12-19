@@ -36,6 +36,11 @@ impl ResumeRoots {
     pub fn new(config: &UserConfig) -> Self {
         let claude = config.claude_sources();
         let mut stores = config.antigravity_state_roots();
+        // Even before a home has sessions, worktrees inside it are real workspaces.
+        for home in config.extra_paths.codex_homes() {
+            stores.extend([home.join("sessions"), home.join("archived_sessions")]);
+        }
+        stores.extend(config.extra_paths.pi_sessions());
         stores.extend_from_slice(&claude);
         Self { claude, stores }
     }
@@ -456,6 +461,12 @@ mod tests {
             ..Default::default()
         };
         let roots = ResumeRoots::new(&config);
+        let worktree = temp.path().join("CODEX_HOME/worktrees/test/repo");
+        std::fs::create_dir_all(&worktree).unwrap();
+        assert_eq!(
+            resume_cwd(worktree.to_str(), &brain_logs, &roots.stores),
+            worktree.to_str().unwrap()
+        );
         assert_eq!(
             resume_cwd(profile.to_str(), &brain_logs, &roots.stores),
             home

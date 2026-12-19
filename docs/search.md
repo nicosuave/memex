@@ -319,6 +319,8 @@ Legacy JSON storage does not index tool calls.
 
 The default scan indexes Pi sessions from `~/.pi/agent/sessions` and Oh My Pi sessions
 separately from `~/.omp/agent/sessions` plus named profile session directories.
+Use [`codex_paths` and `pi_paths`](configuration.md#extra-codex-and-pi-roots) for
+additional Codex homes and Pi session directories that persist across rebuilds.
 
 Plaintext reasoning is excluded by default because it is usually low-value search noise. Opt
 in with `memex index --include-reasoning`; reasoning records remain BM25-only. Encrypted and

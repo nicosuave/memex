@@ -161,10 +161,10 @@ Resolver output derives from the enabled-source flags in `IngestOptions`:
 | Source | Roots to watch | Notes |
 | ------ | -------------- | ----- |
 | Claude | `UserConfig::claude_sources()` (`claude_paths`, else `CLAUDE_CONFIG_DIR`, else `~/.claude/projects`, `~/.config/claude/projects`) + explicit `--claude-path` | Watch the `projects` dirs, not `$HOME`. |
-| Codex | `CODEX_HOME` (`~/.codex`): `sessions/`, rollout roots, history file parents | History files are single files — watch parent dir. |
+| Codex | `CODEX_HOME` (`~/.codex`) plus `codex_paths` | Watch each home for active and archived rollouts and history. Watch glob prefixes for new homes. |
 | OpenCode | `OPENCODE_DATA_DIR` / `~/.local/share/opencode`: storage root, message/parts roots, `opencode*.db` parents | Route WAL events to their main DB path: committed writes may change only the WAL. Ignore `-shm`/`-journal` noise. Cursor logic (`event_rowid`/`event_id` in `scan_database`) stays authoritative. |
 | Cursor | `~/.cursor/projects` | |
-| Pi | `PI_CODING_AGENT_DIR` / `~/.pi/agent/sessions` (+ configured session root) | Env-driven; also watch `config.toml` (see below) and re-resolve roots when it changes. |
+| Pi | Pi's selected sessions directory plus `pi_paths` | Watch the agent directory for settings changes and glob prefixes for new stores. |
 | OMP | `~/.omp/agent/sessions`, profiles root, `XDG_DATA_HOME` variant | |
 | OpenClaw | `~/.openclaw`, `~/.clawdbot` state dirs | |
 | Copilot | `COPILOT_HOME` / `~/.copilot` session root | |

@@ -205,6 +205,8 @@ max_indexed_tool_input_bytes = 65536  # 64 KiB default
 max_indexed_tool_output_bytes = 262144  # 256 KiB default
 exclude_paths = ["~/.claude/projects/*-client-*", "~/work/**"]  # never index matched transcripts
 claude_paths = ["~/.claude", "~/.claude-profiles/*"]  # Claude config dirs to read; globs allowed
+codex_paths = ["~/archives/*/codex"]  # additional Codex homes
+pi_paths = ["~/archives/*/pi/sessions"]  # additional Pi session directories
 index_service_mode = "interval"  # interval or continuous
 index_service_interval = 3600  # seconds (ignored when mode = "continuous")
 index_service_poll_interval = 30  # seconds
@@ -290,6 +292,26 @@ their unique events into one session, and token usage counts each shared respons
 resuming a tail-only copy preserves the history that exists only in the workflow copy.
 
 The skill definitions are bundled in `skills/`.
+
+### Extra Codex and Pi roots
+
+Add `codex_paths` and `pi_paths` at the top level of `config.toml` to keep
+archives or other accounts available to the daemon, token usage reports, and
+`memex index rebuild` even when your shell's environment is absent.
+
+- `codex_paths` adds homes to the comma-separated `CODEX_HOME` list or its
+  default, `~/.codex`. Each home can contain `sessions/`, `archived_sessions/`
+  and `history.jsonl`. If neither sessions directory exists, Memex looks for
+  rollouts directly under the supplied directory and its subdirectories.
+- `pi_paths` adds directories containing Pi session files to the directory
+  selected by `PI_CODING_AGENT_SESSION_DIR`, Pi's `sessionDir` setting, or the
+  `sessions/` directory under `PI_CODING_AGENT_DIR` (default `~/.pi/agent`).
+
+Use `~/` for your home. Each wildcard matches one directory level and `**`
+is unsupported. The daemon watches the directory before the first wildcard,
+so choose a narrow prefix. Directories listed more than once, including
+symlink aliases, are scanned once. These settings only choose what Memex
+reads. Keep the original files available for rebuilds.
 
 ### Antigravity profiles
 

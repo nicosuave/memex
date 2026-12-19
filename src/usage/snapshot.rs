@@ -40,13 +40,7 @@ pub(crate) struct PartitionEntry {
     pub(crate) fact_generation: Option<String>,
     pub(crate) assembly: Arc<UsageAssembly>,
     pub(crate) warnings: Arc<Vec<String>>,
-    pub(crate) claude_sources: Vec<PathBuf>,
-}
-
-impl PartitionEntry {
-    pub(crate) fn matches_roots(&self, filter: SourceFilter, claude_sources: &[PathBuf]) -> bool {
-        filter != SourceFilter::Claude || self.claude_sources == claude_sources
-    }
+    pub(crate) roots: Vec<PathBuf>,
 }
 
 /// Bounded per-source snapshot store. Alternating between filters reuses instead of
@@ -69,10 +63,10 @@ pub(crate) struct MergedSnapshot {
 pub(crate) struct MergedEntry {
     checked_at: Instant,
     snapshot: MergedSnapshot,
-    claude_sources: Vec<PathBuf>,
+    roots: super::UsageRoots,
 }
 
-/// Retained combined views share a merged order while their cache and Claude roots match.
+/// Retained combined views share a merged order while their cache and source roots match.
 pub(crate) static MERGED: Lazy<Mutex<HashMap<Option<PathBuf>, MergedEntry>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
@@ -110,17 +104,21 @@ pub(crate) fn ensure_snapshot(query: &UsageQuery) -> Result<Snapshot> {
         // One-shot queries never publish or evict another caller's snapshot.
         return Ok(oneshot_snapshot(query));
     }
-    let claude_sources = query.claude_roots();
+    let roots = query.roots();
     match query.source {
         Some(filter) => {
-            let (assembly, warnings) =
-                ensure_partition(filter, query.cache_path.clone(), ttl, &claude_sources);
+            let (assembly, warnings) = ensure_partition(
+                filter,
+                query.cache_path.clone(),
+                ttl,
+                roots.for_source(filter),
+            );
             Ok(Snapshot::Partition(assembly, warnings))
         }
         None => Ok(Snapshot::Merged(ensure_merged(
             query.cache_path.clone(),
             ttl,
-            &claude_sources,
+            &roots,
         ))),
     }
 }
@@ -136,14 +134,14 @@ pub(crate) fn oneshot_snapshot(query: &UsageQuery) -> Snapshot {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let assembly_start = Instant::now();
-    let claude_sources = query.claude_roots();
+    let roots = query.roots();
     let snapshot = match query.source {
         Some(filter) => {
             let (assembly, warnings) =
-                oneshot_partition(filter, query.cache_path.clone(), &claude_sources);
+                oneshot_partition(filter, query.cache_path.clone(), roots.for_source(filter));
             Snapshot::Partition(assembly, warnings)
         }
-        None => Snapshot::Merged(oneshot_merged(&query.cache_path, &claude_sources)),
+        None => Snapshot::Merged(oneshot_merged(&query.cache_path, &roots)),
     };
     let events = match &snapshot {
         Snapshot::Partition(assembly, _) => assembly.len(),
@@ -161,12 +159,12 @@ pub(crate) fn oneshot_snapshot(query: &UsageQuery) -> Snapshot {
 fn oneshot_partition(
     filter: SourceFilter,
     cache_path: Option<PathBuf>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> (Arc<UsageAssembly>, Arc<Vec<String>>) {
     let key = (filter, cache_path.clone());
     let previous = lock_partitions()
         .get(&key)
-        .filter(|entry| entry.matches_roots(filter, claude_sources))
+        .filter(|entry| entry.roots == roots)
         .map(|entry| {
             (
                 entry.fingerprint.clone(),
@@ -181,23 +179,23 @@ fn oneshot_partition(
             key.1.as_deref(),
             &fingerprint,
             generation.as_deref(),
-            claude_sources,
+            roots,
         )
     {
         return (assembly, warnings);
     }
-    let entry = rebuild_partition(filter, &cache_path, None, None, claude_sources);
+    let entry = rebuild_partition(filter, &cache_path, None, None, roots);
     (entry.assembly, entry.warnings)
 }
 
 /// Fresh merged view without retention: per-source reuse-or-rebuild plus a
 /// merged order, never published to the merged store.
-fn oneshot_merged(cache_path: &Option<PathBuf>, claude_sources: &[PathBuf]) -> MergedSnapshot {
+fn oneshot_merged(cache_path: &Option<PathBuf>, roots: &super::UsageRoots) -> MergedSnapshot {
     let mut parts = Vec::with_capacity(SCANNERS.len());
     let mut warnings = Vec::new();
     for (filter, _) in SCANNERS {
         let (assembly, partition_warnings) =
-            oneshot_partition(filter, cache_path.clone(), claude_sources);
+            oneshot_partition(filter, cache_path.clone(), roots.for_source(filter));
         warnings.extend(partition_warnings.iter().cloned());
         parts.push(assembly);
     }
@@ -214,7 +212,7 @@ pub(crate) fn ensure_partition(
     filter: SourceFilter,
     cache_path: Option<PathBuf>,
     ttl: Duration,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> (Arc<UsageAssembly>, Arc<Vec<String>>) {
     let key = (filter, cache_path);
     loop {
@@ -222,10 +220,7 @@ pub(crate) fn ensure_partition(
             let lock_start = Instant::now();
             let store = lock_partitions();
             usage_timing(lock_start, || "lock wait".to_string());
-            match store
-                .get(&key)
-                .filter(|entry| entry.matches_roots(filter, claude_sources))
-            {
+            match store.get(&key).filter(|entry| entry.roots == roots) {
                 Some(entry) if entry.checked_at.elapsed() < ttl => {
                     return (entry.assembly.clone(), entry.warnings.clone());
                 }
@@ -238,12 +233,12 @@ pub(crate) fn ensure_partition(
                 // Another thread may have refreshed between our check and acquiring
                 // the refresh lock; re-check before doing any I/O.
                 if let Some(entry) = lock_partitions().get(&key)
-                    && entry.matches_roots(filter, claude_sources)
+                    && entry.roots == roots
                     && entry.checked_at.elapsed() < ttl
                 {
                     return (entry.assembly.clone(), entry.warnings.clone());
                 }
-                return refresh_partition(&key, claude_sources);
+                return refresh_partition(&key, roots);
             }
             Err(_) => {
                 // A refresh is already running: serve the previous snapshot instead
@@ -263,14 +258,14 @@ pub(crate) fn ensure_partition(
 /// Revalidates or rebuilds one partition. Callers must hold `USAGE_SCAN_LOCK`.
 pub(crate) fn refresh_partition(
     key: &PartitionKey,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> (Arc<UsageAssembly>, Arc<Vec<String>>) {
     let (filter, cache_path) = (key.0, key.1.clone());
     let previous = {
         let store = lock_partitions();
         store
             .get(key)
-            .filter(|entry| entry.matches_roots(filter, claude_sources))
+            .filter(|entry| entry.roots == roots)
             .map(|entry| (entry.fingerprint.clone(), entry.fact_generation.clone()))
     };
     let check_start = Instant::now();
@@ -280,7 +275,7 @@ pub(crate) fn refresh_partition(
             cache_path.as_deref(),
             fingerprint,
             generation.as_deref(),
-            claude_sources,
+            roots,
         )
     });
     usage_timing(check_start, || {
@@ -302,7 +297,7 @@ pub(crate) fn refresh_partition(
     // Rebuild. The previous snapshot stays published while scanning, so
     // concurrent queries keep serving it; it is taken for buffer reuse only for
     // the compaction window below.
-    let entry = rebuild_partition(filter, &cache_path, Some(key), None, claude_sources);
+    let entry = rebuild_partition(filter, &cache_path, Some(key), None, roots);
     let result = (entry.assembly.clone(), entry.warnings.clone());
     let mut store = lock_partitions();
     if store.len() >= MAX_PARTITIONS {
@@ -318,7 +313,7 @@ pub(crate) fn populate_after_failed_validation(
     filter: SourceFilter,
     cache_path: &Path,
     fingerprint: FileFingerprint,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) {
     let Ok(_refresh) = USAGE_SCAN_LOCK.try_lock() else {
         return;
@@ -326,11 +321,11 @@ pub(crate) fn populate_after_failed_validation(
     let key = (filter, Some(cache_path.to_path_buf()));
     if lock_partitions()
         .get(&key)
-        .is_some_and(|entry| entry.matches_roots(filter, claude_sources))
+        .is_some_and(|entry| entry.roots == roots)
     {
         return;
     }
-    let entry = rebuild_partition(filter, &key.1, None, Some(fingerprint), claude_sources);
+    let entry = rebuild_partition(filter, &key.1, None, Some(fingerprint), roots);
     let mut store = lock_partitions();
     if store.len() >= MAX_PARTITIONS {
         evict_oldest(&mut store, &key, |entry| entry.checked_at);
@@ -347,7 +342,7 @@ fn rebuild_partition(
     cache_path: &Option<PathBuf>,
     previous_key: Option<&PartitionKey>,
     observed_fingerprint: Option<FileFingerprint>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> PartitionEntry {
     let mut warnings = Vec::new();
     let mut cache = match cache_path
@@ -370,15 +365,14 @@ fn rebuild_partition(
     });
     let (events, fingerprint) = match (cache.as_mut(), stored_warnings) {
         (Some(cache), Some(stored)) if !reconciles_cross_file(filter) => {
-            match refresh_partition_from_facts(filter, cache, stored, &mut warnings, claude_sources)
-            {
+            match refresh_partition_from_facts(filter, cache, stored, &mut warnings, roots) {
                 Ok(done) => done,
                 Err(_) => legacy_refresh_partition(
                     filter,
                     Some(cache),
                     &mut warnings,
                     observed_fingerprint,
-                    claude_sources,
+                    roots,
                 ),
             }
         }
@@ -386,13 +380,9 @@ fn rebuild_partition(
         // sources need raw reconciliation to recover deleted/weakened winners;
         // skip rediscovery merely to reject their facts path. Cursor also needs
         // current transcript-derived project attribution on unchanged DB rows.
-        (cache, _) => legacy_refresh_partition(
-            filter,
-            cache,
-            &mut warnings,
-            observed_fingerprint,
-            claude_sources,
-        ),
+        (cache, _) => {
+            legacy_refresh_partition(filter, cache, &mut warnings, observed_fingerprint, roots)
+        }
     };
     let fact_generation = cache
         .as_ref()
@@ -414,7 +404,7 @@ fn rebuild_partition(
         warnings: Arc::new(warnings),
         fingerprint,
         fact_generation,
-        claude_sources: claude_sources.to_vec(),
+        roots: roots.to_vec(),
     }
 }
 
@@ -428,7 +418,7 @@ pub(crate) fn legacy_refresh_partition(
     mut cache: Option<&mut UsageCache>,
     warnings: &mut Vec<String>,
     observed_fingerprint: Option<FileFingerprint>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> (Vec<UsageEvent>, FileFingerprint) {
     let scanner = SCANNERS
         .iter()
@@ -436,15 +426,8 @@ pub(crate) fn legacy_refresh_partition(
         .expect("scanner for every source filter");
     // Stamp the inputs before scanning. A source that changes during the scan
     // must not get a checkpoint describing bytes the assembly never read.
-    let fingerprint =
-        observed_fingerprint.unwrap_or_else(|| discovery_fingerprint(filter, claude_sources));
-    let mut events = run_partition_scanner(
-        filter,
-        scanner,
-        warnings,
-        cache.as_deref_mut(),
-        claude_sources,
-    );
+    let fingerprint = observed_fingerprint.unwrap_or_else(|| discovery_fingerprint(filter, roots));
+    let mut events = run_partition_scanner(filter, scanner, warnings, cache.as_deref_mut(), roots);
     publish_scan_progress(None);
     let sort_start = Instant::now();
     sort_usage_events(&mut events);
@@ -459,7 +442,7 @@ pub(crate) fn legacy_refresh_partition(
         if let Err(error) = written {
             warnings.push(format!("{} facts write failed: {error:#}", filter.as_str()));
             let _ = cache.invalidate_facts(filter.as_str());
-        } else if fingerprint != discovery_fingerprint(filter, claude_sources) {
+        } else if fingerprint != discovery_fingerprint(filter, roots) {
             let _ = cache.invalidate_facts(filter.as_str());
         }
         usage_timing(facts_start, || {
@@ -494,11 +477,11 @@ pub(crate) fn refresh_partition_from_facts(
     cache: &mut UsageCache,
     stored_warnings: Vec<String>,
     warnings: &mut Vec<String>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Result<(Vec<UsageEvent>, FileFingerprint)> {
     let name = filter.as_str();
     let spec = source_spec(filter);
-    let files = source_files(filter, claude_sources);
+    let files = source_files(filter, roots);
     let parents = (filter == SourceFilter::Codex)
         .then(|| crate::sources::codex::UsageParentIndex::new(&files));
     let now_ms = epoch_ms_now();
@@ -667,15 +650,12 @@ pub(crate) fn refresh_partition_from_facts(
 pub(crate) fn ensure_merged(
     cache_path: Option<PathBuf>,
     ttl: Duration,
-    claude_sources: &[PathBuf],
+    roots: &super::UsageRoots,
 ) -> MergedSnapshot {
     loop {
         let stale = {
             let store = lock_merged();
-            match store
-                .get(&cache_path)
-                .filter(|entry| entry.claude_sources == claude_sources)
-            {
+            match store.get(&cache_path).filter(|entry| &entry.roots == roots) {
                 Some(entry) if entry.checked_at.elapsed() < ttl => {
                     return clone_merged(&entry.snapshot);
                 }
@@ -686,12 +666,12 @@ pub(crate) fn ensure_merged(
         match USAGE_SCAN_LOCK.try_lock() {
             Ok(_refresh) => {
                 if let Some(entry) = lock_merged().get(&cache_path)
-                    && entry.claude_sources == claude_sources
+                    && &entry.roots == roots
                     && entry.checked_at.elapsed() < ttl
                 {
                     return clone_merged(&entry.snapshot);
                 }
-                return refresh_merged(&cache_path, claude_sources);
+                return refresh_merged(&cache_path, roots);
             }
             Err(_) => {
                 if let Some(stale) = stale {
@@ -718,20 +698,20 @@ pub(crate) fn clone_merged(snapshot: &MergedSnapshot) -> MergedSnapshot {
 /// instead of their own try-lock, so this never deadlocks.
 pub(crate) fn refresh_merged(
     cache_path: &Option<PathBuf>,
-    claude_sources: &[PathBuf],
+    roots: &super::UsageRoots,
 ) -> MergedSnapshot {
     let mut parts = Vec::with_capacity(SCANNERS.len());
     let mut warnings = Vec::new();
     for (filter, _) in SCANNERS {
         let (assembly, partition_warnings) =
-            refresh_partition(&(filter, cache_path.clone()), claude_sources);
+            refresh_partition(&(filter, cache_path.clone()), roots.for_source(filter));
         warnings.extend(partition_warnings.iter().cloned());
         parts.push(assembly);
     }
     let current: Vec<Arc<UsageAssembly>> = parts;
     let mut store = lock_merged();
     if let Some(entry) = store.get_mut(cache_path)
-        && entry.claude_sources == claude_sources
+        && &entry.roots == roots
         && entry.snapshot.parts.len() == current.len()
         && entry
             .snapshot
@@ -757,7 +737,7 @@ pub(crate) fn refresh_merged(
         MergedEntry {
             checked_at: Instant::now(),
             snapshot: clone_merged(&snapshot),
-            claude_sources: claude_sources.to_vec(),
+            roots: roots.clone(),
         },
     );
     snapshot
@@ -802,18 +782,18 @@ pub(crate) fn check_partition_valid(
     filter: SourceFilter,
     cache_path: Option<&Path>,
     previous_fingerprint: Option<&[(String, u64, i64)]>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> bool {
-    valid_partition_fingerprint(filter, cache_path, previous_fingerprint, claude_sources).is_some()
+    valid_partition_fingerprint(filter, cache_path, previous_fingerprint, roots).is_some()
 }
 
 pub(crate) fn valid_partition_fingerprint(
     filter: SourceFilter,
     cache_path: Option<&Path>,
     previous_fingerprint: Option<&[(String, u64, i64)]>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Option<FileFingerprint> {
-    let observed = validate_partition(filter, cache_path, previous_fingerprint, claude_sources)?;
+    let observed = validate_partition(filter, cache_path, previous_fingerprint, roots)?;
     observed.valid.then_some(observed.fingerprint)
 }
 
@@ -827,9 +807,9 @@ pub(crate) fn validate_partition(
     filter: SourceFilter,
     cache_path: Option<&Path>,
     previous_fingerprint: Option<&[(String, u64, i64)]>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> Option<PartitionValidation> {
-    let files = source_files(filter, claude_sources);
+    let files = source_files(filter, roots);
     let mut fingerprint = Vec::with_capacity(files.len());
     let mut observed_metadata = Vec::with_capacity(files.len());
     for path in &files {
@@ -927,9 +907,9 @@ fn check_snapshot_valid(
     cache_path: Option<&Path>,
     fingerprint: &FileFingerprint,
     generation: Option<&str>,
-    claude_sources: &[PathBuf],
+    roots: &[PathBuf],
 ) -> bool {
-    if !check_partition_valid(filter, cache_path, Some(fingerprint), claude_sources) {
+    if !check_partition_valid(filter, cache_path, Some(fingerprint), roots) {
         return false;
     }
     let Some(path) = cache_path else {
@@ -959,13 +939,10 @@ fn append_source_context(filter: SourceFilter, fingerprint: &mut FileFingerprint
 }
 
 /// Current discovery fingerprint for one source, sorted by path.
-pub(crate) fn discovery_fingerprint(
-    filter: SourceFilter,
-    claude_sources: &[PathBuf],
-) -> FileFingerprint {
+pub(crate) fn discovery_fingerprint(filter: SourceFilter, roots: &[PathBuf]) -> FileFingerprint {
     let start = Instant::now();
     let mut fingerprint = Vec::new();
-    for path in source_files(filter, claude_sources) {
+    for path in source_files(filter, roots) {
         if let Ok(metadata) = usage_file_metadata(&path) {
             fingerprint.push((path.to_string_lossy().to_string(), metadata.0, metadata.1));
         }
