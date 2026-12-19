@@ -705,7 +705,7 @@ pub(super) fn parse_openclaw_file(
     progress: &Arc<Progress>,
 ) -> Result<()> {
     let source_path = task.path.to_string_lossy().to_string();
-    let parsed = crate::sources::openclaw::parse_index_records(
+    let mut parsed = crate::sources::openclaw::parse_index_records(
         &task.path,
         crate::sources::IndexParseState {
             offset: task.offset,
@@ -720,6 +720,11 @@ pub(super) fn parse_openclaw_file(
             tx_record.send(record)
         },
     )?;
+    // A window is replayed as a unit. Its physical event bytes can differ
+    // from the JSONL projection (rewritten headers, whitespace, newlines).
+    if crate::sources::openclaw::split_virtual_path(&task.path).is_some() {
+        parsed.offset = task.size;
+    }
     finish_source_parse(
         task,
         tx_update,

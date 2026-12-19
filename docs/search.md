@@ -205,7 +205,17 @@ sets them permanently. Claude Code workflow runs store each agent transcript twi
 session, and token usage reconciles shared responses across both copies.
 Index sources are `claude`, `codex`,
 `cursor`, `opencode`, `pi`, `omp`, `openclaw`, `copilot`, `grok`, `hermes`, `jcode`,
-`muse`, `antigravity`, `bob`, `zcode`, `kilocode`, `kimi`, and `goose`.
+`muse`, `antigravity`, `bob`, `zcode`, `kilocode`, `kimi`, `kiro`, and `goose`.
+OpenClaw reads session windows from each agent's `agent/openclaw-agent.sqlite`
+under `~/.openclaw/agents/`. Memex uses the active branch when the database
+has a current branch index. It can read compressed events and cold archives
+stored in SQLite or under `sessions/cold/`. A migrated, deleted or reset
+session takes precedence over a leftover `sessions/<id>.jsonl` for that agent.
+Unrelated legacy JSONL sessions remain searchable.
+Kiro CLI reads V3 `<workspace>/<session>/messages.jsonl` and V2
+`cli/<id>.jsonl` under `~/.kiro/sessions`. Keep the matching V2 `.json`
+file for working directory and usage data. The retired classic SQLite
+format is unsupported.
 Hermes transcripts and usage are read from `state.db` under `~/.hermes` and its
 named profiles; `HERMES_PROFILE_ROOTS` (comma-separated paths) selects alternate
 stores. Plaintext reasoning is indexed only with `--include-reasoning`.
@@ -482,7 +492,7 @@ envelope. Its identifiers remain searchable through the `event_id` field.
   `--role user,assistant` matches either role
 - `--tool <tool_name>`
 - `--session <session_id>`
-- `--source claude|codex|cursor|opencode|pi|omp|openclaw|copilot|grok|hermes|jcode|muse|antigravity|bob|zcode|kilocode|kimi|goose`
+- `--source claude|codex|cursor|opencode|pi|omp|openclaw|copilot|grok|hermes|jcode|muse|antigravity|bob|zcode|kilocode|kimi|kiro|goose`
 - `--since <iso|unix>` / `--until <iso|unix>`
 - `--limit <n>`
 - `--min-score <float>`

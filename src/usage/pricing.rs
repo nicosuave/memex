@@ -346,18 +346,21 @@ pub(crate) fn accumulate_usage_event(
 ) {
     let total = event.tokens.additive_total();
     report.events += 1;
+    let row = by_source
+        .entry(event.source)
+        .or_insert_with(|| UsageSummary {
+            source: event.source.to_string(),
+            ..UsageSummary::default()
+        });
+    row.events += 1;
+    // Kiro V2 can report both metered credits and token counts for a turn.
+    if let Some(credits) = event.credits {
+        *report.credits.get_or_insert(0.0) += credits;
+        *row.credits.get_or_insert(0.0) += credits;
+    }
     if !event.token_usage_available {
         report.unavailable_token_events += 1;
-        report.credits = Some(report.credits.unwrap_or(0.0) + event.credits.unwrap_or(0.0));
-        let row = by_source
-            .entry(event.source)
-            .or_insert_with(|| UsageSummary {
-                source: event.source.to_string(),
-                ..UsageSummary::default()
-            });
-        row.events += 1;
         row.unavailable_token_events += 1;
-        row.credits = Some(row.credits.unwrap_or(0.0) + event.credits.unwrap_or(0.0));
         return;
     }
     report.total_tokens = report.total_tokens.saturating_add(total);
@@ -370,13 +373,6 @@ pub(crate) fn accumulate_usage_event(
     } else {
         report.unpriced_events += 1;
     }
-    let row = by_source
-        .entry(event.source)
-        .or_insert_with(|| UsageSummary {
-            source: event.source.to_string(),
-            ..UsageSummary::default()
-        });
-    row.events += 1;
     row.uncached_input = row
         .uncached_input
         .saturating_add(event.tokens.uncached_input);

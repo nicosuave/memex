@@ -202,6 +202,56 @@ fn write(path: &Path, contents: &str) {
 }
 
 #[test]
+fn kiro_flat_sessions_refresh_metadata_and_both_usage_units() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    write(
+        &home.join(".memex/config.toml"),
+        "token_usage = true\nauto_index_on_search = false\nkiro_paths = ['~/archives/*/kiro']",
+    );
+    let path = home.join("archives/work/kiro/cli/flat.jsonl");
+    write(
+        &path,
+        r#"{"version":"v1","kind":"Prompt","data":{"message_id":"p","meta":{"timestamp":1780665936},"content":[{"kind":"text","data":"kiroflatprobe"}]}}"#,
+    );
+    let audit: Value =
+        serde_json::from_str(&run(home, &["source-audit", "--source", "kiro"])).unwrap();
+    assert_eq!(audit[0]["semantic_types"]["Prompt"], 1);
+    for (session, tokens, credits) in [("original", 7, 0.25), ("revised", 12, 0.75)] {
+        let sidecar = serde_json::json!({
+            "session_id":session, "cwd":"/workspace/project",
+            "session_state":{"conversation_metadata":{"user_turn_metadatas":[{
+                "message_ids":["p"], "end_timestamp":"2026-06-05T11:00:00Z",
+                "input_token_count":tokens, "metering_usage":[{"unit":"credits","value":credits}]
+            }]}}
+        });
+        write(&path.with_extension("json"), &sidecar.to_string());
+        run(home, &["index", "--only-source", "kiro", "--no-embeddings"]);
+        let hit: Value = serde_json::from_str(&run(
+            home,
+            &[
+                "search",
+                "kiroflatprobe",
+                "--machine",
+                "local",
+                "--format",
+                "jsonl",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(hit["session_id"], session);
+        let report: Value = serde_json::from_str(&run(
+            home,
+            &["usage", "--source", "kiro", "--events", "--format", "json"],
+        ))
+        .unwrap();
+        assert_eq!(report["total_tokens"], tokens, "{report}");
+        assert_eq!(report["credits"], credits);
+        assert_eq!(report["by_source"][0]["credits"], credits);
+    }
+}
+
+#[test]
 fn configured_transcript_archives_survive_rebuild_without_provider_environment() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();

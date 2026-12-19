@@ -492,9 +492,7 @@ pub(crate) fn parse_source_file(
         }
         SourceFilter::Pi => crate::sources::pi::parse_usage_file(path).map(FileParse::cacheable),
         SourceFilter::Omp => crate::sources::omp::parse_usage_file(path).map(FileParse::cacheable),
-        SourceFilter::OpenClaw => {
-            crate::sources::openclaw::parse_usage_file(path).map(FileParse::cacheable)
-        }
+        SourceFilter::OpenClaw => crate::sources::openclaw::parse_usage_file(path),
         SourceFilter::Cursor => {
             crate::sources::cursor::parse_usage_database(path).map(FileParse::cacheable)
         }
@@ -531,14 +529,19 @@ pub(crate) fn parse_missing_usage_files(
     let outcomes = missing
         .par_iter()
         .map(|(index, path, metadata)| {
-            let outcome = parse(path).map(|parsed| ParsedUsageFile {
-                index: *index,
-                path: path.clone(),
-                size: metadata.0,
-                mtime_ns: metadata.1,
-                events: parsed.events,
-                cacheable: parsed.cacheable,
-                deps: parsed.deps,
+            let outcome = parse(path).map(|parsed| {
+                (
+                    ParsedUsageFile {
+                        index: *index,
+                        path: path.clone(),
+                        size: metadata.0,
+                        mtime_ns: metadata.1,
+                        events: parsed.events,
+                        cacheable: parsed.cacheable && parsed.skipped_sessions == 0,
+                        deps: parsed.deps,
+                    },
+                    parsed.skipped_sessions,
+                )
             });
             bump_scan_progress();
             outcome
@@ -547,7 +550,15 @@ pub(crate) fn parse_missing_usage_files(
     let mut parsed = Vec::with_capacity(outcomes.len());
     for ((_, path, _), outcome) in missing.iter().zip(outcomes) {
         match outcome {
-            Ok(file) => parsed.push(file),
+            Ok((file, skipped)) => {
+                if skipped > 0 {
+                    warnings.push(format!(
+                        "{source} usage incomplete ({}). Skipped {skipped} unreadable session(s).",
+                        path.display()
+                    ));
+                }
+                parsed.push(file);
+            }
             Err(error) => warnings.push(format!(
                 "{source} usage file skipped ({}): {error:#}",
                 path.display()
@@ -642,7 +653,7 @@ pub(crate) fn scan_openclaw(
         cache,
         warnings,
         out,
-        |path| crate::sources::openclaw::parse_usage_file(path).map(FileParse::cacheable),
+        crate::sources::openclaw::parse_usage_file,
     );
     Ok(())
 }
@@ -965,9 +976,11 @@ fn scan_kiro(
         out,
         crate::sources::kiro::parse_usage_file,
     );
-    // Only a report that actually holds Kiro credits is missing token data.
     if !out.is_empty() {
-        warnings.push("Kiro reports credits; token usage and dollar costs are unavailable.".into());
+        warnings.push(
+            "Kiro reports credits. Token counts may be missing. Kiro does not report dollar costs."
+                .into(),
+        );
     }
     Ok(())
 }

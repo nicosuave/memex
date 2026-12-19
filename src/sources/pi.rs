@@ -382,11 +382,68 @@ pub(crate) fn parse_index_records_for(
     source: SourceKind,
     include_reasoning: bool,
     next_doc_id: &AtomicU64,
-    mut emit: impl FnMut(Record) -> Result<()>,
+    emit: impl FnMut(Record) -> Result<()>,
 ) -> Result<IndexParseOutput> {
     let file = File::open(path)?;
     let mmap = super::common::map_sequential(&file)?;
-    let mut start = super::jsonl::resume_offset(&mmap, state.offset, |line| {
+    parse_transcript(
+        Transcript {
+            path,
+            bytes: &mmap,
+            file_backed: true,
+        },
+        state,
+        source,
+        include_reasoning,
+        next_doc_id,
+        emit,
+    )
+}
+
+/// A database projection has a virtual source path. Its parentSession fields
+/// and neighboring files cannot identify a parent on the local filesystem.
+pub(crate) fn parse_index_bytes_for(
+    path: &Path,
+    bytes: &[u8],
+    state: IndexParseState,
+    source: SourceKind,
+    include_reasoning: bool,
+    next_doc_id: &AtomicU64,
+    emit: impl FnMut(Record) -> Result<()>,
+) -> Result<IndexParseOutput> {
+    parse_transcript(
+        Transcript {
+            path,
+            bytes,
+            file_backed: false,
+        },
+        state,
+        source,
+        include_reasoning,
+        next_doc_id,
+        emit,
+    )
+}
+
+struct Transcript<'a> {
+    path: &'a Path,
+    bytes: &'a [u8],
+    file_backed: bool,
+}
+
+fn parse_transcript(
+    Transcript {
+        path,
+        bytes,
+        file_backed,
+    }: Transcript<'_>,
+    state: IndexParseState,
+    source: SourceKind,
+    include_reasoning: bool,
+    next_doc_id: &AtomicU64,
+    mut emit: impl FnMut(Record) -> Result<()>,
+) -> Result<IndexParseOutput> {
+    let mut start = super::jsonl::resume_offset(bytes, state.offset, |line| {
         simd_json::to_borrowed_value(&mut line.to_vec()).is_ok()
     });
     let mut turn_id = state.turn_id;
@@ -401,14 +458,19 @@ pub(crate) fn parse_index_records_for(
     let mut buf = Vec::new();
     // The header names the session this one descends from; omp writes a title line first.
     let mut lineage = None;
-    for line in mmap.split(|byte| *byte == b'\n').take(4) {
+    let mut session_cwd = None;
+    for line in bytes.split(|byte| *byte == b'\n').take(4) {
         buf.clear();
         buf.extend_from_slice(line);
         if let Ok(value) = simd_json::to_borrowed_value(&mut buf)
             && let Some(obj) = value.as_object()
             && obj.get("type").and_then(|v| v.as_str()) == Some("session")
         {
-            lineage = session_lineage(path, obj);
+            if file_backed {
+                lineage = session_lineage(path, obj);
+            } else {
+                session_cwd = optional_string(obj, "cwd").filter(|cwd| !cwd.is_empty());
+            }
             if start > 0 {
                 if let Some(timestamp) = obj
                     .get("timestamp")
@@ -427,7 +489,7 @@ pub(crate) fn parse_index_records_for(
     let inherited_end = lineage
         .as_ref()
         .filter(|lineage| lineage.kind == "fork")
-        .map_or(0, |lineage| inherited_prefix_end(&mmap, &lineage.file));
+        .map_or(0, |lineage| inherited_prefix_end(bytes, &lineage.file));
     let links_for = |obj: &simd_json::borrowed::Object<'_>, conversation_kind: &str| {
         let mut links = base_links(
             obj,
@@ -439,9 +501,9 @@ pub(crate) fn parse_index_records_for(
         links.parent_session_id = lineage.as_ref().map(|lineage| lineage.id.clone());
         links
     };
-    while start < mmap.len() {
+    while start < bytes.len() {
         let line_start = start;
-        let slice = &mmap[start..];
+        let slice = &bytes[start..];
         let rel = memchr(b'\n', slice).unwrap_or(slice.len());
         let line = &slice[..rel];
         start += rel + usize::from(rel < slice.len());
@@ -930,7 +992,7 @@ pub(crate) fn parse_index_records_for(
         pending_tool_calls,
         session_id: Some(session_id),
         diagnostics,
-        session_cwd: None,
+        session_cwd,
     })
 }
 
@@ -945,6 +1007,15 @@ pub(crate) fn parse_usage_file_for(
 ) -> Result<Vec<UsageEvent>> {
     let file = File::open(path)?;
     let mmap = super::common::map_sequential(&file)?;
+    parse_usage_bytes_for(path, &mmap, source, excluded_models)
+}
+
+pub(crate) fn parse_usage_bytes_for(
+    path: &Path,
+    bytes: &[u8],
+    source: &'static str,
+    excluded_models: &[&str],
+) -> Result<Vec<UsageEvent>> {
     let source_path: Arc<str> = Arc::from(path.to_string_lossy());
     let mut session = session_id_from_path(path);
     let mut project = project_from_path(path);
@@ -955,8 +1026,8 @@ pub(crate) fn parse_usage_file_for(
     let mut index = 0u64;
     let mut buffer = Vec::new();
     let mut events = Vec::new();
-    while start < mmap.len() {
-        let slice = &mmap[start..];
+    while start < bytes.len() {
+        let slice = &bytes[start..];
         let relative = memchr(b'\n', slice).unwrap_or(slice.len());
         let line = &slice[..relative];
         start += relative + usize::from(relative < slice.len());
@@ -1125,6 +1196,78 @@ fn timestamp_millis(value: &BorrowedValue<'_>) -> u64 {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn openclaw_bytes_match_file_records_and_usage_without_a_source_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("openclaw.jsonl");
+        let bytes = include_bytes!("../../fixtures/trajectory_parity/openclaw.jsonl");
+        fs::write(&path, bytes).unwrap();
+        let mut records = Vec::new();
+        parse_index_records_for(
+            &path,
+            IndexParseState::default(),
+            SourceKind::OpenClaw,
+            false,
+            &AtomicU64::new(1),
+            |record| {
+                records.push(record);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let usage = parse_usage_file_for(&path, "openclaw", &["delivery-mirror"]).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let mut projected = Vec::new();
+        let parsed = parse_index_bytes_for(
+            &path,
+            bytes,
+            IndexParseState::default(),
+            SourceKind::OpenClaw,
+            false,
+            &AtomicU64::new(1),
+            |record| {
+                projected.push(record);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(parsed.session_cwd.as_deref(), Some("/workspace/openclaw"));
+        assert_eq!(parsed.session_id.as_deref(), Some("openclaw-session"));
+        assert_eq!(serde_json::json!(projected), serde_json::json!(records));
+        let events = parse_usage_bytes_for(&path, bytes, "openclaw", &["delivery-mirror"]).unwrap();
+        assert_eq!(serde_json::json!(events), serde_json::json!(usage));
+        assert_eq!(events[0].tokens.total(), 5);
+        assert_eq!(events[0].model, None);
+    }
+
+    #[test]
+    fn database_parent_reference_cannot_suppress_a_matching_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let message =
+            r#"{"type":"message","id":"a","message":{"role":"user","content":"keep me"}}"#;
+        fs::write(temp.path().join("parent.jsonl"), message).unwrap();
+        let bytes = format!(
+            "{{\"type\":\"session\",\"id\":\"s\",\"parentSession\":\"parent.jsonl\"}}\n{message}\n"
+        );
+        let mut records = Vec::new();
+        parse_index_bytes_for(
+            &temp.path().join("virtual"),
+            bytes.as_bytes(),
+            IndexParseState::default(),
+            SourceKind::OpenClaw,
+            false,
+            &AtomicU64::new(1),
+            |record| {
+                records.push(record);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(roles_and_texts(&records), [("user", "keep me")]);
+        assert_eq!(records[0].links.parent_session_id, None);
+    }
 
     #[test]
     fn parity_fixture_supports_aliases_errors_numeric_timestamps_and_opt_in_reasoning() {

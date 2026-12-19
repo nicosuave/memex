@@ -2023,6 +2023,9 @@ fn resolve_session_cwd_from_parts(
     {
         return Some(cwd.to_string_lossy().to_string());
     }
+    if source == SourceKind::OpenClaw {
+        return crate::sources::session_cwd(source, Path::new(source_path), session_id);
+    }
     if source == SourceKind::Goose
         && let Some(cwd) = crate::sources::goose::session_cwd(Path::new(source_path), session_id)
     {

@@ -2128,6 +2128,7 @@ pub(crate) fn parse_usage_file(
     }
     Ok(UsageParseOutput {
         events,
+        skipped_sessions: 0,
         cacheable: parent.is_none() || fork_resolved,
         deps: parent_deps,
     })

@@ -222,8 +222,35 @@ fn classify(root: &Root, path: &Path) -> Match {
             };
         }
         Shape::OpenClaw => {
-            (parts.len() == 4 && parts[0] == "agents" && parts[2] == "sessions" && jsonl)
-                .then_some(SourceKind::OpenClaw)
+            if parts.len() == 5
+                && parts[0] == "agents"
+                && parts[2] == "sessions"
+                && parts[3] == "cold"
+                && name.ends_with(".jsonl.zst")
+            {
+                return Match::Resync;
+            }
+            if parts.len() != 4 || parts[0] != "agents" {
+                return Match::Ignore;
+            }
+            // The transcript adapter expands a store hint to its sibling
+            // JSONL directory, keeping WAL commits local to the agent.
+            if parts[2] == "agent" && name == "openclaw-agent.sqlite" {
+                return Match::File(SourceKind::OpenClaw);
+            }
+            if parts[2] == "sessions" && jsonl {
+                let database = root
+                    .lexical
+                    .join("agents")
+                    .join(parts[1])
+                    .join("agent/openclaw-agent.sqlite");
+                if database.is_file() {
+                    return Match::Resync;
+                }
+                Some(SourceKind::OpenClaw)
+            } else {
+                None
+            }
         }
         Shape::Copilot => {
             if name == "workspace.yaml" {
@@ -244,7 +271,9 @@ fn classify(root: &Root, path: &Path) -> Match {
             (name.starts_with("session_") && name.ends_with(".json")).then_some(SourceKind::Jcode)
         }
         Shape::Muse => (name == "session.jsonl").then_some(SourceKind::Muse),
-        Shape::Kiro => (parts.len() == 3 && name == "messages.jsonl").then_some(SourceKind::Kiro),
+        Shape::Kiro => ((parts.len() == 3 && name == "messages.jsonl")
+            || (parts.len() == 2 && parts[0] == "cli" && jsonl && name != "messages.jsonl"))
+            .then_some(SourceKind::Kiro),
         Shape::Kimi => {
             // `<workspace>/<session>/agents/<agent>/wire.jsonl`; task output
             // spools nest deeper under the agent directory.
@@ -349,6 +378,15 @@ fn resolve(
                 continue;
             };
             if matches!(root.shape, Shape::Kiro)
+                && path.parent().is_some_and(|p| p == root.lexical.join("cli"))
+                && path.extension().is_some_and(|ext| ext == "json")
+            {
+                path.set_extension("jsonl");
+                if !path.exists() && !state.contains_file(path.to_string_lossy().as_ref())? {
+                    continue;
+                }
+            }
+            if matches!(root.shape, Shape::Kiro)
                 && path
                     .strip_prefix(&root.lexical)
                     .is_ok_and(|p| p.components().count() == 3)
@@ -374,6 +412,9 @@ fn resolve(
             // SQLite commits may touch only a sidecar; route the hint to the database
             // so classification and the stat below see the file that exists.
             let path = match root.shape {
+                Shape::OpenClaw if path.ends_with("agent/openclaw-agent.sqlite-wal") => {
+                    path.with_file_name("openclaw-agent.sqlite")
+                }
                 Shape::Antigravity => path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -428,6 +469,17 @@ fn resolve(
                     missing.push(path);
                     continue;
                 };
+                if matches!(root.shape, Shape::OpenClaw) && metadata.is_dir() {
+                    // Ignore unrelated cache, workspace and tool directories.
+                    let relative = path.strip_prefix(&root.lexical).expect("remapped path");
+                    let parts = relative.iter().collect::<Vec<_>>();
+                    if parts.first().is_none_or(|part| *part != "agents")
+                        || parts.len() > 3
+                        || (parts.len() == 3 && parts[2] != "agent" && parts[2] != "sessions")
+                    {
+                        continue;
+                    }
+                }
                 if matches!(root.shape, Shape::GlobParent) {
                     // With a symlinked glob prefix, an event can use the
                     // canonical parent plus a newly linked (lexical) child.
@@ -877,8 +929,56 @@ mod tests {
     }
 
     #[test]
+    fn openclaw_reconciles_only_the_agent_with_a_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let roots = [Root::new(root.to_path_buf(), Shape::OpenClaw)];
+        let database = root.join("agents/team/agent/openclaw-agent.sqlite");
+        let legacy = root.join("agents/team/sessions/session.jsonl");
+        let other = root.join("agents/other/sessions/session.jsonl");
+        write(&legacy);
+        write(&other);
+        write(&database);
+        let wal = database
+            .canonicalize()
+            .unwrap()
+            .with_file_name("openclaw-agent.sqlite-wal");
+        let cold = root.join("agents/team/sessions/cold/session.jsonl.zst");
+        write(&cold);
+        for hint in [&database, &wal] {
+            assert!(
+                matches!(select(&roots, hint), DirtySelection::Paths { files, .. }
+                if files.len() == 1 && files[0].path == database && files[0].source == SourceKind::OpenClaw)
+            );
+        }
+        for hint in [&legacy, &cold] {
+            assert!(matches!(select(&roots, hint), DirtySelection::Resync));
+        }
+        assert!(
+            matches!(select(&roots, &other), DirtySelection::Paths { files, .. } if files.len() == 1)
+        );
+        let unrelated = root.join("agents/team/workspace/cache");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        assert!(
+            matches!(select(&roots, &unrelated), DirtySelection::Paths { files, databases } if files.is_empty() && databases.is_empty())
+        );
+        std::fs::remove_file(&database).unwrap();
+        assert!(matches!(select(&roots, &database), DirtySelection::Resync));
+        assert!(
+            matches!(select(&roots, &legacy), DirtySelection::Paths { files, .. } if files.len() == 1)
+        );
+    }
+
+    #[test]
     fn direct_selection_matches_all_source_discovery_shapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cli/id.jsonl");
+        write(&path);
+        assert!(
+            matches!(select(&[Root::new(temp.path().to_owned(), Shape::Kiro)], &path.with_extension("json")), DirtySelection::Paths { files, .. } if files[0].path == path)
+        );
         let cases = [
+            (Shape::Kiro, "cli/id.jsonl", SourceKind::Kiro),
             (Shape::Claude, "project/session.jsonl", SourceKind::Claude),
             (
                 Shape::Claude,
@@ -995,6 +1095,12 @@ mod tests {
             (Shape::Claude, "project/id/subagents/workflow.jsonl"),
             (Shape::Cursor, "project/session.jsonl"),
             (Shape::OpenClaw, "agents/main/sessions/nested/session.jsonl"),
+            (Shape::OpenClaw, "agents/main/other/openclaw-agent.sqlite"),
+            (
+                Shape::OpenClaw,
+                "agents/main/agent/openclaw-agent.sqlite-shm",
+            ),
+            (Shape::OpenClaw, "agents/main/agent/other.db"),
             (Shape::Copilot, "id/notes.jsonl"),
             (Shape::Grok, "updates.jsonl"),
             (Shape::Grok, "a/b/c/updates.jsonl"),

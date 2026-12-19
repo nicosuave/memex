@@ -1038,6 +1038,7 @@ pub(crate) fn parse_usage_file(path: &Path) -> Result<super::UsageParseOutput> {
     }
     Ok(super::UsageParseOutput {
         events,
+        skipped_sessions: 0,
         cacheable: true,
         deps,
     })
