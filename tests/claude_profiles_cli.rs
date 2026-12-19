@@ -175,6 +175,60 @@ fn count(home: &Path, root: &Path, profile: &str) -> u64 {
 }
 
 #[test]
+fn retention_hint_follows_the_claude_profiles_that_contributed_updates() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let root = home.join("memex");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("config.toml"),
+        "claude_paths = [\"~/.claude\", \"~/work\"]\n",
+    )
+    .unwrap();
+    let hint = |args: &[&str]| {
+        let output = run(home, &root, args);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("cleanupPeriodDays"));
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .matches("cleanupPeriodDays")
+            .count()
+    };
+    let index = &["index", "--only-source", "claude", "--no-embeddings"];
+    let rebuild = &[
+        "index",
+        "rebuild",
+        "--only-source",
+        "claude",
+        "--no-embeddings",
+    ];
+    transcript(home, ".claude/projects/-tmp-project/a.jsonl", "a");
+    assert_eq!(
+        hint(&["index", "--only-source", "codex", "--no-embeddings"]),
+        0
+    );
+    assert_eq!(hint(index), 1);
+    assert_eq!(hint(index), 0);
+
+    fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"cleanupPeriodDays":3650}"#,
+    )
+    .unwrap();
+    assert_eq!(hint(rebuild), 0);
+    transcript(home, "work/projects/-tmp-project/b.jsonl", "b");
+    let settings = home.join("work/settings.json");
+    fs::write(&settings, r#"{"cleanupPeriodDays":7}"#).unwrap();
+    assert_eq!(hint(index), 1);
+    fs::write(&settings, "invalid JSON").unwrap();
+    assert_eq!(hint(rebuild), 1);
+    assert_eq!(indexed_texts(&root), ["a question", "b question"]);
+
+    fs::remove_file(home.join("work/projects/-tmp-project/b.jsonl")).unwrap();
+    assert_eq!(hint(index), 0);
+    assert_eq!(indexed_texts(&root), ["a question"]);
+}
+
+#[test]
 fn configured_claude_paths_index_every_profile_and_filter_by_profile() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();

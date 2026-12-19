@@ -34,6 +34,11 @@ memex search "deployment rollback" --format text
 memex session SESSION_ID                 # Read a transcript page
 ```
 
+**Transcript retention.** Memex removes records when it confirms a transcript was
+deleted. Claude Code cleans up inactive CLI sessions after 30 days by default.
+For longer history, [adjust `cleanupPeriodDays`](docs/search.md#transcript-retention)
+before the files expire.
+
 In the TUI, select a session to read it or use its resume action to continue in the
 original agent. Resume requires that agent to be installed and its session data to
 remain available. See the [engine support table](#engine-support) for exceptions.
