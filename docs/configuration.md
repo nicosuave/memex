@@ -184,6 +184,7 @@ embeddings = true  # true or "local", "remote", false
 auto_index_on_search = true
 include_reasoning = false  # opt in to plaintext reasoning; encrypted/redacted payloads stay excluded
 token_usage = false  # opt in to local token and cost tracking
+tui_show_chart = true  # set to false to hide the home chart and show more sessions
 model = "minilm"  # local: minilm, bge, nomic, gemma, potion, or a fastembed model name; remote: API model name
 embedding_batch_size = 64  # local and remote
 # embedding_dimensions = 512  # remote only

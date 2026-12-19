@@ -339,6 +339,8 @@ pub struct UserConfig {
     pub include_reasoning: Option<bool>,
     /// Reconstruct token usage from local agent logs (disabled by default).
     pub token_usage: Option<bool>,
+    /// Show the activity chart on the TUI home screen (enabled by default).
+    pub tui_show_chart: Option<bool>,
     /// Embedding model. Local: minilm, bge, nomic, gemma (default), potion, or a
     /// fastembed model name. Remote: the server's model name, passed verbatim.
     pub model: Option<String>,
@@ -756,6 +758,10 @@ impl UserConfig {
 
     pub fn token_usage_enabled(&self) -> bool {
         self.token_usage.unwrap_or(false)
+    }
+
+    pub fn tui_show_chart(&self) -> bool {
+        self.tui_show_chart.unwrap_or(true)
     }
 
     /// Exclusion patterns from config, with a leading `~/` expanded to the

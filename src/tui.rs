@@ -1488,6 +1488,9 @@ impl App {
     }
 
     fn kickoff_home_activity(&mut self) {
+        if !self.config.tui_show_chart() {
+            return;
+        }
         let refresh_tokens = self.home_chart_mode == HomeChartMode::Tokens;
         if !refresh_tokens {
             self.invalidate_home_token_activity();
@@ -1976,7 +1979,9 @@ impl App {
     }
 
     fn toggle_home_chart_mode(&mut self) {
-        if !self.config.token_usage_enabled() && self.config.machines.is_empty() {
+        if !self.config.tui_show_chart()
+            || (!self.config.token_usage_enabled() && self.config.machines.is_empty())
+        {
             return;
         }
         self.home_chart_mode = self.home_chart_mode.toggle();
@@ -2083,7 +2088,9 @@ impl App {
                     }
                 }
                 self.home_projects.sort();
-                self.home_result_activity = session_activity(&sessions);
+                if self.config.tui_show_chart() {
+                    self.home_result_activity = session_activity(&sessions);
+                }
                 self.results = sessions;
                 self.sessions_state = if self.results.is_empty() {
                     LoadState::Empty
@@ -3542,6 +3549,7 @@ fn draw_home(frame: &mut ratatui::Frame, app: &mut App, theme: &Theme, area: Rec
         height: h,
     };
 
+    let show_chart = app.config.tui_show_chart();
     let filtered_chart =
         app.home_chart_mode == HomeChartMode::Sessions && app.home_chart_is_filtered();
     let chart_activity = app.home_chart_activity();
@@ -3553,15 +3561,16 @@ fn draw_home(frame: &mut ratatui::Frame, app: &mut App, theme: &Theme, area: Rec
     // Chart grows with the terminal: each braille row adds 4 dot levels. Keep
     // its space while a filtered search has no matches so the input does not
     // jump vertically as results arrive.
-    let chart_height: u16 = if !chart_activity.is_empty()
-        || filtered_chart
-        || app.home_chart_state() == &LoadState::Loading
+    let chart_height: u16 = if show_chart
+        && (!chart_activity.is_empty()
+            || filtered_chart
+            || app.home_chart_state() == &LoadState::Loading)
     {
         home_chart_height(area.height)
     } else {
         0
     };
-    let caption_height: u16 = if area.height >= 9 { 1 } else { 0 };
+    let caption_height = u16::from(show_chart && area.height >= 9);
     let fixed = chart_height + caption_height + 9;
     let top_pad = (area.height.saturating_sub(fixed) / 4).min(4);
     let mut y = area.y + top_pad;
@@ -3579,6 +3588,8 @@ fn draw_home(frame: &mut ratatui::Frame, app: &mut App, theme: &Theme, area: Rec
         }
     }
 
+    let range_word = format!("{} ▾", app.home_activity_range.short_label());
+    let range_width = range_word.chars().count() as u16;
     if caption_height > 0 {
         // Legend: one colored dot per agent, largest volume first — the same
         // order the chart stacks bottom-up.
@@ -3655,8 +3666,6 @@ fn draw_home(frame: &mut ratatui::Frame, app: &mut App, theme: &Theme, area: Rec
         if spans.is_empty() {
             spans.push(Span::styled("memex", theme.focus));
         }
-        let range_word = format!("{} ▾", app.home_activity_range.short_label());
-        let range_width = range_word.chars().count() as u16;
         let caption_cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -3670,11 +3679,6 @@ fn draw_home(frame: &mut ratatui::Frame, app: &mut App, theme: &Theme, area: Rec
             caption_cols[0],
         );
         app.home_range_area = caption_cols[2];
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(range_word, theme.accent)))
-                .alignment(Alignment::Right),
-            caption_cols[2],
-        );
         y += 2;
     }
 
@@ -3714,7 +3718,25 @@ fn draw_home(frame: &mut ratatui::Frame, app: &mut App, theme: &Theme, area: Rec
 
     // Header row: label on the left, machine/source/kind/project dropdown anchors on the right.
     let searching = !app.query.trim().is_empty();
-    let header_area = col(y, 1);
+    let mut header_area = col(y, 1);
+    // The range filters the session list even when there is no chart caption.
+    if !show_chart {
+        let cols = Layout::horizontal([
+            Constraint::Min(4),
+            Constraint::Length(3),
+            Constraint::Length(range_width),
+        ])
+        .split(header_area);
+        header_area = cols[0];
+        app.home_range_area = cols[2];
+    }
+    if app.home_range_area.width > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(range_word, theme.accent)))
+                .alignment(Alignment::Right),
+            app.home_range_area,
+        );
+    }
     let mut header_spans = vec![Span::styled(
         if searching { "matches" } else { "recent" },
         theme.text_bold,
@@ -3819,7 +3841,10 @@ fn draw_home(frame: &mut ratatui::Frame, app: &mut App, theme: &Theme, area: Rec
 
     // Grow the list with the terminal instead of a fixed sliver, but keep
     // breathing room below so the layout never runs to the very edge.
-    let list_cap = home_list_capacity(area.height);
+    let mut list_cap = home_list_capacity(area.height);
+    if !show_chart {
+        list_cap += home_chart_height(area.height) + 2; // chart, caption and spacer
+    }
     let list_height = (area.y + area.height).saturating_sub(y).min(list_cap);
     if list_height == 0 {
         draw_home_dropdown(frame, app, theme, area);
@@ -5248,7 +5273,7 @@ fn draw_footer(frame: &mut ratatui::Frame, app: &App, theme: &Theme, area: Rect)
         right_spans.push(Span::raw(" "));
     }
     right_spans.push(Span::styled(view, theme.text));
-    if app.layout_mode == LayoutMode::Home {
+    if app.layout_mode == LayoutMode::Home && app.config.tui_show_chart() {
         right_spans.push(Span::raw("   "));
         right_spans.push(Span::styled("chart", theme.muted));
         if app.config.token_usage_enabled() || !app.config.machines.is_empty() {
@@ -8958,6 +8983,57 @@ cat '{peers}'/"$host.response"
         assert_eq!(home_column_width(200), HOME_COLUMN_MAX_WIDTH);
         assert!(home_chart_height(72) > home_chart_height(36));
         assert!(home_list_capacity(72) > home_list_capacity(36));
+    }
+
+    #[test]
+    fn hiding_home_chart_shows_more_results_and_keeps_range_filter() {
+        let (_tmp, mut app) = test_app();
+        let mut terminal = Terminal::new(TestBackend::new(140, 48)).unwrap();
+        let mut render = |app: &mut App| {
+            terminal.draw(|frame| draw_ui(frame, app)).unwrap();
+            app.rendered
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let mut sessions = HashMap::new();
+        for i in 0..60 {
+            let mut prompt = record("user", "sample prompt");
+            prompt.session_id = format!("session-{i}");
+            prompt.ts = now_ms();
+            add_record_to_session(&mut sessions, 1.0, prompt, &[]);
+        }
+        app.results = sessions.into_values().collect();
+        app.session_kind = crate::analytics::SessionKindFilter::All;
+        app.home_activity = session_activity(&app.results);
+        app.home_activity_state = LoadState::Loaded;
+        let visible = render(&mut app);
+        assert!(visible.contains("60 sessions"));
+        assert!(visible.contains("chart sessions"));
+        assert!(app.home_range_area.y < app.home_input_area.y);
+
+        std::fs::write(
+            app.paths.root.join("config.toml"),
+            "tui_show_chart = false\ntoken_usage = true\n",
+        )
+        .unwrap();
+        app.config = UserConfig::load(&app.paths).unwrap();
+        let hidden = render(&mut app);
+        assert!(!hidden.contains("60 sessions"));
+        assert!(!hidden.contains("chart"));
+        assert!(hidden.matches("sample prompt").count() > visible.matches("sample prompt").count());
+        assert!(app.home_range_area.width > 0);
+        assert_eq!(app.home_range_area.y, app.home_source_area.y);
+        app.toggle_home_chart_mode();
+        assert_eq!(app.home_chart_mode, HomeChartMode::Sessions);
+        assert_eq!(app.home_token_activity_state, LoadState::Idle);
+
+        app.open_home_dropdown(HomeDropdown::Range);
+        app.move_home_dropdown_selection(1);
+        app.apply_home_dropdown();
+        assert_eq!(app.search_since(now_ms()), None);
+        assert_eq!(app.active_home_activity_request, 0);
     }
 
     #[test]
