@@ -8,7 +8,7 @@
 
 use super::cache::UsageCache;
 use super::compact::UsageAssembly;
-use super::facts::{FactRow, read_ordinal_run};
+use super::facts::read_ordinal_run;
 use super::merge::{MergedPos, build_merged_order};
 use super::progress::{UsageScanProgress, publish_scan_progress};
 use super::scan::{
@@ -98,13 +98,12 @@ pub(crate) fn lock_merged() -> std::sync::MutexGuard<'static, HashMap<Option<Pat
 /// when nothing changed), and only genuinely changed corpora pay for a rebuild.
 /// Refreshes single-flight on `USAGE_SCAN_LOCK`; concurrent queries keep serving
 /// the previous snapshot instead of queueing behind a refresh.
-pub(crate) fn ensure_snapshot(query: &UsageQuery) -> Result<Snapshot> {
+pub(crate) fn ensure_snapshot(query: &UsageQuery, roots: &super::UsageRoots) -> Result<Snapshot> {
     let ttl = Duration::from_millis(query.memo_ttl_ms);
     if ttl.is_zero() {
         // One-shot queries never publish or evict another caller's snapshot.
-        return Ok(oneshot_snapshot(query));
+        return Ok(oneshot_snapshot(query, roots));
     }
-    let roots = query.roots();
     match query.source {
         Some(filter) => {
             let (assembly, warnings) = ensure_partition(
@@ -118,7 +117,7 @@ pub(crate) fn ensure_snapshot(query: &UsageQuery) -> Result<Snapshot> {
         None => Ok(Snapshot::Merged(ensure_merged(
             query.cache_path.clone(),
             ttl,
-            &roots,
+            roots,
         ))),
     }
 }
@@ -129,19 +128,18 @@ pub(crate) fn ensure_snapshot(query: &UsageQuery) -> Result<Snapshot> {
 /// blob-only assembly, every rebuild keeps facts consistent with the blobs it
 /// wrote, so a one-shot can never strand the facts behind (which used to
 /// poison later facts-backed refreshes with permanently stale rows).
-pub(crate) fn oneshot_snapshot(query: &UsageQuery) -> Snapshot {
+fn oneshot_snapshot(query: &UsageQuery, roots: &super::UsageRoots) -> Snapshot {
     let _refresh = USAGE_SCAN_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let assembly_start = Instant::now();
-    let roots = query.roots();
     let snapshot = match query.source {
         Some(filter) => {
             let (assembly, warnings) =
                 oneshot_partition(filter, query.cache_path.clone(), roots.for_source(filter));
             Snapshot::Partition(assembly, warnings)
         }
-        None => Snapshot::Merged(oneshot_merged(&query.cache_path, &roots)),
+        None => Snapshot::Merged(oneshot_merged(&query.cache_path, roots)),
     };
     let events = match &snapshot {
         Snapshot::Partition(assembly, _) => assembly.len(),
@@ -535,18 +533,24 @@ pub(crate) fn refresh_partition_from_facts(
     if !stale.is_empty() {
         cache.delete_stale(name, &stale)?;
     }
-    // Hits' events come from facts (no blob decode); changed and stale rows are
-    // excluded by the hit set. Vanished files simply have no rows to read.
+    // A file can contribute facts without a blob (e.g. a WAL moved during
+    // parsing). Removing its configured root must drop those facts too.
+    let mut removed: HashSet<String> = stale.into_iter().collect();
     let ordinal = source_ordinal(filter) as i64;
     let mut events: Vec<UsageEvent> = read_ordinal_run(&cache.connection, ordinal, None, None)
         .map_err(|_| anyhow::anyhow!("{name} facts read failed"))?
         .into_iter()
-        .filter(|row| hit_paths.contains(&row.path))
-        .map(FactRow::into_event)
+        .filter_map(|row| {
+            if hit_paths.contains(&row.path) {
+                Some(row.into_event())
+            } else {
+                removed.insert(row.path);
+                None
+            }
+        })
         .collect();
     // Parse what changed, with chunked saves mirroring the scan loop.
     let parse = |path: &Path| parse_source_file(filter, path, parents.as_ref());
-    let mut parsed_paths: HashSet<String> = HashSet::new();
     let mut parsed_events: Vec<UsageEvent> = Vec::new();
     if !missing.is_empty() {
         publish_scan_progress(Some(UsageScanProgress {
@@ -568,20 +572,15 @@ pub(crate) fn refresh_partition_from_facts(
             warnings.push(format!("{name} usage cache write failed: {error:#}"));
         }
         for file in parsed {
-            parsed_paths.insert(file.path.to_string_lossy().to_string());
             parsed_events.extend(file.events);
         }
     }
-    // Files that failed to parse contribute no events — like the scan loop's
-    // empty slot — so they join the removed set below instead of lingering as
-    // stale fact rows. (The legacy path likewise serves nothing for them while
-    // keeping the blob row for a later retry.)
-    for (_, path, _) in &missing {
-        let key = path.to_string_lossy().to_string();
-        if !parsed_paths.contains(&key) {
-            parsed_paths.insert(key);
-        }
-    }
+    // Include new files and failed parses, even if they had no previous facts.
+    removed.extend(
+        missing
+            .iter()
+            .map(|(_, path, _)| path.to_string_lossy().into_owned()),
+    );
     if missing_count > 0 {
         usage_timing(parse_start, || {
             format!("{name} parse ({missing_count} changed files)")
@@ -602,8 +601,6 @@ pub(crate) fn refresh_partition_from_facts(
         .map(|(path, (size, mtime_ns))| (path.to_string_lossy().to_string(), *size, *mtime_ns))
         .collect();
     fingerprint.sort();
-    let mut removed: HashSet<String> = parsed_paths.into_iter().collect();
-    removed.extend(stale);
     for path in &files {
         let key = path.to_string_lossy().to_string();
         if !live.contains(&key) {
@@ -823,10 +820,20 @@ pub(crate) fn validate_partition(
     fingerprint.sort();
     let valid = (|| {
         let Some(cache_path) = cache_path else {
-            // Without recorded database dependencies, re-read after the memo TTL.
+            // Without disk cache dependencies the main file's metadata misses
+            // WAL commits and edits to session metadata sidecars.
             if matches!(
                 filter,
-                SourceFilter::Hermes | SourceFilter::Cursor | SourceFilter::Opencode
+                SourceFilter::Hermes
+                    | SourceFilter::Cursor
+                    | SourceFilter::Opencode
+                    | SourceFilter::Bob
+                    | SourceFilter::Goose
+                    | SourceFilter::Kilocode
+                    | SourceFilter::Zcode
+                    | SourceFilter::Kiro
+                    | SourceFilter::Kimi
+                    | SourceFilter::Grok
             ) {
                 return None;
             }
@@ -921,14 +928,20 @@ fn check_snapshot_valid(
             .is_ok_and(|current| current.as_deref() == generation)
 }
 
-/// Cursor attribution comes from transcripts independently of the usage DB.
-/// Checkpoint the mapping so additions/removals invalidate retained and cold
-/// facts without forcing an unchanged database to be parsed again.
+/// Capture inputs that the sorted file listing alone cannot represent.
 fn append_source_context(
     filter: SourceFilter,
     roots: &[PathBuf],
     fingerprint: &mut FileFingerprint,
 ) {
+    // OpenCode keeps the first occurrence of each message ID. Reordering two
+    // archives changes that winner without changing any file metadata.
+    if filter == SourceFilter::Opencode && roots.len() > 1 {
+        for (index, root) in roots.iter().enumerate() {
+            fingerprint.push((format!("\0opencode-root:{index}:{}", root.display()), 0, 0));
+        }
+    }
+    // Cursor attribution comes from transcripts independently of the usage DB.
     if filter == SourceFilter::Cursor {
         let mut projects: Vec<_> = crate::sources::cursor::project_by_session_in(roots)
             .into_iter()

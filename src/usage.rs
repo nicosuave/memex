@@ -111,6 +111,7 @@ impl UsageRoots {
 impl UsageQuery {
     fn roots(&self) -> UsageRoots {
         let mut roots = UsageRoots::default();
+        let resolve = self.extra_paths.resolver(self.source.is_none());
         for source in SourceKind::ALL {
             if self.source.is_some_and(|filter| !filter.matches(source)) {
                 continue;
@@ -118,7 +119,7 @@ impl UsageQuery {
             roots.0[source.idx()] = match source {
                 SourceKind::Claude => self.claude_roots(),
                 SourceKind::Antigravity | SourceKind::Chatgpt | SourceKind::ClaudeAi => continue,
-                _ => self.extra_paths.roots(source),
+                _ => resolve(source),
             };
         }
         roots

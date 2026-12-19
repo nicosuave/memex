@@ -111,12 +111,11 @@ pub fn usage_files() -> Vec<PathBuf> {
 }
 
 pub(crate) fn usage_files_in(homes: &[PathBuf]) -> Vec<PathBuf> {
-    let mut roots: Vec<_> = homes.iter().map(|home| home.join("otel")).collect();
-    if let Some(path) = std::env::var_os("COPILOT_OTEL_FILE_EXPORTER_PATH") {
-        roots.push(PathBuf::from(path));
-    }
-    let mut files: Vec<_> = roots
-        .into_iter()
+    let exporter = std::env::var_os("COPILOT_OTEL_FILE_EXPORTER_PATH").map(PathBuf::from);
+    let mut files: Vec<_> = homes
+        .iter()
+        .map(|home| home.join("otel"))
+        .chain(exporter.iter().cloned())
         .flat_map(|root| {
             if root.is_file() {
                 vec![root]
@@ -125,8 +124,12 @@ pub(crate) fn usage_files_in(homes: &[PathBuf]) -> Vec<PathBuf> {
             }
         })
         .collect();
+    // Prefer the first home-relative spelling when another home or the
+    // explicit exporter reaches the same file through a symlink.
+    if homes.len() > 1 || exporter.is_some() {
+        files = crate::config::unique_roots(files);
+    }
     files.sort();
-    files.dedup();
     files
 }
 
@@ -922,6 +925,17 @@ mod tests {
         )]);
         assert_eq!(usage_files_in(&homes[..1]), files);
         assert_eq!(usage_files_in(&homes), files);
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("alias");
+            std::os::unix::fs::symlink(&homes[1], &alias).unwrap();
+            let exporter = alias.join("otel/usage.jsonl");
+            let _env = crate::test_support::EnvVarGuard::set_os(&[(
+                "COPILOT_OTEL_FILE_EXPORTER_PATH",
+                Some(exporter.as_os_str()),
+            )]);
+            assert_eq!(usage_files_in(&homes), files);
+        }
     }
 
     #[test]

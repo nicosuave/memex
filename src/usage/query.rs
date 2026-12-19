@@ -16,7 +16,7 @@ use super::snapshot::{
     validate_partition,
 };
 use super::usage_timing;
-use super::{UsageActivityPoint, UsageEvent, UsageQuery, UsageReport, UsageSummary};
+use super::{UsageActivityPoint, UsageEvent, UsageQuery, UsageReport, UsageRoots, UsageSummary};
 use crate::types::SourceFilter;
 use anyhow::Result;
 use once_cell::sync::Lazy;
@@ -49,10 +49,11 @@ pub fn visit_usage_activity(
     query: &UsageQuery,
     mut visit: impl FnMut(UsageActivityPoint),
 ) -> Result<Vec<String>> {
+    let roots = query.roots();
     // Cold-start fast path before touching snapshots (verification mode below
     // always computes both paths instead).
     if !facts_read_enabled()
-        && let Some((points, warnings)) = try_cold_serve_points(query)?
+        && let Some((points, warnings)) = try_cold_serve_points(query, &roots)?
     {
         for point in points {
             visit(point);
@@ -65,7 +66,7 @@ pub fn visit_usage_activity(
         && let Some(cache_path) = query.cache_path.as_deref()
     {
         let mut assembly_points = Vec::new();
-        let warnings = visit_inner(query, &mut |point| assembly_points.push(point))?;
+        let warnings = visit_inner(query, &roots, &mut |point| assembly_points.push(point))?;
         match read_fact_points(query, cache_path) {
             Ok(facts_points) if facts_points == assembly_points => {
                 for point in facts_points {
@@ -80,15 +81,16 @@ pub fn visit_usage_activity(
         }
         return Ok(warnings);
     }
-    visit_inner(query, visit)
+    visit_inner(query, &roots, visit)
 }
 
 /// Cold-start fast path for activity points. Warms snapshots for retaining
 /// queries; one-shots serve without retaining.
 fn try_cold_serve_points(
     query: &UsageQuery,
+    roots: &UsageRoots,
 ) -> Result<Option<(Vec<UsageActivityPoint>, Vec<String>)>> {
-    let Some(ready) = cold_facts_ready(query) else {
+    let Some(ready) = cold_facts_ready(query, roots) else {
         return Ok(None);
     };
     let cache_path = query
@@ -112,8 +114,8 @@ fn try_cold_serve_points(
 
 /// Cold-start prerequisites: no usable in-memory snapshot, but facts current on
 /// disk for the whole scope, plus the stored warnings to answer with.
-struct ColdFacts {
-    roots: super::UsageRoots,
+struct ColdFacts<'a> {
+    roots: &'a UsageRoots,
     warnings: Vec<String>,
     per_source: Vec<ColdSource>,
 }
@@ -125,7 +127,7 @@ struct ColdSource {
     generation: String,
 }
 
-impl ColdFacts {
+impl ColdFacts<'_> {
     fn generations_current(&self, path: &Path) -> bool {
         let Ok(cache) = UsageCache::open(path) else {
             return false;
@@ -142,9 +144,8 @@ impl ColdFacts {
 /// current on disk for the whole scope.
 /// Validity here mirrors what a rebuild would find (same fingerprint scheme);
 /// any doubt returns `None` and the normal path rebuilds instead.
-fn cold_facts_ready(query: &UsageQuery) -> Option<ColdFacts> {
+fn cold_facts_ready<'a>(query: &UsageQuery, roots: &'a UsageRoots) -> Option<ColdFacts<'a>> {
     let cache_path = query.cache_path.as_deref()?;
-    let roots = query.roots();
     let ttl = Duration::from_millis(query.memo_ttl_ms);
     if !ttl.is_zero() {
         // Usable snapshots beat facts reads (borrowed views, no mapping), so
@@ -224,7 +225,7 @@ fn cold_facts_ready(query: &UsageQuery) -> Option<ColdFacts> {
 fn populate_snapshots_from_facts(
     source: Option<SourceFilter>,
     cache_path: &Path,
-    ready: &ColdFacts,
+    ready: &ColdFacts<'_>,
 ) {
     let Ok(_refresh) = USAGE_SCAN_LOCK.try_lock() else {
         return;
@@ -234,7 +235,7 @@ fn populate_snapshots_from_facts(
     };
     // A glob may have gained a match since validation. Only label these facts
     // with the roots that produced their fingerprint.
-    let roots = &ready.roots;
+    let roots = ready.roots;
     for source in &ready.per_source {
         let filter = &source.filter;
         if lock_partitions()
@@ -280,16 +281,17 @@ fn populate_snapshots_from_facts(
 }
 
 pub fn scan_usage(query: &UsageQuery) -> Result<UsageReport> {
+    let roots = query.roots();
     // Cold-start fast path: valid facts on disk but nothing usable in memory —
     // answer without decoding, sorting, or compacting anything. Verification
     // mode always computes both paths instead, so it stays below that gate.
     if !facts_read_enabled()
-        && let Some(report) = try_cold_serve_report(query)?
+        && let Some(report) = try_cold_serve_report(query, &roots)?
     {
         return Ok(report);
     }
     let snapshot_start = Instant::now();
-    let snapshot = ensure_snapshot(query)?;
+    let snapshot = ensure_snapshot(query, &roots)?;
     usage_timing(snapshot_start, || "snapshot ensure".to_string());
     let report = match snapshot {
         Snapshot::Partition(assembled, warnings) => {
@@ -334,8 +336,8 @@ fn facts_read_enabled() -> bool {
 /// are current on disk, answer from facts without decoding, sorting, or
 /// compacting anything. Warms the snapshot store for follow-up queries when the
 /// query retains (non-zero TTL); one-shot queries serve without retaining.
-fn try_cold_serve_report(query: &UsageQuery) -> Result<Option<UsageReport>> {
-    let Some(ready) = cold_facts_ready(query) else {
+fn try_cold_serve_report(query: &UsageQuery, roots: &UsageRoots) -> Result<Option<UsageReport>> {
+    let Some(ready) = cold_facts_ready(query, roots) else {
         return Ok(None);
     };
     let cache_path = query
@@ -473,9 +475,10 @@ fn merged_details(parts: &[Arc<UsageAssembly>], matches: &[MergedPos]) -> Vec<Us
 
 pub(crate) fn visit_inner(
     query: &UsageQuery,
+    roots: &UsageRoots,
     mut visit: impl FnMut(UsageActivityPoint),
 ) -> Result<Vec<String>> {
-    match ensure_snapshot(query)? {
+    match ensure_snapshot(query, roots)? {
         Snapshot::Partition(assembled, warnings) => {
             for index in filtered_events(&assembled, query) {
                 visit(assembled.activity_point(index));
@@ -625,7 +628,8 @@ mod tests {
         let key = (SourceFilter::Claude, query.cache_path.clone());
         assert_eq!(scan_usage(&query).unwrap().total_tokens, 10);
         lock_partitions().remove(&key);
-        let ready = cold_facts_ready(&query).expect("valid cold facts");
+        let roots = query.roots();
+        let ready = cold_facts_ready(&query, &roots).expect("valid cold facts");
         let cache_path = query.cache_path.as_deref().unwrap();
         {
             let _refresh = USAGE_SCAN_LOCK.lock().unwrap();

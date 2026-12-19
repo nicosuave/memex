@@ -61,7 +61,13 @@ impl Drop for EnvVarGuard {
 /// stores never depend on the machine they run on. Hold `env_lock()` for the
 /// duration of the test alongside the returned guard.
 pub fn pin_source_roots(base: &std::path::Path) -> EnvVarGuard {
-    const ROOT_VARS: [&str; 17] = [
+    const ROOT_VARS: &[&str] = &[
+        "APPDATA",
+        "CURSOR_DATA_DIR",
+        "KIRO_SESSIONS_DIR",
+        "KILO_DATA_DIR",
+        "ZCODE_HOME",
+        "COPILOT_OTEL_FILE_EXPORTER_PATH",
         "HOME",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",

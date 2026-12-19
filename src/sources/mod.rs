@@ -369,7 +369,7 @@ fn state_store_roots() -> Vec<PathBuf> {
             .into_iter()
             .flat_map(|home| [home.join("sessions"), home.join("archived_sessions")]),
     );
-    roots.push(cursor::projects_root());
+    roots.extend(cursor::project_roots());
     roots.extend(opencode::data_roots());
     roots.push(pi::sessions_root());
     roots.extend(omp::session_roots());
@@ -378,7 +378,8 @@ fn state_store_roots() -> Vec<PathBuf> {
     roots.push(grok::root());
     roots.extend(hermes::profile_roots());
     roots.push(jcode::sessions_root());
-    roots.push(muse::sessions_root());
+    roots.extend(muse::session_roots());
+    roots.extend(kiro::session_roots());
     roots.extend(antigravity::profile_roots());
     roots.extend(bob::roots());
     roots.extend(kilocode::roots());

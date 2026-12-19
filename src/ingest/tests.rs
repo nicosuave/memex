@@ -2329,6 +2329,64 @@ fn modern_opencode_database_ingests_once_and_skips_noop_hydration() {
 }
 
 #[test]
+fn opencode_live_database_reclaims_archived_session_on_targeted_refresh() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let live = temp.path().join("live");
+    let archive = temp.path().join("archive");
+    let _env = EnvVarGuard::set_os(&[("OPENCODE_DATA_DIR", Some(live.as_os_str()))]);
+    let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+    paths.ensure_dirs().unwrap();
+    let lease = ingest_lease(&paths);
+    let index = open_search_index(&paths);
+    let mut options = ingest_options(false, ModelChoice::gemma());
+    options.include_opencode = true;
+    options.extra_paths.opencode_paths = vec![archive.to_string_lossy().into_owned()];
+    let seed = |root: &Path| {
+        fs::create_dir_all(root).unwrap();
+        let path = root.join("opencode.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                r#"CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT,
+                time_created INTEGER, time_updated INTEGER);
+            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+                seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+            INSERT INTO session_v2 VALUES ('ses_shared', NULL, '/repo', 10, 100);
+            INSERT INTO session_message VALUES ('m', 'ses_shared', 'user', 1, 100, 100,
+                '{"text":"shared message"}');"#,
+            )
+            .unwrap();
+        path
+    };
+    let check_owner = |path: &Path| {
+        let records = index.records_by_session_id("ses_shared").unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(Path::new(&records[0].source_path), path);
+    };
+    let archived = seed(&archive);
+    ingest_all(&paths, &index, &options, &lease).unwrap();
+    check_owner(&archived);
+
+    // The archive sorts first alphabetically, but the live store has priority.
+    let current = seed(&live);
+    for hint in [&current, &archived] {
+        ingest_dirty(
+            &paths,
+            &index,
+            &options,
+            &lease,
+            &HashSet::from([hint.clone()]),
+        )
+        .unwrap();
+        check_owner(&current);
+    }
+    fs::remove_file(&current).unwrap();
+    ingest_dirty(&paths, &index, &options, &lease, &HashSet::from([current])).unwrap();
+    check_owner(&archived);
+}
+
+#[test]
 fn opencode_v2_dispatch_hydrates_v2_only_session_and_rescan_is_noop() {
     use tantivy::Directory;
 
@@ -7333,6 +7391,33 @@ fn can_skip_fresh_scan(
 ) -> Result<bool> {
     let header = CheckpointReader::open(&paths.state.join("ingest.json"))?.header()?;
     super::can_skip_fresh_scan(&header, paths, index, options, ttl_seconds)
+}
+
+#[cfg(unix)]
+#[test]
+fn journal_cursor_expires_when_a_configured_archive_symlink_moves() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(Some(temp.path().join("memex"))).unwrap();
+    let link = temp.path().join("current");
+    let mut options = ingest_options(false, ModelChoice::gemma());
+    options.include_pi = true;
+    options.extra_paths.pi_paths = vec![link.to_string_lossy().into_owned()];
+    let fingerprint = || {
+        discovery::start_journal_replay(&paths, &options)
+            .wait(journal::REPLAY_TIMEOUT)
+            .0
+    };
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    std::os::unix::fs::symlink(first, &link).unwrap();
+    let initial = fingerprint();
+    assert_eq!(fingerprint(), initial);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(second, &link).unwrap();
+    assert_ne!(fingerprint(), initial);
 }
 
 #[cfg(target_os = "macos")]

@@ -423,7 +423,7 @@ impl AnalyticsStore {
     /// Titles for the given rows, or `None` when this handle does not resolve them.
     fn title_lookup<'a>(
         &self,
-        sessions: impl Iterator<Item = (SourceKind, &'a String)>,
+        sessions: impl Iterator<Item = (SourceKind, &'a String, &'a String)>,
     ) -> Option<SessionTitleLookup> {
         self.resolve_titles
             .then(|| SessionTitleLookup::new(sessions).cached_in(&self.state_dir))
@@ -735,7 +735,10 @@ impl AnalyticsStore {
         for row in rows {
             out.push(row?);
         }
-        let titles = self.title_lookup(out.iter().map(|row| (row.source, &row.session_id)));
+        let titles = self.title_lookup(
+            out.iter()
+                .map(|row| (row.source, &row.session_id, &row.source_path)),
+        );
         for row in &mut out {
             row.label = titles.as_ref().and_then(|titles| {
                 titles.resolve(
@@ -862,7 +865,10 @@ impl AnalyticsStore {
                 out.push(row);
             }
         }
-        let titles = self.title_lookup(out.iter().map(|row| (row.source, &row.session_id)));
+        let titles = self.title_lookup(
+            out.iter()
+                .map(|row| (row.source, &row.session_id, &row.source_path)),
+        );
         for row in &mut out {
             row.label = titles.as_ref().and_then(|titles| {
                 titles.resolve(
@@ -2554,6 +2560,7 @@ impl OpencodeLookupCache {
 #[derive(Default)]
 pub(crate) struct SessionTitleLookup {
     codex: HashMap<String, crate::sources::codex::SessionTitleMetadata>,
+    codex_by_home: HashMap<PathBuf, HashMap<String, crate::sources::codex::SessionTitleMetadata>>,
     /// State directory holding the Claude title cache; without one, transcripts are read whole.
     state_dir: Option<PathBuf>,
     /// Opened on the first Claude title; `None` inside when it cannot be opened.
@@ -2561,17 +2568,30 @@ pub(crate) struct SessionTitleLookup {
 }
 
 impl SessionTitleLookup {
-    pub(crate) fn new<'a>(sessions: impl Iterator<Item = (SourceKind, &'a String)>) -> Self {
-        let ids = sessions
-            .filter(|(source, _)| *source == SourceKind::Codex)
-            .map(|(_, id)| id.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        Self {
-            codex: crate::sources::codex::session_title_metadata(&ids),
-            ..Self::default()
+    pub(crate) fn new<'a>(
+        sessions: impl Iterator<Item = (SourceKind, &'a String, &'a String)>,
+    ) -> Self {
+        use crate::sources::codex;
+        let mut batches = HashMap::<_, HashSet<_>>::new();
+        for (source, id, path) in sessions {
+            if source == SourceKind::Codex {
+                let home = codex::transcript_home(Path::new(path));
+                batches.entry(home).or_default().insert(id);
+            }
         }
+        let mut lookup = Self::default();
+        for (home, ids) in batches {
+            let ids = ids.into_iter().cloned().collect::<Vec<_>>();
+            if let Some(home) = home {
+                let home = home.to_path_buf();
+                let metadata = codex::session_title_metadata_in(std::slice::from_ref(&home), &ids);
+                lookup.codex_by_home.insert(home, metadata);
+            } else {
+                // A flat rollout archive has no identifiable home.
+                lookup.codex = codex::session_title_metadata(&ids);
+            }
+        }
+        lookup
     }
 
     /// Reuse Claude titles cached in `state_dir` while their transcripts are unchanged.
@@ -2600,10 +2620,17 @@ impl SessionTitleLookup {
         source_path: &str,
         opening: Option<&str>,
     ) -> Option<String> {
-        let codex = self
-            .codex
-            .get(session_id)
-            .filter(|_| source == SourceKind::Codex);
+        let codex = if source == SourceKind::Codex {
+            match crate::sources::codex::transcript_home(Path::new(source_path)) {
+                Some(home) => self
+                    .codex_by_home
+                    .get(home)
+                    .and_then(|ids| ids.get(session_id)),
+                None => self.codex.get(session_id),
+            }
+        } else {
+            None
+        };
         let explicit = match source {
             SourceKind::Codex => codex.and_then(|metadata| metadata.title.clone()),
             SourceKind::Claude => self.claude_title(source_path, session_id),
@@ -4308,6 +4335,42 @@ mod tests {
             Some("REAL FIRST PROMPT about the login bug")
         );
         assert_eq!(rows[0].conversation_kind.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn catalog_uses_each_codex_homes_own_title_for_copied_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("analytics.sqlite");
+        let mut writer = AnalyticsWriter::open(&db).unwrap();
+        for (ts, name, relative) in [
+            (1, "Account", "sessions/2026/01/01/rollout-s.jsonl"),
+            (2, "Archive", "archived_sessions/rollout-s.jsonl.zst"),
+            (3, "History", "history.jsonl"),
+        ] {
+            let home = tmp.path().join(name);
+            fs::create_dir(&home).unwrap();
+            let connection = Connection::open(home.join("state_5.sqlite")).unwrap();
+            connection
+                .execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT);")
+                .unwrap();
+            connection
+                .execute("INSERT INTO threads VALUES ('same-id', ?1)", [name])
+                .unwrap();
+            writer
+                .record(&record("proj", "same-id", &home.join(relative), ts))
+                .unwrap();
+        }
+        writer.flush().unwrap();
+        let store = AnalyticsStore::open_read_only(&db).unwrap();
+        let rows = store
+            .query_sessions_detailed(None, None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.label.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("History"), Some("Archive"), Some("Account")]
+        );
     }
 
     #[test]

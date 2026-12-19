@@ -415,8 +415,10 @@ fn mcp_initialize_response(
 #[test]
 fn configured_daemon_runs_index_web_and_mcp_in_one_process() {
     let dirs = TestDirs::new();
-    let web = free_address();
+    let reserved_web = TcpListener::bind("127.0.0.1:0").unwrap();
+    let web = reserved_web.local_addr().unwrap();
     let mcp = free_address();
+    drop(reserved_web);
     dirs.write_config(&format!(
         "auto_index_on_search = false\nindex_service_web_ui = true\nindex_service_mcp = true\nindex_service_web_listen = '{web}'\n\n[mcp]\nlisten = '{mcp}'\nallowed_hosts = []\nallowed_origins = []\n"
     ));
@@ -498,9 +500,9 @@ fn daemon_hands_off_stable_executable_preserving_arguments_and_environment() {
 #[test]
 fn daemon_no_mcp_flag_overrides_configured_enablement() {
     let dirs = TestDirs::new();
-    let web = free_address();
     let reserved_mcp = TcpListener::bind("127.0.0.1:0").expect("occupy configured MCP socket");
     let configured_mcp = reserved_mcp.local_addr().unwrap();
+    let web = free_address();
     dirs.write_config(&format!(
         "auto_index_on_search = false\nindex_service_web_ui = true\nindex_service_mcp = true\nindex_service_web_listen = '{web}'\n\n[mcp]\nlisten = '{configured_mcp}'\n"
     ));

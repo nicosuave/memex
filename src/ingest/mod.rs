@@ -127,8 +127,11 @@ impl IngestOptions {
     }
 
     pub(crate) fn session_roots(&self) -> impl Iterator<Item = (SourceKind, Vec<PathBuf>)> + '_ {
+        let roots = self
+            .extra_paths
+            .resolver(self.include_pi && self.include_omp);
         self.enabled_session_sources()
-            .map(|source| (source, self.extra_paths.roots(source)))
+            .map(move |source| (source, roots(source)))
     }
 
     /// The checkpoint version a `source` file is parsed under with these options.

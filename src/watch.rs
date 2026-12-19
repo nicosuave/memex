@@ -126,6 +126,7 @@ pub(crate) struct WatchStats {
 struct WatchTargets {
     directories: Vec<PathBuf>,
     databases: Vec<PathBuf>,
+    bob: Vec<PathBuf>,
     hermes: Vec<PathBuf>,
 }
 
@@ -148,7 +149,7 @@ fn watch_targets(options: &IngestOptions) -> WatchTargets {
             }
             // Watch only the directory containing the database. Include
             // expected paths before creation to catch the first transaction.
-            SourceKind::Bob => targets.databases.extend(paths),
+            SourceKind::Bob => targets.bob = paths,
             SourceKind::Zcode => targets.databases.extend(
                 paths
                     .iter()
@@ -171,6 +172,7 @@ fn watch_targets(options: &IngestOptions) -> WatchTargets {
         targets
             .databases
             .iter()
+            .chain(&targets.bob)
             .filter_map(|path| path.parent().map(Path::to_path_buf)),
     );
     if options.include_antigravity {
@@ -192,27 +194,58 @@ struct WatchFilter {
     // Sweeps use discovery spelling, events may arrive via canonical paths.
     databases: Vec<PathBuf>,
     wal_targets: HashSet<PathBuf>,
+    bob: HashSet<PathBuf>,
     hermes: Vec<PathBuf>,
+}
+
+impl WatchFilter {
+    fn sidecar_database(&self, path: &Path) -> Option<PathBuf> {
+        let file = path.file_name()?.to_str()?;
+        if let Some(name) = file.strip_suffix("-journal") {
+            let database = path.with_file_name(name);
+            return self.bob.contains(&database).then_some(database);
+        }
+        let name = file.strip_suffix("-wal")?;
+        let database = path.with_file_name(name);
+        let tracked = self.bob.contains(&database)
+            || self.wal_targets.contains(&database)
+            || crate::sources::opencode::is_database_path(name)
+            || crate::sources::hermes::is_database_in_roots(&database, &self.hermes)
+            || (crate::sources::antigravity::is_db_path(&database)
+                && crate::sources::antigravity::source_profile(&database).is_some());
+        tracked.then_some(database)
+    }
+}
+
+fn database_aliases(paths: &[PathBuf]) -> HashSet<PathBuf> {
+    paths
+        .iter()
+        .cloned()
+        .chain(
+            paths
+                .iter()
+                .filter_map(|path| crate::sources::bob::canonical_alias(path)),
+        )
+        .collect()
 }
 
 fn resolve_watches(options: &IngestOptions) -> Result<(Vec<PathBuf>, WatchFilter)> {
     let WatchTargets {
         directories,
-        databases,
+        mut databases,
+        bob,
         hermes,
     } = watch_targets(options);
-    let mut wal_targets: HashSet<_> = databases.iter().cloned().collect();
-    wal_targets.extend(
-        databases
-            .iter()
-            .filter_map(|path| crate::sources::bob::canonical_alias(path)),
-    );
+    let wal_targets = database_aliases(&databases);
+    let bob_targets = database_aliases(&bob);
+    databases.extend(bob);
     Ok((
         directories,
         WatchFilter {
             excluded: build_path_excluder(options)?,
             databases,
             wal_targets,
+            bob: bob_targets,
             hermes,
         },
     ))
@@ -247,20 +280,7 @@ fn interesting_event_paths(event: &Event, filter: &WatchFilter) -> (Vec<PathBuf>
         }
         // SQLite commits can live entirely in the WAL until checkpoint.
         // Route the hint to the database that ingestion knows how to read.
-        if let Some(name) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix("-wal"))
-            .filter(|name| {
-                let database = path.with_file_name(name);
-                crate::sources::opencode::is_database_path(name)
-                    || filter.wal_targets.contains(&database)
-                    || crate::sources::hermes::is_database_in_roots(&database, &filter.hermes)
-                    || (crate::sources::antigravity::is_db_path(&database)
-                        && crate::sources::antigravity::source_profile(&database).is_some())
-            })
-        {
-            let database = path.with_file_name(name);
+        if let Some(database) = filter.sidecar_database(path) {
             if !excluder.is_excluded(path) && !excluder.is_excluded(&database) {
                 paths.push(database);
             }
@@ -614,19 +634,18 @@ impl WatchService {
             .map(|root| canonical_root(&root))
             .collect();
         self.watched.retain(|root| {
-            if desired.contains(root) {
+            // A removed directory loses its native subscription even when
+            // the same literal path is still part of the configuration.
+            if desired.contains(root) && root.is_dir() {
                 return true;
             }
             let _ = self.watcher.unwatch(root);
             false
         });
-        self.pending
-            .retain(|root| desired.contains(&canonical_root(root)));
-        for root in desired {
-            if !self.watched.contains(&root) && !self.pending.contains(&root) {
-                self.pending.push(root);
-            }
-        }
+        self.pending = desired
+            .into_iter()
+            .filter(|root| !self.watched.contains(root))
+            .collect();
         self.sort_pending();
         Ok(())
     }
@@ -1077,6 +1096,11 @@ mod tests {
         }
         let unrelated = Event::new(EventKind::Any).add_path(account.join("other/bob.db-wal"));
         assert!(interesting_event_paths(&unrelated, &filter).0.is_empty());
+        let bob = databases[0].canonicalize().unwrap();
+        let journals = Event::new(EventKind::Any)
+            .add_path(bob.with_file_name("bob.db-journal"))
+            .add_path(account.join("other/bob.db-journal"));
+        assert_eq!(interesting_event_paths(&journals, &filter).0, [bob]);
 
         let mut service =
             WatchService::with_roots(vec![archives], filter, WatchConfig::default()).unwrap();
@@ -1091,6 +1115,28 @@ mod tests {
             service.hot_sweep_dirty(&paths, HOT_WINDOW).unwrap(),
             [databases[2].clone()]
         );
+    }
+
+    #[test]
+    fn removed_literal_archive_is_rearmed_when_it_returns() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::pin_source_roots(temp.path());
+        let root = temp.path().canonicalize().unwrap().join("archive");
+        std::fs::create_dir(&root).unwrap();
+        let mut options = test_options();
+        options.extra_paths.pi_paths = vec![root.to_string_lossy().into_owned()];
+        let mut service = WatchService::new(&options, WatchConfig::default()).unwrap();
+        assert!(service.watched_roots().contains(&root));
+        std::fs::remove_dir(&root).unwrap();
+        service.ensure_roots(&options).unwrap();
+        assert!(service.pending_roots().contains(&root));
+        assert!(!service.watched_roots().contains(&root));
+        service.mark_complete(FireCause::Resync);
+        std::fs::create_dir(&root).unwrap();
+        service.activate_pending();
+        assert!(service.watched_roots().contains(&root));
+        assert!(service.resync_needed);
     }
 
     #[test]

@@ -50,7 +50,13 @@ struct Root {
 
 impl Root {
     fn new(lexical: PathBuf, shape: Shape) -> Self {
-        let canonical = lexical.canonicalize().unwrap_or_else(|_| lexical.clone());
+        // The watcher canonicalizes the containing directory. Keep matching
+        // that spelling after a database or directory has been unlinked.
+        let canonical = lexical
+            .canonicalize()
+            .ok()
+            .or_else(|| sources::bob::canonical_alias(&lexical))
+            .unwrap_or_else(|| lexical.clone());
         Self {
             lexical,
             canonical,
@@ -308,6 +314,7 @@ fn resolve(
 ) -> Result<DirtySelection> {
     let mut files = Vec::new();
     let mut databases = Vec::new();
+    let mut vanished = HashSet::new();
     for hint in dirty {
         let database_hint = hint
             .file_name()
@@ -319,11 +326,13 @@ fn resolve(
             .map(|name| hint.with_file_name(name));
         let mut matches = Vec::new();
         let mut known_unmatched = false;
+        let mut missing = Vec::new();
         for root in roots {
-            // A populated profile can arrive by a single rename of its parent.
+            // A populated profile can arrive or disappear with a single rename
+            // of its parent. A file hint may be a database root itself.
             if !matches!(root.shape, Shape::GlobParent | Shape::PiSettings)
                 && (root.lexical.starts_with(hint) || root.canonical.starts_with(hint))
-                && hint.is_dir()
+                && !hint.is_file()
                 && !excluder.is_excluded(hint)
             {
                 return Ok(DirtySelection::Resync);
@@ -413,7 +422,25 @@ fn resolve(
             let classification = classify(root, &path);
             let metadata = std::fs::symlink_metadata(&path);
             if matches!(classification, Match::Ignore) {
-                if matches!(root.shape, Shape::GlobParent) && metadata.is_ok() {
+                // A deleted lock/cache file is noise. A vanished directory
+                // containing indexed keys still requires tombstone recovery.
+                let Ok(metadata) = metadata.as_ref() else {
+                    missing.push(path);
+                    continue;
+                };
+                if matches!(root.shape, Shape::GlobParent) {
+                    // With a symlinked glob prefix, an event can use the
+                    // canonical parent plus a newly linked (lexical) child.
+                    // Neither spelling of the child's target matches that hint.
+                    if path != *hint
+                        && !metadata.is_file()
+                        && roots.iter().any(|target| {
+                            !matches!(target.shape, Shape::GlobParent | Shape::PiSettings)
+                                && target.lexical.starts_with(&path)
+                        })
+                    {
+                        return Ok(DirtySelection::Resync);
+                    }
                     continue;
                 }
                 // These broad watches only own a specific file (history or
@@ -423,23 +450,14 @@ fn resolve(
                 if matches!(
                     root.shape,
                     Shape::CodexHome | Shape::PiSettings | Shape::Opencode
-                ) && metadata.as_ref().is_ok_and(|metadata| metadata.is_dir())
+                ) && metadata.is_dir()
                 {
                     continue;
                 }
-                // A deleted lock/cache file is noise. A vanished directory
-                // containing indexed keys still requires tombstone recovery.
                 let key = path.to_string_lossy();
                 known_unmatched |= state.contains_file(key.as_ref())?
                     || state.opencode_databases.contains_key(key.as_ref());
-                if metadata.is_err() {
-                    known_unmatched |= state
-                        .file_keys()?
-                        .iter()
-                        .chain(state.opencode_databases.keys())
-                        .any(|key| Path::new(key).starts_with(&path));
-                }
-                if !metadata.as_ref().is_ok_and(|metadata| metadata.is_dir()) {
+                if !metadata.is_dir() {
                     continue;
                 }
             }
@@ -499,7 +517,24 @@ fn resolve(
             if !target.contains(&candidate) {
                 target.push(candidate);
             }
+        } else {
+            vanished.extend(missing);
         }
+    }
+    // Glob parents also see unrelated cache/lock deletions. Check all vanished
+    // paths in one checkpoint pass, even when several globs share a prefix.
+    if !vanished.is_empty()
+        && state
+            .file_keys()?
+            .iter()
+            .chain(state.opencode_databases.keys())
+            .any(|key| {
+                Path::new(key)
+                    .ancestors()
+                    .any(|path| vanished.contains(path))
+            })
+    {
+        return Ok(DirtySelection::Resync);
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
     databases.sort_by(|left, right| left.path.cmp(&right.path));
@@ -803,6 +838,42 @@ mod tests {
             panic!("unexpected resync for shm")
         };
         assert!(files.is_empty() && databases.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_archive_under_a_linked_glob_prefix_reconciles() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("archive");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir(&archive).unwrap();
+        std::os::unix::fs::symlink(&archive, &alias).unwrap();
+        let mut options = options();
+        options.include_pi = true;
+        options.extra_paths.pi_paths = vec![alias.join("*/pi").to_string_lossy().into_owned()];
+        let target = temp.path().join("target");
+        write(&target.join("pi/session.jsonl"));
+        let hint = archive.canonicalize().unwrap().join("account");
+        std::os::unix::fs::symlink(target, &hint).unwrap();
+        assert!(matches!(
+            select(&roots(&options), &hint),
+            DirtySelection::Resync
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removed_bob_database_under_an_alias_reconciles() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("store/bob.db");
+        write(&database);
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(database.parent().unwrap(), &alias).unwrap();
+        let hint = database.canonicalize().unwrap();
+        std::fs::remove_file(database).unwrap();
+        let root = Root::new(alias.join("bob.db"), Shape::Bob);
+        assert!(matches!(select(&[root], &hint), DirtySelection::Resync));
     }
 
     #[test]
@@ -1239,11 +1310,16 @@ mod tests {
         original
             .files
             .insert(sibling.to_string_lossy().into_owned(), file.clone());
-        let roots = [Root::new(temp.path().to_path_buf(), Shape::CodexHome)];
+        let roots = [
+            Root::new(temp.path().to_path_buf(), Shape::GlobParent),
+            Root::new(temp.path().to_path_buf(), Shape::CodexHome),
+        ];
         let excluder = PathExcluder::build(&[]).unwrap();
         let state = checkpoint(&temp, &original);
+        let mut hints = HashSet::from([removed]);
+        hints.extend((0..16).map(|i| temp.path().join(format!("cache-{i}"))));
         assert!(
-            matches!(resolve(&roots, &HashSet::from([removed.clone()]), &state, &excluder).unwrap(),
+            matches!(resolve(&roots, &hints, &state, &excluder).unwrap(),
             DirtySelection::Paths { files, databases } if files.is_empty() && databases.is_empty())
         );
         assert!(state.loaded.is_empty());
@@ -1252,7 +1328,7 @@ mod tests {
         original.files.insert(nested_key.clone(), file);
         let state = checkpoint(&temp, &original);
         assert!(matches!(
-            resolve(&roots, &HashSet::from([removed]), &state, &excluder).unwrap(),
+            resolve(&roots, &hints, &state, &excluder).unwrap(),
             DirtySelection::Resync
         ));
         assert!(state.loaded.is_empty());

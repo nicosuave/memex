@@ -166,16 +166,16 @@ Claude and Antigravity retain their own profile selection rules.
 | Claude | `UserConfig::claude_sources()` (`claude_paths`, else `CLAUDE_CONFIG_DIR`, else `~/.claude/projects`, `~/.config/claude/projects`) + explicit `--claude-path` | Watch the `projects` dirs, not `$HOME`. |
 | Codex | `CODEX_HOME` (`~/.codex`) plus `codex_paths` | Watch each home for active and archived rollouts and history. Watch glob prefixes for new homes. |
 | OpenCode | `OPENCODE_DATA_DIR` / `~/.local/share/opencode`: storage root, message/parts roots, `opencode*.db` parents | Route WAL events to their main DB path: committed writes may change only the WAL. Ignore `-shm`/`-journal` noise. Cursor logic (`event_rowid`/`event_id` in `scan_database`) stays authoritative. |
-| Cursor | `~/.cursor/projects` | |
+| Cursor | `~/.cursor/projects`, `$CURSOR_DATA_DIR/projects` | |
 | Pi | Pi's selected sessions directory plus `pi_paths` | Watch the agent directory for settings changes and glob prefixes for new stores. |
 | OMP | `~/.omp/agent/sessions`, profiles root, `XDG_DATA_HOME` variant | |
 | OpenClaw | `~/.openclaw`, `~/.clawdbot` state dirs | |
 | Copilot | `COPILOT_HOME` / `~/.copilot` session root | |
 | Grok | `GROK_HOME` / `~/.grok/sessions` | |
 | Jcode | `JCODE_HOME` / `~/.jcode/sessions` | Single-JSON files: atomic reparse rule already exists; event just triggers it sooner. |
-| Muse | `MUSE_HOME` / `~/.local/share/muse/sessions` | |
+| Muse | `~/.local/share/muse/sessions`, `$XDG_DATA_HOME/muse/sessions` | Memex-specific session and data overrides take precedence. |
 | Hermes | `HERMES_HOME` profiles | Watch profile stores for `state.db` and WAL changes. |
-| Kiro, Kimi | Session directories | Include session metadata changes. |
+| Kiro, Kimi | Session directories under the default or configured homes (`KIRO_HOME`, `KIMI_CODE_HOME`) | Include session metadata changes. |
 | Antigravity | Configured profiles and glob prefixes | Reconcile projections for the same conversation. |
 | ZCode, KiloCode, goose | Directories containing `cli/db/db.sqlite`, `kilo.db` and `sessions.db` respectively | Route WAL events to the owning database. |
 | Bob | `MEMEX_BOB_DB` parents / `~/.bob/db` | One shared database; tasks are virtual `<db>/<task_id>` paths. Main-file, WAL and journal events route to the database and narrow the refresh to a Bob task diff (no other source is rescanned). Ignore `-shm`. |

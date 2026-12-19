@@ -5673,7 +5673,7 @@ fn enrich_session_titles(index: &SearchIndex, sessions: &mut [SessionSummary]) {
     let titles = crate::analytics::SessionTitleLookup::new(
         sessions
             .iter()
-            .map(|session| (session.source, &session.session_id)),
+            .map(|session| (session.source, &session.session_id, &session.source_path)),
     );
     for session in sessions {
         let opening = session

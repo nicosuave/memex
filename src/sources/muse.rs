@@ -35,8 +35,19 @@ pub fn sessions_root() -> PathBuf {
         .unwrap_or_else(|| super::common::home().join(".local/share/muse/sessions"))
 }
 
+pub(crate) fn session_roots() -> Vec<PathBuf> {
+    let root = sessions_root();
+    if ["MUSE_SESSIONS_DIR", "MUSE_DATA_DIR", "MUSE_HOME"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        return vec![root];
+    }
+    super::common::with_data_dir(root, "XDG_DATA_HOME", "muse/sessions")
+}
+
 pub fn discover(walk: Option<&mut crate::ingest::directories::StampedWalk>) -> Vec<SourceFile> {
-    discover_in(&[sessions_root()], walk)
+    discover_in(&session_roots(), walk)
 }
 
 pub(crate) fn discover_in(

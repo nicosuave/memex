@@ -13,7 +13,8 @@ use walkdir::WalkDir;
 pub const VERSIONS: ParserVersions = ParserVersions {
     identity: 1,
     index: 1,
-    usage: 1,
+    // Track project and session attribution in summary.json.
+    usage: 2,
 };
 
 pub fn matches_path(path: &str) -> bool {
@@ -493,10 +494,12 @@ fn json_text(value: &Value) -> String {
     }
 }
 
-pub(crate) fn parse_usage_file(path: &Path) -> Result<Vec<UsageEvent>> {
+pub(crate) fn parse_usage_file(path: &Path) -> Result<super::UsageParseOutput> {
     let file = File::open(path)?;
     let mmap = super::common::map_sequential(&file)?;
     let source_path: Arc<str> = Arc::from(path.to_string_lossy());
+    let summary_path =
+        super::UsageDependency::from_path_or_absent(&path.with_file_name("summary.json"));
     let summary = read_summary(path);
     let project = summary
         .project
@@ -569,7 +572,11 @@ pub(crate) fn parse_usage_file(path: &Path) -> Result<Vec<UsageEvent>> {
             order += 1;
         }
     }
-    Ok(events)
+    Ok(super::UsageParseOutput {
+        events,
+        cacheable: true,
+        deps: vec![summary_path],
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -720,7 +727,9 @@ mod tests {
         )
         .unwrap();
 
-        let events = parse_usage_file(&session.join("updates.jsonl")).unwrap();
+        let events = parse_usage_file(&session.join("updates.jsonl"))
+            .unwrap()
+            .events;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].source, "grok");
         assert_eq!(events[0].model.as_deref(), Some("grok-test"));

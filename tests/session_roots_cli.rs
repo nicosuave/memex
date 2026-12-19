@@ -32,6 +32,13 @@ fn assert_audit_counts(home: &Path, sources: &[&str], expected: impl Fn(&str) ->
         let report = reports.iter().find(|row| row["source"] == *source).unwrap();
         assert_eq!(report["files"], expected(source), "{source} audit");
         assert_eq!(report["unreadable_files"], 0, "{source} audit");
+        if *source == "opencode" {
+            // Count each legacy JSON document once, regardless of formatting,
+            // and never interpret SQLite pages as messages.
+            assert_eq!(report["valid_json_lines"], 1);
+            assert_eq!(report["malformed_json_lines"], 0);
+            assert_eq!(report["semantic_types"]["user"], 1);
+        }
     }
 }
 
@@ -138,7 +145,11 @@ fn configured_database_roots_supplement_defaults_and_survive_rebuild() {
     fs::create_dir_all(&parts).unwrap();
     fs::write(
         session.join("msg_legacy.json"),
-        r#"{"id":"msg_legacy","role":"user","time":{"created":1}}"#,
+        r#"{
+            "id": "msg_legacy",
+            "role": "user",
+            "time": {"created": 1}
+        }"#,
     )
     .unwrap();
     fs::write(
@@ -334,6 +345,52 @@ fn configured_transcript_archives_survive_rebuild_without_provider_environment()
         actual.sort();
         assert_eq!(actual, expected, "{command:?} returned {indexed}");
     }
+}
+
+#[test]
+fn combined_pi_and_omp_index_and_audit_share_one_archive_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    fs::create_dir(home.join(".memex")).unwrap();
+    fs::create_dir(home.join("shared")).unwrap();
+    std::os::unix::fs::symlink(home.join("shared"), home.join("alias")).unwrap();
+    fs::write(
+        home.join(".memex/config.toml"),
+        "auto_index_on_search = false\npi_paths = ['~/shared']\nomp_paths = ['~/alias']\n",
+    )
+    .unwrap();
+    fs::write(
+        home.join("shared/session.jsonl"),
+        include_str!("../fixtures/trajectory_parity/omp.jsonl"),
+    )
+    .unwrap();
+    assert_audit_counts(home, &["pi", "omp"], |source| u64::from(source == "omp"));
+    run(
+        home,
+        &[
+            "index",
+            "--only-source",
+            "pi",
+            "--only-source",
+            "omp",
+            "--no-embeddings",
+        ],
+    );
+    let output = run(
+        home,
+        &[
+            "search",
+            "Inspect the project",
+            "--role",
+            "user",
+            "--machine",
+            "local",
+            "--format",
+            "jsonl",
+        ],
+    );
+    let hit: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(hit["source"], "omp");
 }
 
 #[test]

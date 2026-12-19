@@ -28,11 +28,12 @@ pub fn audit_installed_sources(
     let paths =
         |files: Vec<super::SourceFile>| files.into_iter().map(|file| file.path).collect::<Vec<_>>();
     let mut reports = Vec::new();
+    let resolve = config.extra_paths.resolver(source.is_none());
     for kind in SourceKind::ALL {
         if source.is_some_and(|filter| !filter.matches(kind)) {
             continue;
         }
-        let roots = config.extra_paths.roots(kind);
+        let roots = resolve(kind);
         let files = match kind {
             SourceKind::Claude => super::claude::usage_files(&config.claude_sources()),
             SourceKind::Codex => paths(super::codex::discover_rollouts(&roots, None)),
@@ -106,8 +107,8 @@ fn audit_files(source: SourceKind, files: &[PathBuf]) -> SourceAudit {
             continue;
         };
 
-        if source == SourceKind::Jcode {
-            audit_jcode_file(file, &mut audit);
+        if matches!(source, SourceKind::Jcode | SourceKind::Opencode) {
+            audit_json_document(source, file, &mut audit);
             continue;
         }
         let reader: Box<dyn BufRead> = if super::common::is_zstd(path) {
@@ -133,32 +134,15 @@ fn audit_files(source: SourceKind, files: &[PathBuf]) -> SourceAudit {
                 audit.malformed_json_lines += 1;
                 continue;
             };
-            let Some(object) = value.as_object() else {
-                audit.non_object_json_lines += 1;
-                continue;
-            };
-            audit.valid_json_lines += 1;
-            let top_level = object
-                .get("type")
-                .or_else(|| object.get("kind"))
-                .or_else(|| object.get("role"))
-                .and_then(Value::as_str)
-                .unwrap_or("<missing>");
-            increment(&mut audit.top_level_types, top_level);
-            if let Some(version) = extract_producer_version(&value, source) {
-                increment(&mut audit.producer_versions, &version);
-            }
-            record_semantics(source, &value, top_level, &mut audit);
+            audit_value(source, &value, &mut audit);
         }
     }
     audit
 }
 
-/// Audit a Jcode session file as a single JSON document. Jcode sessions are
-/// whole objects with roles/content under `messages`, not JSONL transcripts,
-/// so per-line parsing would report no semantics (compact files) or mostly
-/// malformed lines (pretty-printed files).
-fn audit_jcode_file(file: std::fs::File, audit: &mut SourceAudit) {
+/// Jcode session files and legacy OpenCode messages each contain a single
+/// JSON document, which may be pretty-printed across multiple lines.
+fn audit_json_document(source: SourceKind, file: std::fs::File, audit: &mut SourceAudit) {
     let mut bytes = Vec::new();
     let mut file = file;
     if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() {
@@ -169,6 +153,10 @@ fn audit_jcode_file(file: std::fs::File, audit: &mut SourceAudit) {
         audit.malformed_json_lines += 1;
         return;
     };
+    audit_value(source, &value, audit);
+}
+
+fn audit_value(source: SourceKind, value: &Value, audit: &mut SourceAudit) {
     let Some(doc) = value.as_object() else {
         audit.non_object_json_lines += 1;
         return;
@@ -178,11 +166,23 @@ fn audit_jcode_file(file: std::fs::File, audit: &mut SourceAudit) {
         .get("type")
         .or_else(|| doc.get("kind"))
         .and_then(Value::as_str)
-        .unwrap_or("document");
+        .unwrap_or_else(|| {
+            if source == SourceKind::Jcode {
+                "document"
+            } else {
+                doc.get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<missing>")
+            }
+        });
     increment(&mut audit.top_level_types, top_level);
-    if let Some(version) = extract_producer_version(&value, SourceKind::Jcode) {
+    if let Some(version) = extract_producer_version(value, source) {
         increment(&mut audit.producer_versions, &version);
     }
+    record_semantics(source, value, top_level, audit);
+}
+
+fn record_jcode_semantics(doc: &Value, audit: &mut SourceAudit) {
     if let Some(messages) = doc.get("messages").and_then(|v| v.as_array()) {
         for message in messages {
             let Some(object) = message.as_object() else {
@@ -270,9 +270,7 @@ fn record_semantics(source: SourceKind, value: &Value, top_level: &str, audit: &
             }
             record_content_blocks(value.get("content"), audit);
         }
-        // Jcode files are audited whole-document in `audit_jcode_file` and never
-        // reach the per-line path.
-        SourceKind::Jcode => {}
+        SourceKind::Jcode => record_jcode_semantics(value, audit),
         SourceKind::Kiro => {
             if let Some(kind) = value.pointer("/payload/type").and_then(Value::as_str) {
                 increment(&mut audit.semantic_types, kind);
@@ -321,7 +319,7 @@ fn record_semantics(source: SourceKind, value: &Value, top_level: &str, audit: &
                 increment(&mut audit.semantic_types, "tool_calls");
             }
         }
-        // Bob never reaches here: it contributes no files to the audit.
+        // Bob databases are counted but skipped before JSON parsing.
         SourceKind::Bob => {}
         // Zcode sessions are SQLite rows, not per-line JSON documents.
         SourceKind::Zcode => {}

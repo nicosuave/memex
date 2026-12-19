@@ -307,10 +307,10 @@ macro_rules! session_paths {
                 }
             }
 
-            fn entries(&self) -> impl Iterator<Item = (&'static str, &String)> {
-                [$( (stringify!($field), &self.$field), )+]
+            fn entries_mut(&mut self) -> impl Iterator<Item = (&'static str, &mut String)> {
+                [$( (stringify!($field), &mut self.$field), )+]
                     .into_iter()
-                    .flat_map(|(key, paths)| paths.iter().map(move |p| (key, p)))
+                    .flat_map(|(key, paths)| paths.iter_mut().map(move |p| (key, p)))
             }
         }
     };
@@ -337,6 +337,50 @@ session_paths! {
 }
 
 impl ExtraSessionPaths {
+    /// Pi and Oh My Pi share a transcript format and PI_CODING_AGENT_DIR.
+    /// Resolve them together only for combined scans so one store never
+    /// contributes two copies. A single-source scan honors its own roots.
+    pub(crate) fn resolver(&self, combine_pi: bool) -> impl Fn(SourceKind) -> Vec<PathBuf> + '_ {
+        let shared = std::cell::LazyCell::new(|| {
+            let mut pi = self.roots(SourceKind::Pi);
+            let key = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+            let pi_keys = pi.iter().map(|p| key(p)).collect::<HashSet<_>>();
+            let extra = expand_paths(
+                Vec::new(),
+                &self.omp_paths,
+                &crate::sources::common::home(),
+                std::convert::identity,
+            );
+            let explicit_omp = extra.iter().map(|p| key(p)).collect::<HashSet<_>>();
+            let mut omp = crate::sources::omp::session_roots();
+            omp.extend(extra);
+            let mut omp = unique_roots(omp);
+            let mut owned_by_omp = HashSet::new();
+            omp.retain(|path| {
+                let resolved = key(path);
+                if !pi_keys.contains(&resolved) {
+                    return true;
+                }
+                if crate::sources::omp::matches_path(&path.to_string_lossy())
+                    || explicit_omp.contains(&resolved)
+                {
+                    owned_by_omp.insert(resolved);
+                    return true;
+                }
+                false
+            });
+            if !owned_by_omp.is_empty() {
+                pi.retain(|path| !owned_by_omp.contains(&key(path)));
+            }
+            (pi, omp)
+        });
+        move |source| match source {
+            SourceKind::Pi if combine_pi => shared.0.clone(),
+            SourceKind::Omp if combine_pi => shared.1.clone(),
+            _ => self.roots(source),
+        }
+    }
+
     /// Prefer native spellings so adding an alias of a live store doesn't
     /// change the path used in the index and checkpoints.
     pub(crate) fn roots(&self, source: SourceKind) -> Vec<PathBuf> {
@@ -344,7 +388,7 @@ impl ExtraSessionPaths {
         let mut roots = match source {
             SourceKind::Codex => codex::homes(),
             SourceKind::Opencode => opencode::data_roots(),
-            SourceKind::Cursor => vec![cursor::projects_root()],
+            SourceKind::Cursor => cursor::project_roots(),
             SourceKind::Pi => vec![pi::sessions_root()],
             SourceKind::OpenClaw => openclaw::state_dirs(),
             SourceKind::Copilot => vec![copilot::root()],
@@ -352,10 +396,10 @@ impl ExtraSessionPaths {
             SourceKind::Grok => vec![grok::root()],
             SourceKind::Hermes => hermes::profile_roots(),
             SourceKind::Jcode => vec![jcode::sessions_root()],
-            SourceKind::Muse => vec![muse::sessions_root()],
+            SourceKind::Muse => muse::session_roots(),
             SourceKind::Bob => bob::database_paths(),
             SourceKind::Zcode => zcode::roots(),
-            SourceKind::Kiro => vec![kiro::sessions_root()],
+            SourceKind::Kiro => kiro::session_roots(),
             SourceKind::Kilocode => kilocode::roots(),
             SourceKind::Kimi => vec![kimi::sessions_root()],
             SourceKind::Goose => goose::roots(),
@@ -380,7 +424,18 @@ impl ExtraSessionPaths {
             roots.extend(dirs.into_iter().map(|dir| dir.join("bob.db")));
             return unique_roots(roots);
         }
-        expand_paths(roots, patterns, &common::home(), std::convert::identity)
+        let mut roots = expand_paths(roots, patterns, &common::home(), std::convert::identity);
+        // Two different archive directories can link to the same database.
+        // Keep the original directory spelling for checkpoints and watches.
+        let database: fn(&Path) -> PathBuf = match source {
+            SourceKind::Goose => goose::database_path,
+            SourceKind::Kilocode => kilocode::database_path,
+            SourceKind::Zcode => zcode::database_path,
+            _ => return roots,
+        };
+        let mut seen = HashSet::new();
+        roots.retain(|dir| fs::canonicalize(database(dir)).map_or(true, |path| seen.insert(path)));
+        roots
     }
 }
 
@@ -787,23 +842,23 @@ impl UserConfig {
             });
         }
         let contents = std::fs::read_to_string(path)?;
-        let config = UserConfig {
+        let mut config = UserConfig {
             data_root,
             ..toml::from_str::<UserConfig>(&contents)?
         };
         let claude = config
             .claude_paths
-            .iter()
+            .iter_mut()
             .flatten()
             .map(|p| ("claude_paths", p));
         let antigravity = config
             .antigravity_paths
-            .iter()
+            .iter_mut()
             .flatten()
-            .map(|p| ("antigravity_paths", &p.path));
+            .map(|p| ("antigravity_paths", &mut p.path));
         for (key, pattern) in claude
             .chain(antigravity)
-            .chain(config.extra_paths.entries())
+            .chain(config.extra_paths.entries_mut())
         {
             if key != "claude_paths"
                 && watch_prefix(Path::new(pattern.trim()))
@@ -825,6 +880,19 @@ impl UserConfig {
                     globset::Glob::new(&text)
                         .map_err(|error| anyhow!("{key} entry {pattern:?}: {error}"))?;
                 }
+            }
+            // A relative archive must refer to the same files in the daemon,
+            // the interactive CLI and a rebuild launched from another directory.
+            // Preserve the existing Claude and Antigravity profile semantics.
+            let path = Path::new(pattern.trim());
+            if !matches!(key, "claude_paths" | "antigravity_paths")
+                && path.is_relative()
+                && !path.starts_with("~")
+            {
+                *pattern = std::path::absolute(paths.root.join(path))?
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow!("{key} needs a UTF-8 config directory"))?;
             }
         }
         Ok(config)
@@ -1404,6 +1472,17 @@ mod tests {
             ]
         );
         assert_eq!(config.claude_sources(), [home.join("claude/projects")]);
+        fs::create_dir_all(paths.root.join("relative/work/pi")).unwrap();
+        fs::write(&config_file, "pi_paths = ['relative/*/pi']").unwrap();
+        let config = UserConfig::load(&paths).unwrap();
+        assert_eq!(
+            config.extra_paths.roots(SourceKind::Pi).last(),
+            Some(&paths.root.join("relative/work/pi"))
+        );
+        assert_eq!(
+            glob_watch_roots(&config.extra_paths.pi_paths).next(),
+            Some(paths.root.join("relative"))
+        );
         for key in ["codex_paths", "pi_paths"] {
             for pattern in ["", "~/profiles/[", "~/profiles/**/store", "*/store"] {
                 fs::write(&config_file, format!("{key} = [{pattern:?}]")).unwrap();
@@ -1414,6 +1493,96 @@ mod tests {
                         .contains(key)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn native_profile_directories_supplement_existing_stores() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _pinned = crate::test_support::pin_source_roots(temp.path());
+        let _env = EnvVarGuard::set(&[
+            ("KIRO_SESSIONS_DIR", None),
+            ("KIRO_HOME", temp.path().join("KIRO_HOME").to_str()),
+            ("MUSE_SESSIONS_DIR", None),
+            ("MUSE_DATA_DIR", None),
+            ("MUSE_HOME", None),
+            ("OPENCODE_DATA_DIR", None),
+            ("PI_CONFIG_DIR", None),
+        ]);
+        let paths = ExtraSessionPaths::default();
+        let xdg = temp.path().join("XDG_DATA_HOME");
+        let profile = xdg.join("omp/profiles/team/sessions");
+        fs::create_dir_all(&profile).unwrap();
+        assert!(paths.roots(SourceKind::Omp).contains(&profile));
+        assert!(
+            paths
+                .roots(SourceKind::Omp)
+                .contains(&temp.path().join("PI_CODING_AGENT_DIR/sessions"))
+        );
+        for (source, suffix, custom) in [
+            (
+                SourceKind::Kiro,
+                ".kiro/sessions",
+                temp.path().join("KIRO_HOME/sessions"),
+            ),
+            (
+                SourceKind::Cursor,
+                ".cursor/projects",
+                temp.path().join("CURSOR_DATA_DIR/projects"),
+            ),
+            (
+                SourceKind::Muse,
+                ".local/share/muse/sessions",
+                xdg.join("muse/sessions"),
+            ),
+            (
+                SourceKind::Opencode,
+                ".local/share/opencode",
+                xdg.join("opencode"),
+            ),
+        ] {
+            assert_eq!(
+                paths.roots(source),
+                [crate::sources::common::home().join(suffix), custom]
+            );
+        }
+        let _home = EnvVarGuard::set_os(&[(
+            "KIRO_HOME",
+            Some(crate::sources::common::home().as_os_str()),
+        )]);
+        assert_eq!(paths.roots(SourceKind::Kiro).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_aliases_in_different_directories_keep_the_first_spelling() {
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _pinned = crate::test_support::pin_source_roots(temp.path());
+        let paths: ExtraSessionPaths = toml::from_str(
+            r#"
+            goose_paths = ["~/original", "~/alias"]
+            kilocode_paths = ["~/original", "~/alias"]
+            zcode_paths = ["~/original", "~/alias"]
+        "#,
+        )
+        .unwrap();
+        let home = temp.path().join("HOME");
+        for (source, file) in [
+            (SourceKind::Goose, "sessions.db"),
+            (SourceKind::Kilocode, "kilo.db"),
+            (SourceKind::Zcode, "cli/db/db.sqlite"),
+        ] {
+            let original = home.join("original").join(file);
+            let alias = home.join("alias").join(file);
+            fs::create_dir_all(original.parent().unwrap()).unwrap();
+            fs::create_dir_all(alias.parent().unwrap()).unwrap();
+            fs::write(&original, []).unwrap();
+            std::os::unix::fs::symlink(original, alias).unwrap();
+            let roots = paths.roots(source);
+            assert!(roots.contains(&home.join("original")));
+            assert!(!roots.contains(&home.join("alias")));
         }
     }
 

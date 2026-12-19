@@ -293,6 +293,174 @@ fn extra_session_roots_invalidate_retained_and_disk_usage() {
 }
 
 #[test]
+fn shared_pi_agent_directory_counts_once_in_combined_usage() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let _env = crate::test_support::pin_source_roots(temp.path());
+    let _pi = crate::test_support::EnvVarGuard::set(&[("PI_CODING_AGENT_SESSION_DIR", None)]);
+    let dir = temp.path().join("PI_CODING_AGENT_DIR/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("session.jsonl"),
+        r#"{"type":"message","id":"a1","timestamp":"2026-07-03T01:02:05Z","message":{"role":"assistant","usage":{"input":10,"output":4}}}"#
+    ).unwrap();
+    let mut query = UsageQuery {
+        include_events: true,
+        cache_path: Some(temp.path().join("usage.sqlite")),
+        ..Default::default()
+    };
+    let assert_one = |query: &UsageQuery, expected: &str| {
+        let report = scan_usage(query).unwrap();
+        assert_eq!(report.total_tokens, 14);
+        assert_eq!(report.details[0].source, expected);
+    };
+    assert_one(&query, "pi");
+    query.extra_paths.omp_paths = vec![dir.display().to_string()];
+    assert_one(&query, "omp");
+    query.source = Some(SourceFilter::Pi);
+    assert_one(&query, "pi");
+}
+
+#[test]
+fn removing_a_root_drops_facts_even_when_its_blob_was_never_saved() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let _env = crate::test_support::pin_source_roots(temp.path());
+    let _writer = bob_usage_database(&temp.path().join("HOME/extra/bob.db"));
+    let path = temp.path().join("cache.sqlite3");
+    let cache = super::cache::UsageCache::open(&path).unwrap();
+    cache
+        .connection
+        .execute_batch(
+            "CREATE TRIGGER fail_blob BEFORE INSERT ON usage_file_cache
+         BEGIN SELECT RAISE(ABORT, 'simulated blob failure'); END;",
+        )
+        .unwrap();
+    let mut query = UsageQuery {
+        source: Some(SourceFilter::Bob),
+        cache_path: Some(path),
+        extra_paths: toml::from_str(r#"bob_paths = ["~/extra"]"#).unwrap(),
+        ..UsageQuery::default()
+    };
+    let report = scan_usage(&query).unwrap();
+    assert_eq!(report.total_tokens, 120);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("simulated blob failure"))
+    );
+    cache
+        .connection
+        .execute_batch("DROP TRIGGER fail_blob")
+        .unwrap();
+    query.extra_paths = Default::default();
+    assert_eq!(scan_usage(&query).unwrap().total_tokens, 0);
+    // The next cold query reads the new disk checkpoint directly.
+    assert_eq!(scan_usage(&query).unwrap().total_tokens, 0);
+}
+
+#[test]
+fn retained_extra_database_without_disk_cache_observes_wal_only_commits() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let _env = crate::test_support::pin_source_roots(temp.path());
+    let database = temp.path().join("HOME/extra/bob.db");
+    let writer = bob_usage_database(&database);
+    let query = UsageQuery {
+        source: Some(SourceFilter::Bob),
+        memo_ttl_ms: 60_000,
+        extra_paths: toml::from_str(r#"bob_paths = ["~/extra"]"#).unwrap(),
+        ..UsageQuery::default()
+    };
+    let stamp = super::scan::usage_file_metadata(&database).unwrap();
+    assert_eq!(scan_usage(&query).unwrap().total_tokens, 120);
+    writer.execute("DELETE FROM messages", []).unwrap();
+    assert_eq!(super::scan::usage_file_metadata(&database).unwrap(), stamp);
+    expire(&query);
+    assert_eq!(scan_usage(&query).unwrap().total_tokens, 0);
+}
+
+#[test]
+fn restored_archive_metadata_updates_usage_without_changing_transcripts() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let _env = crate::test_support::pin_source_roots(temp.path());
+    let home = temp.path().join("HOME");
+    let grok = home.join("grok/sessions/session");
+    let kimi = home.join("kimi/workspace/session");
+    fs::create_dir_all(&grok).unwrap();
+    fs::create_dir_all(kimi.join("agents/main")).unwrap();
+    fs::create_dir_all(kimi.join("session-meta")).unwrap();
+    fs::write(
+        grok.join("updates.jsonl"),
+        r#"{"params":{"update":{"sessionUpdate":"turn_completed","usage":{"inputTokens":10}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        kimi.join("agents/main/wire.jsonl"),
+        r#"{"type":"usage.record","usage":{"inputOther":10}}"#,
+    )
+    .unwrap();
+    for (source, metadata, contents, project) in [
+        (
+            SourceFilter::Grok,
+            grok.join("summary.json"),
+            r#"{"info":{"cwd":"/work/repo"}}"#,
+            "repo",
+        ),
+        (
+            SourceFilter::Kimi,
+            kimi.join("session-meta/state.json"),
+            r#"{"cwd":"/work/repo"}"#,
+            "/work/repo",
+        ),
+    ] {
+        let query = UsageQuery {
+            source: Some(source),
+            cache_path: Some(temp.path().join("cache.sqlite3")),
+            extra_paths: toml::from_str("grok_paths = ['~/grok']\nkimi_paths = ['~/kimi']")
+                .unwrap(),
+            include_events: true,
+            ..UsageQuery::default()
+        };
+        let current = || scan_usage(&query).unwrap().details.remove(0).project;
+        assert_eq!(current(), None);
+        fs::write(&metadata, contents).unwrap();
+        assert_eq!(current().as_deref(), Some(project));
+        assert_eq!(current().as_deref(), Some(project));
+        fs::remove_file(metadata).unwrap();
+        assert_eq!(current(), None);
+    }
+}
+
+#[test]
+fn opencode_archive_order_changes_the_duplicate_winner_on_disk() {
+    let _guard = env_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let _env = crate::test_support::pin_source_roots(temp.path());
+    for (root, input) in [("work", 10), ("archive", 20)] {
+        let dir = temp
+            .path()
+            .join("HOME")
+            .join(root)
+            .join("storage/message/session");
+        fs::create_dir_all(&dir).unwrap();
+        let message = serde_json::json!({"id": "same", "tokens": {"input": input}});
+        fs::write(dir.join("message.json"), message.to_string()).unwrap();
+    }
+    let mut query = UsageQuery {
+        source: Some(SourceFilter::Opencode),
+        cache_path: Some(temp.path().join("cache.sqlite3")),
+        extra_paths: toml::from_str(r#"opencode_paths = ["~/work", "~/archive"]"#).unwrap(),
+        ..UsageQuery::default()
+    };
+    assert_eq!(scan_usage(&query).unwrap().total_tokens, 10);
+    query.extra_paths.opencode_paths.reverse();
+    assert_eq!(scan_usage(&query).unwrap().total_tokens, 20);
+    assert_eq!(scan_usage(&query).unwrap().total_tokens, 20);
+}
+
+#[test]
 fn retaining_queries_distinguish_claude_roots_in_partitions_and_merged_views() {
     use super::snapshot::{USAGE_SCAN_LOCK, lock_merged};
 

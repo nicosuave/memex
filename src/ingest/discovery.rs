@@ -31,7 +31,9 @@ pub(super) fn discover_transcripts(
 
     let full_scan = selected.is_none();
     let mut files = selected.unwrap_or_default().to_vec();
-    let roots = |source| options.extra_paths.roots(source);
+    let roots = options
+        .extra_paths
+        .resolver(options.include_pi && options.include_omp);
     // Browser acquisition is explicit; normal indexing only reads durable snapshots.
     if full_scan {
         files.extend(crate::browser_history::discover(
@@ -391,6 +393,9 @@ fn discovery_fingerprint(options: &IngestOptions) -> String {
     }
     // Only these sources reuse directory listings. Preserve existing stamps without
     // extra paths and distinguish source boundaries when configured.
+    let resolve = options
+        .extra_paths
+        .resolver(options.include_pi && options.include_omp);
     for (source, enabled) in [
         (SourceKind::Codex, options.include_codex),
         (SourceKind::Pi, options.include_pi),
@@ -401,7 +406,7 @@ fn discovery_fingerprint(options: &IngestOptions) -> String {
         if configured && !enabled {
             continue;
         }
-        let roots = options.extra_paths.roots(source);
+        let roots = resolve(source);
         let directories = if source == SourceKind::Codex {
             crate::sources::codex::rollout_roots(&roots)
         } else {
@@ -441,11 +446,7 @@ pub(crate) fn start_journal_replay(
     paths: &Paths,
     options: &IngestOptions,
 ) -> journal::ReplayHandle {
-    let roots = crate::watch::watch_roots(options)
-        .into_iter()
-        .filter(|root| root.exists())
-        .collect::<Vec<_>>();
-    let fingerprint = journal_fingerprint(options, &roots);
+    let (roots, fingerprint) = journal_targets(options);
     let state_path = paths.state.join("ingest.json");
     journal::ReplayHandle::spawn(roots, fingerprint, move |fingerprint| {
         CheckpointReader::open(&state_path)
@@ -525,11 +526,11 @@ fn journal_hints(
     Ok((cursor, hints))
 }
 
-/// A cursor is only meaningful for the roots that existed when it was captured: a root that
-/// appears later was never watched and needs a walk.
-fn journal_fingerprint(options: &IngestOptions, roots: &[PathBuf]) -> String {
+/// FSEvents needs canonical directories, but checkpoints use the configured spelling.
+/// A new root or a symlink retargeted to an existing archive must invalidate the cursor.
+fn journal_targets(options: &IngestOptions) -> (Vec<PathBuf>, String) {
     let mut hash = Sha256::new();
-    hash.update(b"memex-journal-v1");
+    hash.update(b"memex-journal-v2");
     hash.update(discovery_fingerprint(options).as_bytes());
     // Different globs and changes in profile priority can share the same watch parent.
     for source in options.enabled_session_sources() {
@@ -547,12 +548,19 @@ fn journal_fingerprint(options: &IngestOptions, roots: &[PathBuf]) -> String {
             hash.update(bytes);
         }
     }
-    for root in roots.iter().filter(|root| root.exists()) {
-        let bytes = root.as_os_str().as_encoded_bytes();
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(bytes);
+    let mut targets = Vec::new();
+    for root in crate::watch::watch_roots(options) {
+        let Ok(target) = root.canonicalize() else {
+            continue;
+        };
+        for path in [&root, &target] {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+        targets.push(target);
     }
-    format!("{:x}", hash.finalize())
+    (targets, format!("{:x}", hash.finalize()))
 }
 
 pub(super) fn modified_ns(metadata: &std::fs::Metadata) -> Option<i64> {
@@ -888,7 +896,7 @@ pub(super) fn is_not_found(error: &anyhow::Error) -> bool {
 }
 
 pub(super) struct OpenCodeDiscovery {
-    pub session_links: HashMap<String, crate::sources::opencode::SessionLinks>,
+    pub session_links: HashMap<PathBuf, crate::sources::opencode::SessionLinks>,
     pub ready_databases: Vec<PreparedOpencodeDatabase>,
     pub ready_owned_sessions: HashMap<String, HashSet<String>>,
     pub diagnostics: crate::sources::ParseDiagnostics,
@@ -1687,7 +1695,22 @@ pub(super) fn discover_opencode(
                 }
             }
         }
-        opencode_ready_databases.sort_by(|left, right| left.path.cmp(&right.path));
+        // The first ready database claims a duplicate session. Follow the
+        // same root order as usage (live stores before extra archives), keeping
+        // the path order from planning for databases in the same directory.
+        if roots.len() > 1 {
+            let priority = roots
+                .iter()
+                .enumerate()
+                .map(|(index, root)| (root.as_path(), index))
+                .collect::<HashMap<_, _>>();
+            opencode_ready_databases.sort_by_key(|database| {
+                database
+                    .path
+                    .parent()
+                    .and_then(|root| priority.get(root).copied())
+            });
+        }
 
         // A missing root is not a successful inventory of its databases.
         // A first publication can have pending scopes but no saved owner yet.
@@ -1919,7 +1942,7 @@ pub(super) fn discover_opencode(
             tasks.push(task);
         }
         if !tasks.is_empty() {
-            session_links = crate::sources::opencode::session_links_by_id_from_roots(&roots);
+            session_links = crate::sources::opencode::session_links_by_path(&roots);
         }
     }
 
@@ -2003,7 +2026,7 @@ pub(super) struct PreparedRefresh {
     pub opencode_diagnostics: crate::sources::ParseDiagnostics,
     pub opencode_scope_targets: Vec<SessionScope>,
     pub opencode_session_cwds: HashMap<SessionScope, String>,
-    pub opencode_session_links: HashMap<String, crate::sources::opencode::SessionLinks>,
+    pub opencode_session_links: HashMap<PathBuf, crate::sources::opencode::SessionLinks>,
     pub recover_embeddings: bool,
     pub reconcile_pending_vector_ids: bool,
     pub delete_paths: Vec<String>,

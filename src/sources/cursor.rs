@@ -34,8 +34,12 @@ pub fn projects_root() -> PathBuf {
     super::common::home().join(".cursor/projects")
 }
 
+pub(crate) fn project_roots() -> Vec<PathBuf> {
+    super::common::with_data_dir(projects_root(), "CURSOR_DATA_DIR", "projects")
+}
+
 pub fn discover_transcripts() -> Vec<SourceFile> {
-    discover_in(&[projects_root()])
+    discover_in(&project_roots())
 }
 
 pub(crate) fn discover_in(roots: &[PathBuf]) -> Vec<SourceFile> {
@@ -70,19 +74,18 @@ pub fn transcript_id(path: &Path) -> String {
 }
 
 pub fn session_id_from_path(path: &Path) -> String {
-    let components = path.components().collect::<Vec<_>>();
-    for (index, component) in components.iter().enumerate() {
-        if component.as_os_str().to_str() == Some("agent-transcripts")
-            && let Some(session) = components
-                .get(index + 1)
-                .and_then(|component| Path::new(component.as_os_str()).file_stem())
-                .and_then(|stem| stem.to_str())
-                .filter(|stem| !stem.is_empty())
-        {
-            return session.to_string();
-        }
-    }
-    crate::sources::codex::session_id_from_path(path).unwrap_or_else(|| transcript_id(path))
+    path.ancestors()
+        .find(|child| {
+            child
+                .parent()
+                .is_some_and(|p| p.ends_with("agent-transcripts"))
+        })
+        .and_then(Path::file_stem)
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_string)
+        .or_else(|| crate::sources::codex::session_id_from_path(path))
+        .unwrap_or_else(|| transcript_id(path))
 }
 
 pub fn project_from_path(path: &Path) -> String {
@@ -661,6 +664,15 @@ pub(crate) fn reconcile_usage(events: &mut Vec<UsageEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_parent_named_agent_transcripts_does_not_own_the_session() {
+        let path = Path::new(
+            "agent-transcripts/archive/Users-test-repo/agent-transcripts/session-id/subagents/child.jsonl",
+        );
+        assert_eq!(session_id_from_path(path), "session-id");
+        assert_eq!(project_from_path(path), "repo");
+    }
 
     #[test]
     fn nested_token_containers_are_not_recounted() {

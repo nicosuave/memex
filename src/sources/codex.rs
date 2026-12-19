@@ -57,7 +57,7 @@ pub fn homes() -> Vec<PathBuf> {
 }
 
 pub fn rollout_roots(homes: &[PathBuf]) -> Vec<PathBuf> {
-    homes
+    let roots = homes
         .iter()
         .flat_map(|home| {
             let active = home.join("sessions");
@@ -68,7 +68,10 @@ pub fn rollout_roots(homes: &[PathBuf]) -> Vec<PathBuf> {
                 vec![home.clone()]
             }
         })
-        .collect()
+        .collect();
+    // Separate homes can share a symlinked sessions directory, and a flat
+    // archive can name that directory directly.
+    crate::config::unique_roots(roots)
 }
 
 /// Codex compresses older rollouts in place, replacing `rollout-*.jsonl` with
@@ -182,14 +185,32 @@ pub fn session_titles(session_ids: &[String]) -> HashMap<String, String> {
         .collect()
 }
 
-/// Read each database's schema and prepare its lookup once for the whole batch.
+/// Match an indexed transcript to its own state database even when the
+/// archive and the active account contain copies with the same session id.
+pub(crate) fn transcript_home(path: &Path) -> Option<&Path> {
+    if is_history_path(path) {
+        return path.parent();
+    }
+    path.ancestors()
+        .find(|dir| dir.ends_with("sessions") || dir.ends_with("archived_sessions"))?
+        .parent()
+}
+
 pub fn session_title_metadata(session_ids: &[String]) -> HashMap<String, SessionTitleMetadata> {
+    session_title_metadata_in(&homes(), session_ids)
+}
+
+/// Read each database's schema and prepare its lookup once for the whole batch.
+pub(crate) fn session_title_metadata_in(
+    roots: &[PathBuf],
+    session_ids: &[String],
+) -> HashMap<String, SessionTitleMetadata> {
     let mut titles = HashMap::new();
     if session_ids.is_empty() {
         return titles;
     }
-    for home in homes() {
-        for path in state_database_paths(&home) {
+    for home in roots {
+        for path in state_database_paths(home) {
             let Ok(connection) = Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -3199,8 +3220,24 @@ not json
         fs::create_dir_all(&archived).unwrap();
         fs::write(active.join("active.jsonl"), "{}\n").unwrap();
         fs::write(archived.join("archived.jsonl"), "{}\n").unwrap();
-        let files = super::super::common::jsonl_files([active, archived]);
+        let files = discover_rollouts(&[temp.path().to_path_buf()], None);
         assert_eq!(files.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_rollout_store_keeps_first_home_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("local");
+        let archive = temp.path().join("archive");
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        fs::create_dir(&archive).unwrap();
+        let path = home.join("sessions/rollout.jsonl");
+        fs::write(&path, "{}\n").unwrap();
+        std::os::unix::fs::symlink(home.join("sessions"), archive.join("sessions")).unwrap();
+        let files = discover_rollouts(&[home, archive], None);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, path);
     }
 
     #[test]

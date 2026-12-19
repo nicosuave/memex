@@ -501,18 +501,14 @@ pub(crate) fn parse_source_file(
         SourceFilter::Copilot => {
             crate::sources::copilot::parse_usage_file(path).map(FileParse::cacheable)
         }
-        SourceFilter::Grok => {
-            crate::sources::grok::parse_usage_file(path).map(FileParse::cacheable)
-        }
+        SourceFilter::Grok => crate::sources::grok::parse_usage_file(path),
         SourceFilter::Hermes => crate::sources::hermes::parse_usage_file(path),
         SourceFilter::Bob => crate::sources::bob::parse_usage_file(path).map(FileParse::cacheable),
         SourceFilter::Zcode => crate::sources::zcode::parse_usage_file(path),
         SourceFilter::Kilocode => crate::sources::kilocode::parse_usage_file(path),
         SourceFilter::Goose => crate::sources::goose::parse_usage_file(path),
         SourceFilter::Chatgpt | SourceFilter::ClaudeAi => Ok(FileParse::cacheable(Vec::new())),
-        SourceFilter::Kimi => {
-            crate::sources::kimi::parse_usage_file(path).map(FileParse::cacheable)
-        }
+        SourceFilter::Kimi => crate::sources::kimi::parse_usage_file(path),
         SourceFilter::Jcode => {
             crate::sources::jcode::parse_usage_file(path).map(FileParse::cacheable)
         }
@@ -739,7 +735,7 @@ pub(crate) fn scan_grok(
         cache,
         warnings,
         out,
-        |path| crate::sources::grok::parse_usage_file(path).map(FileParse::cacheable),
+        crate::sources::grok::parse_usage_file,
     );
     Ok(())
 }
@@ -945,7 +941,7 @@ fn scan_kimi(
         cache,
         warnings,
         out,
-        |path| crate::sources::kimi::parse_usage_file(path).map(FileParse::cacheable),
+        crate::sources::kimi::parse_usage_file,
     );
     Ok(())
 }

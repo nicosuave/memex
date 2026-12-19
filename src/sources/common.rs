@@ -86,6 +86,23 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Keep previously indexed default stores visible when a shell also selects
+/// a different native data directory. Explicit Memex overrides take priority.
+pub(crate) fn with_data_dir(default: PathBuf, variable: &str, suffix: &str) -> Vec<PathBuf> {
+    let mut roots = vec![default];
+    if let Some(dir) = std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let path = dir.join(suffix);
+        if path != roots[0] {
+            roots.push(path);
+            return crate::config::unique_roots(roots);
+        }
+    }
+    roots
+}
+
 pub fn parse_iso_millis(input: &str) -> Option<u64> {
     DateTime::parse_from_rfc3339(input)
         .ok()

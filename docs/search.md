@@ -214,11 +214,12 @@ list of database paths with any file name, `~/` expanded); each task is indexed 
 virtual source path `<db>/<task_id>`, and sub-agent runs embedded in a task appear as their own
 sessions. A database that cannot be read is skipped with a warning and its indexed tasks are kept.
 ZCode sessions are read from `~/.zcode/cli/db/db.sqlite`, the store its SSH-attached
-agent runtimes also write on remote hosts; `ZCODE_HOME` (comma-separated state roots)
-adds extra stores, such as a synced copy from another machine.
+agent runtimes also write on remote hosts. For Memex, `ZCODE_HOME` replaces the
+default with a comma-separated list of state roots. Use `zcode_paths` to add stores.
 KiloCode CLI sessions are read from `~/.local/share/kilo/kilo.db`
-(`$XDG_DATA_HOME/kilo/kilo.db` when set); `KILO_DATA_DIR` (comma-separated state
-roots) adds extra stores. Subagent sessions are indexed under their own session id
+(`$XDG_DATA_HOME/kilo/kilo.db` when set). For Memex, `KILO_DATA_DIR` replaces the
+default with a comma-separated list of data roots. Use `kilocode_paths` to add
+stores. Subagent sessions are indexed under their own session id
 with the parent recorded, and token usage comes from the per-request counters each
 assistant message carries.
 Kimi Code sessions are read from `~/.kimi-code/sessions` (`KIMI_CODE_HOME` relocates
@@ -294,10 +295,12 @@ listings, transcript pages, and batch reads keep JSONL as their default. `show` 
 ## Source formats and indexing behavior
 
 Modern OpenCode sessions stored in `opencode*.db` under
-`~/.local/share/opencode` are discovered automatically, alongside OpenCode's
+`~/.local/share/opencode` and `$XDG_DATA_HOME/opencode` are discovered alongside OpenCode's
 legacy JSON storage. To use one or more alternate data roots, set
 `OPENCODE_DATA_DIR` to a comma-separated list of directories before running
-the installed `memex` binary.
+the installed `memex` binary. This replaces the default locations. Use
+`opencode_paths` to add directories. For duplicate session IDs in readable
+SQLite stores, Memex prefers the first root, then the first filename.
 
 OpenCode SQLite support includes legacy `message`/`part` storage and v2
 `session_message` projections with either `session_v2` or `session` metadata
