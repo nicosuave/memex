@@ -54,6 +54,7 @@ mod dream;
 mod evaluation;
 mod stats;
 mod surface;
+mod sync;
 mod why;
 use crate::dream::search::{DreamSearchHit, DreamSearchOptions, search_dreams};
 use dream::{
@@ -71,7 +72,7 @@ static TRACE_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[command(
     name = "memex",
     version,
-    help_template = "{about-with-newline}\nUsage: {usage}\n\nFind and read:\n  search       Search history and memories\n  sessions     List sessions\n  projects     List project counts and activity\n  activity     Chart conversation and token activity\n  machines     List configured machines\n  session      Read a session or batch of pages\n  show         Read a record or memory\n  context      Read surrounding records\n  why          Find recorded commit commands and prompts\n  dream        Consolidate history into cited dreams\n\nBrowse and reuse:\n  tui          Browse interactively (also the default)\n  web          Serve or open the browser\n  share        Share a session\n  transfer     Transfer a session to another agent\n\nIndex and operate:\n  index        Index history and memories; rebuild, gc, embed, stats\n  daemon       Run indexing, web, and MCP together\n  usage        Report token usage and cost\n\nIntegrate and maintain:\n  browser-history  Sync ChatGPT and Claude.ai through Chrome\n  mcp          Run the MCP server\n  skill        Manage the bundled search skill\n  rex          Install the Rex module\n  update       Update Memex and installed skills\n  debug        Retrieval evaluation\n  help         Show command help\n\nOptions:\n{options}\n{after-help}",
+    help_template = "{about-with-newline}\nUsage: {usage}\n\nFind and read:\n  search       Search history and memories\n  sessions     List sessions\n  projects     List project counts and activity\n  activity     Chart conversation and token activity\n  machines     List configured machines\n  session      Read a session or batch of pages\n  show         Read a record or memory\n  context      Read surrounding records\n  why          Find recorded commit commands and prompts\n  dream        Consolidate history into cited dreams\n\nBrowse and reuse:\n  tui          Browse interactively (also the default)\n  web          Serve or open the browser\n  share        Share a session\n  transfer     Transfer a session to another agent\n\nIndex and operate:\n  index        Index history and memories; rebuild, gc, embed, stats\n  daemon       Run indexing, web, and MCP together\n  sync         Sync sessions and search indexes with S3 or a remote directory\n  usage        Report token usage and cost\n\nIntegrate and maintain:\n  browser-history  Sync ChatGPT and Claude.ai through Chrome\n  mcp          Run the MCP server\n  skill        Manage the bundled search skill\n  rex          Install the Rex module\n  update       Update Memex and installed skills\n  debug        Retrieval evaluation\n  help         Show command help\n\nOptions:\n{options}\n{after-help}",
     about = "Search, browse, and reuse local agent history and memory",
     after_help = "\
 QUICK START:
@@ -307,6 +308,11 @@ enum Commands {
     BrowserHistory {
         #[command(subcommand)]
         command: browser_history::BrowserHistoryCommand,
+    },
+    /// Sync raw sessions and search indexes with S3 or a remote directory
+    Sync {
+        #[command(subcommand)]
+        command: sync::SyncCommand,
     },
     /// Find recorded commit commands and preceding prompts for a commit or file lines
     Why(why::WhyArgs),
@@ -1532,6 +1538,7 @@ pub fn run() -> Result<()> {
     }
     match command {
         Commands::BrowserHistory { command } => browser_history::run(command)?,
+        Commands::Sync { command } => sync::run(command)?,
         Commands::Why(args) => why::run(args)?,
         Commands::Sql(args) => crate::sql::run(args)?,
         Commands::Index {
@@ -8767,6 +8774,7 @@ fn command_reports_updates(command: &Commands) -> bool {
     !matches!(
         command,
         Commands::BrowserHistory { .. }
+            | Commands::Sync { .. }
             | Commands::Sql(_)
             | Commands::Tui { .. }
             | Commands::Update { .. }

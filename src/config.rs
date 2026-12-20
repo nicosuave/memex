@@ -647,6 +647,106 @@ pub struct UserConfig {
     /// Dream settings.
     #[serde(default)]
     pub dream: DreamConfig,
+    /// Remote object-store sync settings (`[sync]`).
+    #[serde(default)]
+    pub sync: SyncConfig,
+}
+
+/// `[sync]`: remote object-store sync (`s3://bucket/prefix` or `file:///path`) for durable
+/// raw session archives, cross-sandbox search, and session pull/restore.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SyncConfig {
+    /// Remote repository URL (`s3://bucket/prefix` or `file:///path`).
+    /// Overridden by `MEMEX_SYNC_URL`.
+    #[serde(alias = "repo")]
+    pub url: Option<String>,
+    /// Optional human-readable machine label. Overridden by `MEMEX_SYNC_LABEL`.
+    pub label: Option<String>,
+    /// Optional fleet group name (e.g. `"sandboxes"`, `"workstations"`).
+    /// Overridden by `MEMEX_SYNC_GROUP`.
+    pub group: Option<String>,
+    /// Mark this install as ephemeral (fresh UUID per push unless `MEMEX_SYNC_MACHINE_ID` is set).
+    /// Overridden by `MEMEX_SYNC_EPHEMERAL`.
+    pub ephemeral: Option<bool>,
+    /// Publish this machine's Tantivy search index during `memex sync push` (default true).
+    pub publish_index: Option<bool>,
+    /// Auto-download remote indexes up to this size in MiB; larger indexes open in range-read
+    /// mode (default 32 MiB).
+    pub auto_download_max_mib: Option<u64>,
+    /// Seconds to reuse cached remote manifests before re-listing (default 60).
+    pub manifest_cache_ttl_secs: Option<u64>,
+}
+
+impl SyncConfig {
+    pub fn resolved_url(&self) -> Option<String> {
+        std::env::var("MEMEX_SYNC_URL")
+            .ok()
+            .or_else(|| std::env::var("MEMEX_SYNC_REPO").ok())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToString::to_string)
+            })
+    }
+
+    pub fn resolved_label(&self) -> Option<String> {
+        std::env::var("MEMEX_SYNC_LABEL")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToString::to_string)
+            })
+    }
+
+    pub fn resolved_group(&self) -> Option<String> {
+        std::env::var("MEMEX_SYNC_GROUP")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToString::to_string)
+            })
+    }
+
+    pub fn is_ephemeral(&self) -> bool {
+        if let Ok(value) = std::env::var("MEMEX_SYNC_EPHEMERAL") {
+            let trimmed = value.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "1" | "true" | "yes" | "on") {
+                return true;
+            }
+            if matches!(trimmed.as_str(), "0" | "false" | "no" | "off") {
+                return false;
+            }
+        }
+        self.ephemeral.unwrap_or(false)
+    }
+
+    pub fn publish_index(&self) -> bool {
+        self.publish_index.unwrap_or(true)
+    }
+
+    pub fn auto_download_max_bytes(&self) -> u64 {
+        self.auto_download_max_mib
+            .unwrap_or(32)
+            .saturating_mul(1024 * 1024)
+    }
+
+    pub fn manifest_cache_ttl(&self) -> Duration {
+        Duration::from_secs(self.manifest_cache_ttl_secs.unwrap_or(60))
+    }
 }
 
 /// `[redaction]`: secrets removed from indexed transcript content and from content that leaves

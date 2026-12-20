@@ -85,6 +85,9 @@ pub struct SearchIndex {
     defer_merges: bool,
     bulk_rebuild: bool,
     shared_reader: Arc<OnceLock<IndexReader>>,
+    /// Unwrapped underlying directory (before Tantivy's `ManagedDirectory` strips file footers)
+    /// so remote publishing can read exact on-disk bytes for every segment file.
+    raw_directory: Option<Arc<dyn Directory>>,
 }
 
 const GENERATIONS_DIR: &str = "generations";
@@ -221,6 +224,32 @@ impl Directory for SealedDirectory {
 
     fn watch(&self, callback: WatchCallback) -> tantivy::Result<WatchHandle> {
         self.directory.watch(callback)
+    }
+}
+
+/// One immutable file in a sealed [`SearchIndex`] snapshot.
+pub enum SnapshotFile {
+    Bytes(Vec<u8>),
+    Handle(Arc<dyn FileHandle>),
+}
+
+impl SnapshotFile {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Handle(handle) => handle.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn read_range(&self, range: std::ops::Range<usize>) -> Result<Vec<u8>> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes[range].to_vec()),
+            Self::Handle(handle) => Ok(handle.read_bytes(range)?.as_slice().to_vec()),
+        }
     }
 }
 
@@ -862,6 +891,7 @@ impl SearchIndex {
             defer_merges: false,
             bulk_rebuild: false,
             shared_reader: Arc::new(OnceLock::new()),
+            raw_directory: None,
         })
     }
 
@@ -876,6 +906,7 @@ impl SearchIndex {
     }
 
     fn open_legacy(dir: &Path, writable: bool) -> Result<Self> {
+        let raw_dir: Arc<dyn Directory> = Arc::new(MmapDirectory::open(dir)?);
         let index = Index::open_in_dir(dir)?;
         if !schema_is_current(&index.schema()) {
             return Err(stale_schema_error(dir));
@@ -892,6 +923,7 @@ impl SearchIndex {
             defer_merges: false,
             bulk_rebuild: false,
             shared_reader: Arc::new(OnceLock::new()),
+            raw_directory: Some(raw_dir),
         })
     }
 
@@ -977,6 +1009,75 @@ impl SearchIndex {
     /// reopen after committing if they need the newly committed identity.
     pub fn snapshot_version(&self) -> &str {
         &self.snapshot_version
+    }
+
+    /// Open a read-only `SearchIndex` over any Tantivy `Directory` (for example a remote
+    /// range-read directory or a locally cached remote generation).
+    pub fn open_read_only_directory(
+        directory: Box<dyn Directory>,
+        snapshot_version: String,
+    ) -> Result<Self> {
+        let index = Index::open(directory)?;
+        if !schema_is_current(&index.schema()) {
+            bail!("remote index schema is incompatible with this memex version");
+        }
+        let fields = load_fields(index.schema())?;
+        check_term_dictionary_format(&index, &fields, Path::new(&snapshot_version))?;
+        Ok(SearchIndex {
+            index,
+            fields,
+            snapshot_version,
+            writable: false,
+            pending_generation: None,
+            _generation_lease: None,
+            defer_merges: false,
+            bulk_rebuild: false,
+            shared_reader: Arc::new(OnceLock::new()),
+            raw_directory: None,
+        })
+    }
+
+    /// List the filenames belonging to this sealed snapshot (`meta.json` plus all live segment
+    /// files, sorted deterministically).
+    pub fn snapshot_file_names(&self) -> Result<Vec<String>> {
+        let metas = self.index.load_metas()?;
+        let mut names = std::collections::BTreeSet::new();
+        names.insert("meta.json".to_string());
+        for segment in &metas.segments {
+            for file in segment.list_files() {
+                if self.index.directory().exists(&file)?
+                    && let Some(name) = file.file_name().and_then(|value| value.to_str())
+                {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    /// Open a read-only handle to the raw on-disk bytes of one file in this snapshot (preserving
+    /// Tantivy's binary footers for remote publishing).
+    pub fn snapshot_file(&self, name: &str) -> Result<SnapshotFile> {
+        let raw_dir = self.raw_directory.as_ref().ok_or_else(|| {
+            anyhow!("snapshot_file requires a sealed or local SearchIndex opened from disk")
+        })?;
+        if name == "meta.json" {
+            let bytes = raw_dir
+                .atomic_read(Path::new(name))
+                .map_err(|error| anyhow!("read snapshot file {name}: {error}"))?;
+            return Ok(SnapshotFile::Bytes(bytes));
+        }
+        let handle = raw_dir
+            .get_file_handle(Path::new(name))
+            .map_err(|error| anyhow!("open snapshot file {name}: {error}"))?;
+        Ok(SnapshotFile::Handle(handle))
+    }
+
+    /// Stable SHA-256 fingerprint of this index's Tantivy schema JSON.
+    pub fn schema_fingerprint(&self) -> Result<String> {
+        let json = serde_json::to_vec(&self.index.schema())?;
+        let digest = sha2::Sha256::digest(&json);
+        Ok(format!("{digest:x}"))
     }
 
     /// Continuous refreshes append a segment per commit and leave folding to the detached
@@ -2479,6 +2580,7 @@ fn create_index_in_dir(dir: &Path) -> Result<SearchIndex> {
         defer_merges: false,
         bulk_rebuild: false,
         shared_reader: Arc::new(OnceLock::new()),
+        raw_directory: None,
     })
 }
 
@@ -2497,7 +2599,7 @@ fn open_sealed_generation(dir: &Path) -> Result<SearchIndex> {
         );
     }
     let generation_lease = Arc::new(lease);
-    let directory: Box<dyn Directory> = if let Some(shared) =
+    let (directory, raw_directory): (Box<dyn Directory>, Arc<dyn Directory>) = if let Some(shared) =
         storage::SharedDirectory::open(storage::index_root(dir), dir, true)?
     {
         anyhow::ensure!(
@@ -2506,12 +2608,15 @@ fn open_sealed_generation(dir: &Path) -> Result<SearchIndex> {
             dir.display()
         );
         shared.pin_generation(Arc::clone(&generation_lease));
-        Box::new(shared)
+        let raw: Arc<dyn Directory> = Arc::new(shared.clone());
+        (Box::new(shared), raw)
     } else {
-        Box::new(SealedDirectory {
+        let sealed = SealedDirectory {
             directory: MmapDirectory::open(dir)?,
             _generation_lease: Some(Arc::clone(&generation_lease)),
-        })
+        };
+        let raw: Arc<dyn Directory> = Arc::new(sealed.clone());
+        (Box::new(sealed), raw)
     };
     let index = Index::open(directory)?;
     if !schema_is_current(&index.schema()) {
@@ -2529,6 +2634,7 @@ fn open_sealed_generation(dir: &Path) -> Result<SearchIndex> {
         defer_merges: false,
         bulk_rebuild: false,
         shared_reader: Arc::new(OnceLock::new()),
+        raw_directory: Some(raw_directory),
     })
 }
 

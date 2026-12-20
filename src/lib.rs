@@ -12,6 +12,7 @@ pub mod index;
 pub mod ingest;
 pub mod lease;
 pub mod machine;
+pub mod machine_identity;
 pub mod mcp;
 pub mod memory;
 pub mod memory_search;
@@ -35,6 +36,7 @@ mod sql;
 #[doc(hidden)]
 pub mod sql_index;
 pub mod state;
+pub mod sync;
 mod text_window;
 pub mod transfer;
 pub mod tui;
