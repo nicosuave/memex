@@ -431,7 +431,8 @@ export class MemexHubDO implements DurableObject {
         added_ms INTEGER NOT NULL,
         files_json TEXT NOT NULL,
         hotcache_key TEXT NOT NULL,
-        hotcache_bytes INTEGER NOT NULL
+        hotcache_bytes INTEGER NOT NULL,
+        scopes_json TEXT NOT NULL DEFAULT '[]'
       );
       CREATE TABLE IF NOT EXISTS cas_tombstones (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -537,13 +538,20 @@ export class MemexHubDO implements DurableObject {
     if (!seg || typeof seg !== "object") {
       return { error: "invalid segment descriptor", status: 400 };
     }
-    const segmentId = typeof seg.segment_id === "string" ? seg.segment_id.trim() : "";
-    const hotcacheKey = typeof seg.hotcache_key === "string" ? seg.hotcache_key.trim() : "";
-    if (!segmentId || segmentId.includes("/") || segmentId.includes("..")) {
+    if (typeof seg.segment_id !== "string" || !seg.segment_id || seg.segment_id !== seg.segment_id.trim()) {
       return { error: "invalid segment_id", status: 400 };
     }
-    if (!hotcacheKey || hotcacheKey.includes("..")) {
-      return { error: "hotcache_key is required", status: 400 };
+    const segmentId = seg.segment_id;
+    if (segmentId.includes("/") || segmentId.includes("..") || /\s/.test(segmentId)) {
+      return { error: "invalid segment_id", status: 400 };
+    }
+    // Enforce canonical hotcache ownership so one segment can NEVER point to another segment's file!
+    const canonicalHotcache = `index/hotcache/${segmentId}.zst`;
+    if (typeof seg.hotcache_key !== "string" || seg.hotcache_key !== canonicalHotcache) {
+      return {
+        error: `hotcache_key must match canonical path ${canonicalHotcache}`,
+        status: 400,
+      };
     }
     if (
       typeof seg.hotcache_bytes !== "number" ||
@@ -552,16 +560,30 @@ export class MemexHubDO implements DurableObject {
     ) {
       return { error: "hotcache_bytes must be a positive integer", status: 400 };
     }
-    if (!seg.files || typeof seg.files !== "object") {
-      return { error: "segment files map is required", status: 400 };
-    }
-    const fileEntries = Object.entries(seg.files as Record<string, unknown>);
-    if (fileEntries.length === 0) {
-      return { error: "segment files map cannot be empty", status: 400 };
+    if (typeof seg.max_doc !== "number" || !Number.isInteger(seg.max_doc) || seg.max_doc < 0) {
+      return { error: "max_doc must be a non-negative integer", status: 400 };
     }
     if (
-      seg.segment_meta &&
-      typeof seg.segment_meta === "object" &&
+      typeof seg.total_bytes !== "number" ||
+      !Number.isInteger(seg.total_bytes) ||
+      seg.total_bytes < 0
+    ) {
+      return { error: "total_bytes must be a non-negative integer", status: 400 };
+    }
+    if (!seg.segment_meta || typeof seg.segment_meta !== "object" || Array.isArray(seg.segment_meta)) {
+      return { error: "segment_meta must be a JSON object", status: 400 };
+    }
+    // Validate real Tantivy `segment_meta.segment_id` (UUID with or without hyphens) as well as `.id`.
+    if (typeof seg.segment_meta.segment_id === "string" && seg.segment_meta.segment_id.length > 0) {
+      const normalizedInner = seg.segment_meta.segment_id.replace(/-/g, "").toLowerCase();
+      if (normalizedInner !== segmentId.toLowerCase()) {
+        return {
+          error: `segment_meta.segment_id (${seg.segment_meta.segment_id}) does not match segment_id (${segmentId})`,
+          status: 400,
+        };
+      }
+    }
+    if (
       typeof seg.segment_meta.id === "string" &&
       seg.segment_meta.id.length > 0 &&
       seg.segment_meta.id !== segmentId
@@ -571,9 +593,17 @@ export class MemexHubDO implements DurableObject {
         status: 400,
       };
     }
+    if (!seg.files || typeof seg.files !== "object" || Array.isArray(seg.files)) {
+      return { error: "segment files map is required", status: 400 };
+    }
+    const fileEntries = Object.entries(seg.files as Record<string, unknown>);
+    if (fileEntries.length === 0) {
+      return { error: "segment files map cannot be empty", status: 400 };
+    }
 
+    let sumBytes = 0;
     const expectedObjects: Array<{ rel: string; size: number }> = [
-      { rel: hotcacheKey, size: seg.hotcache_bytes },
+      { rel: canonicalHotcache, size: seg.hotcache_bytes },
     ];
     for (const [fname, rawSize] of fileEntries) {
       if (!fname || fname.includes("/") || fname.includes("..")) {
@@ -582,7 +612,14 @@ export class MemexHubDO implements DurableObject {
       if (typeof rawSize !== "number" || !Number.isInteger(rawSize) || rawSize < 0) {
         return { error: `invalid segment file length for ${fname}`, status: 400 };
       }
+      sumBytes += rawSize;
       expectedObjects.push({ rel: `index/segments/${segmentId}/${fname}`, size: rawSize });
+    }
+    if (sumBytes !== seg.total_bytes) {
+      return {
+        error: `segment total_bytes (${seg.total_bytes}) does not match sum of files (${sumBytes})`,
+        status: 400,
+      };
     }
 
     const BATCH = 16;
@@ -1543,10 +1580,28 @@ export class MemexHubDO implements DurableObject {
           }
           if (req.segment) {
             const seg = req.segment;
+            // Record the exact `(machine_id, source, session_id)` scopes owned by this segment so
+            // compaction can prove complete tombstone coverage before accepting an empty merge!
+            const scopeMap = new Map<string, [string, string, string]>();
+            for (const b of req.session_records ?? []) {
+              if (b?.source && b?.session_id && Array.isArray(b.records) && b.records.length > 0) {
+                const k = `${req.machine_id}\0${b.source}\0${b.session_id}`;
+                scopeMap.set(k, [req.machine_id, b.source, b.session_id]);
+              }
+            }
+            if (scopeMap.size === 0) {
+              for (const s of req.sessions ?? []) {
+                if (s?.source && s?.session_id) {
+                  const k = `${req.machine_id}\0${s.source}\0${s.session_id}`;
+                  scopeMap.set(k, [req.machine_id, s.source, s.session_id]);
+                }
+              }
+            }
+            const scopesJson = JSON.stringify(Array.from(scopeMap.values()));
             this.sql.exec(
               `INSERT INTO cas_segments
-               (segment_id, segment_meta_json, max_doc, total_bytes, added_gen, added_ms, files_json, hotcache_key, hotcache_bytes)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               (segment_id, segment_meta_json, max_doc, total_bytes, added_gen, added_ms, files_json, hotcache_key, hotcache_bytes, scopes_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               seg.segment_id,
               JSON.stringify(seg.segment_meta),
               seg.max_doc,
@@ -1556,6 +1611,7 @@ export class MemexHubDO implements DurableObject {
               JSON.stringify(seg.files),
               seg.hotcache_key,
               seg.hotcache_bytes,
+              scopesJson,
             );
             recordsIndexed += seg.max_doc ?? 0;
           }
@@ -1798,13 +1854,58 @@ export class MemexHubDO implements DurableObject {
         }
 
         const liveRows = this.sql
-          .exec<any>("SELECT segment_id, added_gen, files_json, hotcache_key FROM cas_segments")
+          .exec<any>("SELECT segment_id, added_gen, files_json, hotcache_key, scopes_json FROM cas_segments")
           .toArray();
         const liveMap = new Map(liveRows.map((r) => [r.segment_id, r]));
         const allPresent = req.peer_ids.every((pid) => liveMap.has(pid));
         if (!allPresent) {
           return jsonResponse({ error: "stale compaction: one or more peer segments already retired" }, 409);
         }
+        // Reject selecting any peer introduced AFTER `base_generation`!
+        const futurePeer = req.peer_ids.find((pid) => liveMap.get(pid)!.added_gen > req.base_generation!);
+        if (futurePeer) {
+          return jsonResponse(
+            { error: `stale compaction: peer ${futurePeer} was added after base_generation ${req.base_generation}` },
+            409,
+          );
+        }
+
+        // Compute exact surviving (non-tombstoned) scopes across ALL selected peers!
+        const allTombs = this.sql
+          .exec<{ machine_id: string; source: string; session_id: string; replaced_at_gen: number }>(
+            "SELECT machine_id, source, session_id, replaced_at_gen FROM cas_tombstones",
+          )
+          .toArray();
+        const isScopeTombstoned = (m: string, src: string, sid: string, segGen: number) =>
+          allTombs.some(
+            (t) =>
+              t.replaced_at_gen > segGen &&
+              t.machine_id === m &&
+              (t.source === "" || (t.source === src && t.session_id === sid)),
+          );
+        const survivingScopeMap = new Map<string, [string, string, string]>();
+        let allPeersHaveKnownScopes = true;
+        for (const pid of req.peer_ids) {
+          const row = liveMap.get(pid)!;
+          let scopes: Array<[string, string, string]> = [];
+          try {
+            const parsed = JSON.parse(row.scopes_json ?? "[]");
+            if (Array.isArray(parsed)) scopes = parsed;
+          } catch {
+            scopes = [];
+          }
+          if (scopes.length === 0) {
+            allPeersHaveKnownScopes = false;
+          }
+          for (const sc of scopes) {
+            if (!Array.isArray(sc) || sc.length !== 3) continue;
+            const [m, src, sid] = sc;
+            if (!isScopeTombstoned(m, src, sid, row.added_gen)) {
+              survivingScopeMap.set(`${m}\0${src}\0${sid}`, [m, src, sid]);
+            }
+          }
+        }
+        const survivingScopes = Array.from(survivingScopeMap.values());
 
         if (req.merged_segment) {
           const outId: string = req.merged_segment.segment_id;
@@ -1834,24 +1935,20 @@ export class MemexHubDO implements DurableObject {
             );
           }
         } else {
-          // Empty output (`merged_segment: null`) is only permitted when explicitly declared AND
-          // tombstones exist covering the merged peers' generations (never silently dropping live docs!).
+          // Empty output (`merged_segment: null`) is ONLY permitted when explicitly declared AND
+          // EVERY scope in EVERY selected peer is provably covered by a tombstone!
           if (!req.allow_empty_merge) {
             return jsonResponse(
               { error: "merged_segment is required unless allow_empty_merge=true for all-tombstoned peers" },
               400,
             );
           }
-          const minPeerGen = Math.min(...req.peer_ids.map((pid) => liveMap.get(pid)!.added_gen));
-          const coveringTombs = this.sql
-            .exec<{ c: number }>(
-              "SELECT COUNT(*) AS c FROM cas_tombstones WHERE replaced_at_gen > ?",
-              minPeerGen,
-            )
-            .one().c;
-          if (coveringTombs === 0) {
+          if (!allPeersHaveKnownScopes || survivingScopes.length > 0) {
             return jsonResponse(
-              { error: "allow_empty_merge rejected: no tombstones cover the selected peer segments" },
+              {
+                error:
+                  "allow_empty_merge rejected: one or more selected peer segments still contain live non-tombstoned scopes",
+              },
               409,
             );
           }
@@ -1878,8 +1975,8 @@ export class MemexHubDO implements DurableObject {
           const seg = req.merged_segment;
           this.sql.exec(
             `INSERT INTO cas_segments
-             (segment_id, segment_meta_json, max_doc, total_bytes, added_gen, added_ms, files_json, hotcache_key, hotcache_bytes)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             (segment_id, segment_meta_json, max_doc, total_bytes, added_gen, added_ms, files_json, hotcache_key, hotcache_bytes, scopes_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             seg.segment_id,
             JSON.stringify(seg.segment_meta),
             seg.max_doc,
@@ -1889,6 +1986,7 @@ export class MemexHubDO implements DurableObject {
             JSON.stringify(seg.files),
             seg.hotcache_key,
             seg.hotcache_bytes,
+            JSON.stringify(survivingScopes),
           );
         }
         const minGen = this.sql
@@ -1909,26 +2007,29 @@ export class MemexHubDO implements DurableObject {
         )
         .toArray();
       let objectsDeleted = 0;
+      let segmentsDeleted = 0;
       for (const row of expired) {
         const files: string[] = JSON.parse(row.files_json);
         const keys = [
           tenantKey(tenant, row.hotcache_key),
           ...files.map((f) => tenantKey(tenant, `index/segments/${row.segment_id}/${f}`)),
         ];
-        // Record purged tombstone BEFORE physical delete so segment_id can never be reused mid-delete!
+        // Record purged tombstone BEFORE physical delete (blocks ID reuse mid-delete), and delete
+        // `cas_retired_segments` AFTER `R2.delete` succeeds so failed deletions retry cleanly!
         this.sql.exec(
           "INSERT OR REPLACE INTO cas_purged_segments (segment_id, purged_ms) VALUES (?, ?)",
           row.segment_id,
           Date.now(),
         );
-        this.sql.exec("DELETE FROM cas_retired_segments WHERE segment_id = ?", row.segment_id);
         await this.env.MEMEX_R2.delete(keys);
+        this.sql.exec("DELETE FROM cas_retired_segments WHERE segment_id = ?", row.segment_id);
         objectsDeleted += keys.length;
+        segmentsDeleted++;
       }
 
       return jsonResponse({
         peers_merged: peersMerged,
-        retired_segments_deleted: expired.length,
+        retired_segments_deleted: segmentsDeleted,
         retired_objects_deleted: objectsDeleted,
       });
     }

@@ -39,7 +39,6 @@ use super::store::DEFAULT_RANGE_CONCURRENCY;
 use super::vectors::{VectorShardRef, export_shard_for_records, vector_shard_key};
 use crate::config::{Paths, UserConfig};
 use crate::index::{QueryOptions, SearchIndex};
-use crate::machine_identity::MachineIdentity;
 use crate::types::Record;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
@@ -389,7 +388,7 @@ pub fn push_to_cloud(
     options: &PushOptions,
 ) -> Result<PushReport> {
     let _lock = PushLock::acquire(paths)?;
-    let identity = MachineIdentity::resolve(paths, options.ephemeral, options.label.as_deref())?;
+    let identity = options.resolve_identity(paths)?;
     let mut state = load_push_state(paths);
     let target_key = format!("cloud:{}:{}", client.base_url(), identity.uuid);
 

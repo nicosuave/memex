@@ -12,9 +12,10 @@ use super::cas::push_to_cloud;
 use super::client::{HubClient, is_hub_url};
 use super::hub::{Hub, RunningHub, spawn_background};
 use super::push::{PushOptions, push_to_hub};
-use super::replica::pull_replica;
+use super::replica::pull_replica_with_identity;
 use super::store::RemoteStore;
 use crate::config::{Paths, UserConfig};
+use crate::machine_identity::MachineIdentity;
 use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -111,8 +112,11 @@ fn run_sync_worker(paths: &Paths, interval: Duration, shutdown: &AtomicBool) {
     if !sleep_interruptible(Duration::from_secs(5).min(interval), shutdown) {
         return;
     }
+    // Pin one ephemeral identity for the lifetime of this daemon process so ephemeral mode does
+    // not mint a new UUID on every push/pull tick (avoiding duplicate machines & self-echoes!).
+    let mut ephemeral_identity: Option<MachineIdentity> = None;
     while !shutdown.load(Ordering::Relaxed) {
-        if let Err(error) = run_one_cycle(paths) {
+        if let Err(error) = run_one_cycle(paths, &mut ephemeral_identity) {
             eprintln!("daemon sync cycle failed: {error:#}");
         }
         if !sleep_interruptible(interval, shutdown) {
@@ -121,7 +125,7 @@ fn run_sync_worker(paths: &Paths, interval: Duration, shutdown: &AtomicBool) {
     }
 }
 
-fn run_one_cycle(paths: &Paths) -> Result<()> {
+fn run_one_cycle(paths: &Paths, ephemeral_identity: &mut Option<MachineIdentity>) -> Result<()> {
     let config = UserConfig::load(paths)?;
     let Some(url) = config.sync.resolved_url() else {
         return Ok(());
@@ -133,6 +137,14 @@ fn run_one_cycle(paths: &Paths) -> Result<()> {
     }
     let label = config.sync.resolved_label();
     let ephemeral = config.sync.is_ephemeral();
+    let identity_override = if ephemeral {
+        if ephemeral_identity.is_none() {
+            *ephemeral_identity = Some(MachineIdentity::resolve(paths, true, label.as_deref())?);
+        }
+        ephemeral_identity.clone()
+    } else {
+        None
+    };
 
     let client = HubClient::new(&url, config.sync.resolved_token())?;
     let is_cloud = client.is_cloud_backend().unwrap_or(false);
@@ -146,6 +158,7 @@ fn run_one_cycle(paths: &Paths) -> Result<()> {
             dry_run: false,
             settle_secs: 60,
             skip_fingerprint_advance: false,
+            identity_override: identity_override.clone(),
         };
         let push_res = if is_cloud {
             push_to_cloud(paths, &config, &client, &options)
@@ -158,7 +171,13 @@ fn run_one_cycle(paths: &Paths) -> Result<()> {
     }
     // Always attempt pull_replica even if push failed so a transient push error never starves pulls!
     if config.sync.pull_replica()
-        && let Err(err) = pull_replica(paths, &client, ephemeral, label.as_deref())
+        && let Err(err) = pull_replica_with_identity(
+            paths,
+            &client,
+            ephemeral,
+            label.as_deref(),
+            identity_override.as_ref(),
+        )
         && first_err.is_none()
     {
         first_err = Some(err);

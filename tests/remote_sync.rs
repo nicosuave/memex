@@ -1621,11 +1621,7 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
     let opts_a = PushOptions {
         label: Some("mac-cloud-a".to_string()),
         group: Some("workstations".to_string()),
-        ephemeral: false,
-        raw_only: false,
-        dry_run: false,
-        settle_secs: 0,
-        skip_fingerprint_advance: false,
+        ..Default::default()
     };
     let push_a1 = push_to_cloud(&paths_a, &cfg_a, &client, &opts_a).unwrap();
     assert_eq!(push_a1.sessions_total, 1);
@@ -1714,10 +1710,7 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
         label: Some("sb-cloud-1".to_string()),
         group: Some("sandboxes".to_string()),
         ephemeral: true,
-        raw_only: false,
-        dry_run: false,
-        settle_secs: 0,
-        skip_fingerprint_advance: false,
+        ..Default::default()
     };
     let push_sb = push_to_cloud(&paths_sb, &UserConfig::default(), &client, &opts_sb).unwrap();
     assert_eq!(push_sb.records_indexed, 2);
@@ -1842,11 +1835,7 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
     let opts_sb_reborn = PushOptions {
         label: Some("sb-cloud-reborn".to_string()),
         group: Some("sandboxes".to_string()),
-        ephemeral: false,
-        raw_only: false,
-        dry_run: false,
-        settle_secs: 0,
-        skip_fingerprint_advance: false,
+        ..Default::default()
     };
     push_to_cloud(&paths_sb, &UserConfig::default(), &client, &opts_sb_reborn).unwrap();
     let mut req_reborn = req_alpha.clone();
@@ -3557,7 +3546,7 @@ assert.equal(sweepBStatus, 409, "overlapping sweep B MUST be rejected with 409")
 const sha3 = "3".repeat(64);
 assert.equal((await call("PUT", `/v1/blobs/${{sha3}}`, new Uint8Array([7, 8, 9]))).status, 204);
 await r2.put("tenants/default/index/segments/seg1/data.bin", new Uint8Array([1]));
-await r2.put("tenants/default/index/segments/seg1/hotcache.bin", new Uint8Array([2]));
+await r2.put("tenants/default/index/hotcache/seg1.zst", new Uint8Array([2]));
 const initBody = {{
   op_id: "op_init_s1",
   machine_id: "m_resurrect",
@@ -3566,7 +3555,7 @@ const initBody = {{
   schema_fingerprint: "sf_v1",
   sessions: [{{ source: "claude", session_id: "s1", files: [{{ origin_path: "/a", sha256: sha3, raw_size: 3 }}] }}],
   session_records: [{{ source: "claude", session_id: "s1", fingerprint: "fp1", records: [{{ text: "hello" }}] }}],
-  segment: {{ segment_id: "seg1", segment_meta: {{}}, max_doc: 1, total_bytes: 10, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/segments/seg1/hotcache.bin", hotcache_bytes: 1 }},
+  segment: {{ segment_id: "seg1", segment_meta: {{ segment_id: "seg1" }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/hotcache/seg1.zst", hotcache_bytes: 1 }},
 }};
 const p1 = await call("POST", "/v1/cloud/push", initBody);
 assert.equal(p1.status, 200);
@@ -3843,7 +3832,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
   const sha = "c".repeat(64);
   assert.equal((await call("PUT", `/v1/blobs/${{sha}}`, new Uint8Array([9, 9]))).status, 204);
   await r2.put("tenants/default/index/segments/seg_live/data.bin", new Uint8Array([1]));
-  await r2.put("tenants/default/index/segments/seg_live/hotcache.bin", new Uint8Array([2]));
+  await r2.put("tenants/default/index/hotcache/seg_live.zst", new Uint8Array([2]));
   const pInit = await call("POST", "/v1/cloud/push", {{
     op_id: "op_init_reuse",
     machine_id: "m_reuse",
@@ -3853,7 +3842,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     sessions: [{{ source: "claude", session_id: "s1", project: "orig_proj", files: [{{ origin_path: "/x", sha256: sha, raw_size: 2 }}] }}],
     session_records: [{{ source: "claude", session_id: "s1", fingerprint: "fp1", incremental: false, records: [{{ source_path: "/x", text: "hello" }}] }}],
     metadata: {{ session_meta: {{ projects: [{{ machine_id: "m_reuse", source: "claude", session_id: "s1", project: "assigned_proj", updated_at: 100, deleted: false }}], tags: [] }} }},
-    segment: {{ segment_id: "seg_live", segment_meta: {{ id: "seg_live" }}, max_doc: 1, total_bytes: 10, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/segments/seg_live/hotcache.bin", hotcache_bytes: 1 }},
+    segment: {{ segment_id: "seg_live", segment_meta: {{ segment_id: "seg_live" }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/hotcache/seg_live.zst", hotcache_bytes: 1 }},
   }});
   assert.equal(pInit.status, 200);
   const pInitJson = await pInit.json();
@@ -3926,7 +3915,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     schema_fingerprint: "sf1",
     sessions: [],
     session_records: [],
-    segment: {{ segment_id: "seg_live", segment_meta: {{ id: "seg_live" }}, max_doc: 1, total_bytes: 10, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/segments/seg_live/hotcache.bin", hotcache_bytes: 1 }},
+    segment: {{ segment_id: "seg_live", segment_meta: {{ segment_id: "seg_live" }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/hotcache/seg_live.zst", hotcache_bytes: 1 }},
   }});
   assert.equal(repubLiveSeg.status, 409, "republishing an already-live segment_id MUST return 409 (P0.4)");
 
@@ -3963,7 +3952,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
     peer_ids: ["seg_live"],
-    merged_segment: {{ segment_id: "seg_live", segment_meta: {{ id: "seg_live" }}, max_doc: 1, total_bytes: 10, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/segments/seg_live/hotcache.bin", hotcache_bytes: 1 }},
+    merged_segment: {{ segment_id: "seg_live", segment_meta: {{ segment_id: "seg_live" }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/hotcache/seg_live.zst", hotcache_bytes: 1 }},
     gc_grace_ms: 0,
   }})).status, 409);
   // (e) missing merged_segment in R2 -> 409 and peer stays live
@@ -3971,46 +3960,115 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
     peer_ids: ["seg_live"],
-    merged_segment: {{ segment_id: "seg_missing", segment_meta: {{ id: "seg_missing" }}, max_doc: 1, total_bytes: 10, added_gen: 0, added_ms: 0, files: {{ "absent.bin": 1 }}, hotcache_key: "index/segments/seg_missing/hotcache.bin", hotcache_bytes: 1 }},
+    merged_segment: {{ segment_id: "seg_missing", segment_meta: {{ segment_id: "seg_missing" }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ "absent.bin": 1 }}, hotcache_key: "index/hotcache/seg_missing.zst", hotcache_bytes: 1 }},
     gc_grace_ms: 0,
   }})).status, 409);
   // (f) wrong file length in R2 -> 409
   await r2.put("tenants/default/index/segments/seg_badlen/data.bin", new Uint8Array([1, 2, 3]));
-  await r2.put("tenants/default/index/segments/seg_badlen/hotcache.bin", new Uint8Array([4]));
+  await r2.put("tenants/default/index/hotcache/seg_badlen.zst", new Uint8Array([4]));
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
     peer_ids: ["seg_live"],
-    merged_segment: {{ segment_id: "seg_badlen", segment_meta: {{ id: "seg_badlen" }}, max_doc: 1, total_bytes: 10, added_gen: 0, added_ms: 0, files: {{ "data.bin": 999 }}, hotcache_key: "index/segments/seg_badlen/hotcache.bin", hotcache_bytes: 1 }},
+    merged_segment: {{ segment_id: "seg_badlen", segment_meta: {{ segment_id: "seg_badlen" }}, max_doc: 1, total_bytes: 999, added_gen: 0, added_ms: 0, files: {{ "data.bin": 999 }}, hotcache_key: "index/hotcache/seg_badlen.zst", hotcache_bytes: 1 }},
     gc_grace_ms: 0,
   }})).status, 409);
-  // (g) mismatched segment_meta.id -> 400
+  // (g) mismatched Tantivy segment_meta.segment_id -> 400
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
     peer_ids: ["seg_live"],
-    merged_segment: {{ segment_id: "seg_badlen", segment_meta: {{ id: "wrong_id" }}, max_doc: 1, total_bytes: 10, added_gen: 0, added_ms: 0, files: {{ "data.bin": 3 }}, hotcache_key: "index/segments/seg_badlen/hotcache.bin", hotcache_bytes: 1 }},
+    merged_segment: {{ segment_id: "seg_badlen", segment_meta: {{ segment_id: "wrong-uuid-id" }}, max_doc: 1, total_bytes: 3, added_gen: 0, added_ms: 0, files: {{ "data.bin": 3 }}, hotcache_key: "index/hotcache/seg_badlen.zst", hotcache_bytes: 1 }},
+    gc_grace_ms: 0,
+  }})).status, 400);
+  // (h) non-canonical hotcache_key pointing at another segment's file -> 400
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxBefore.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: ["seg_live"],
+    merged_segment: {{ segment_id: "seg_badlen", segment_meta: {{ segment_id: "seg_badlen" }}, max_doc: 1, total_bytes: 3, added_gen: 0, added_ms: 0, files: {{ "data.bin": 3 }}, hotcache_key: "index/segments/seg_live/data.bin", hotcache_bytes: 1 }},
     gc_grace_ms: 0,
   }})).status, 400);
   assert.equal((await (await call("GET", "/v1/cloud/index")).json()).segments.length, 1, "peer seg_live must remain live after all rejected compactions");
 
-  // 4.2/4.3: negative and fractional older_than_days -> 400!
-  assert.equal((await call("POST", "/v1/prune", {{ older_than_days: -1 }})).status, 400);
-  assert.equal((await call("POST", "/v1/prune", {{ older_than_days: 0.5 }})).status, 400);
-
-  // Create second machine m_other whose label equals 'm_reuse'
+  // (i) Two publishers (m_reuse + m_other): prune ONLY m_reuse -> allow_empty_merge on [seg_other]
+  //     or [seg_live, seg_other] MUST return 409 (unrelated live publisher CANNOT be empty-merged)!
+  await r2.put("tenants/default/index/segments/seg_other/data.bin", new Uint8Array([5]));
+  await r2.put("tenants/default/index/hotcache/seg_other.zst", new Uint8Array([6]));
   assert.equal((await call("POST", "/v1/cloud/push", {{
     op_id: "op_other_init",
     machine_id: "m_other",
     label: "m_reuse",
     expected_revision: 0,
-    sessions: [],
-    session_records: [],
+    schema_fingerprint: "sf1",
+    sessions: [{{ source: "claude", session_id: "s_other", files: [{{ origin_path: "/z", sha256: sha, raw_size: 2 }}] }}],
+    session_records: [{{ source: "claude", session_id: "s_other", fingerprint: "fp_o", incremental: false, records: [{{ source_path: "/z", text: "other" }}] }}],
+    segment: {{ segment_id: "seg_other", segment_meta: {{ segment_id: "seg_other" }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/hotcache/seg_other.zst", hotcache_bytes: 1 }},
   }})).status, 200);
+  // Reject selecting peer seg_other (added at gen 2) while claiming base_generation = 1!
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxBefore.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: ["seg_other"],
+    merged_segment: null,
+    allow_empty_merge: true,
+    gc_grace_ms: 0,
+  }})).status, 409);
+
+  // 4.2/4.3: negative and fractional older_than_days -> 400!
+  assert.equal((await call("POST", "/v1/prune", {{ older_than_days: -1 }})).status, 400);
+  assert.equal((await call("POST", "/v1/prune", {{ older_than_days: 0.5 }})).status, 400);
 
   // Prune m_reuse with op_id='op_shared', verify tombstoned exact-ID precedence blocks label fallback,
-  // recreate m_reuse with SAME op_id='op_shared', retry prune 'op_shared' -> m_reuse & m_other SURVIVE!
+  // AND verify allow_empty_merge on [seg_live, seg_other] returns 409 while [seg_live] returns 200!
   assert.equal((await call("POST", "/v1/prune", {{ op_id: "op_shared", machine: "m_reuse" }})).status, 200);
+  const idxAfterPrune = await (await call("GET", "/v1/cloud/index")).json();
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxAfterPrune.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: ["seg_live", "seg_other"],
+    merged_segment: null,
+    allow_empty_merge: true,
+    gc_grace_ms: 0,
+  }})).status, 409, "empty merge including unrelated live publisher seg_other MUST return 409");
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxAfterPrune.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: ["seg_other"],
+    merged_segment: null,
+    allow_empty_merge: true,
+    gc_grace_ms: 0,
+  }})).status, 409, "empty merge of only unrelated live publisher seg_other MUST return 409");
+  // Empty merge of fully-tombstoned [seg_live] succeeds, and failed R2.delete retries cleanly!
+  let failOnce = true;
+  r2.deleteHook = async () => {{
+    if (failOnce) {{
+      failOnce = false;
+      throw new Error("simulated transient R2 delete failure");
+    }}
+  }};
+  let threw = false;
+  try {{
+    await call("POST", "/v1/cloud/compact/commit", {{
+      base_generation: idxAfterPrune.generation,
+      schema_fingerprint: "sf1",
+      peer_ids: ["seg_live"],
+      merged_segment: null,
+      allow_empty_merge: true,
+      gc_grace_ms: 0,
+    }});
+  }} catch {{
+    threw = true;
+  }}
+  assert.ok(threw, "simulated R2.delete error should bubble");
+  r2.deleteHook = null;
+  const retryGc = await (await call("POST", "/v1/cloud/compact/commit", {{
+    peer_ids: [],
+    merged_segment: null,
+    gc_grace_ms: 0,
+  }})).json();
+  assert.equal(retryGc.retired_segments_deleted, 1, "failed retired-segment GC must retry cleanly on next call");
+
   const prTombAgain = await call("POST", "/v1/prune", {{ op_id: "op_diff_tomb", machine: "m_reuse" }});
   assert.equal(prTombAgain.status, 200);
   assert.deepEqual((await prTombAgain.json()).machines_deleted, [], "tombstoned exact machine_id must block label fallback to m_other");

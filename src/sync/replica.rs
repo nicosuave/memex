@@ -54,6 +54,10 @@ struct ReplicaTargetState {
     analytics_seq: i64,
     #[serde(default)]
     server_epoch: Option<String>,
+    /// Persisted `true` BEFORE destructive epoch-reset purge and cleared ONLY AFTER both Tantivy
+    /// and Analytics purges finish, so a crash mid-reset resumes cleanup instead of returning idle!
+    #[serde(default)]
+    pending_reset: bool,
     #[serde(default)]
     has_applied_foreign_records: bool,
     #[serde(default)]
@@ -293,7 +297,20 @@ pub fn pull_replica(
     ephemeral: bool,
     label: Option<&str>,
 ) -> Result<PullReplicaReport> {
-    let identity = MachineIdentity::resolve(paths, ephemeral, label)?;
+    pull_replica_with_identity(paths, client, ephemeral, label, None)
+}
+
+pub fn pull_replica_with_identity(
+    paths: &Paths,
+    client: &HubClient,
+    ephemeral: bool,
+    label: Option<&str>,
+    identity_override: Option<&MachineIdentity>,
+) -> Result<PullReplicaReport> {
+    let identity = match identity_override {
+        Some(id) => id.clone(),
+        None => MachineIdentity::resolve(paths, ephemeral, label)?,
+    };
     let target_key = format!("hub:{}", client.base_url());
     let target_ns = replica_target_ns(&target_key);
     let target_prefix = replica_target_prefix(&target_ns);
@@ -304,11 +321,13 @@ pub fn pull_replica(
     let peek_target = peek_state.targets.get(&target_key);
     let peek_seq = peek_target.map(|t| t.last_seq).unwrap_or(0);
     let peek_epoch = peek_target.and_then(|t| t.server_epoch.as_deref());
-    let peek_needs_rebuild = peek_target.is_some_and(|t| {
-        t.last_seq > 0
-            && t.has_applied_foreign_records
-            && !local_has_replicated_rows_for_prefix(paths, &target_prefix)
-    });
+    let peek_pending_reset = peek_target.is_some_and(|t| t.pending_reset);
+    let peek_needs_rebuild = peek_pending_reset
+        || peek_target.is_some_and(|t| {
+            t.last_seq > 0
+                && t.has_applied_foreign_records
+                && !local_has_replicated_rows_for_prefix(paths, &target_prefix)
+        });
 
     let peek_fetch_cursor = if peek_needs_rebuild { 0 } else { peek_seq };
     let mut first_page =
@@ -387,7 +406,7 @@ pub fn pull_replica(
     });
     let mut state_dirty = false;
     let mut epoch_changed_during_pull = false;
-    let needs_reset = epoch_reset;
+    let needs_reset = epoch_reset || target.pending_reset;
 
     let local_wiped = !needs_reset
         && target.last_seq > 0
@@ -400,6 +419,9 @@ pub fn pull_replica(
         target.imported_vector_shards.clear();
         target.last_meta_digest = None;
         target.last_vector_probe_key = None;
+        if needs_reset {
+            target.pending_reset = true;
+        }
         state_dirty = true;
     }
     let mut epoch_adopted = false;
@@ -417,16 +439,27 @@ pub fn pull_replica(
         .unwrap_or_else(|| client.base_url().to_string());
     let mut analytics_cursor_key = replica_analytics_cursor_key(&target_ns, &epoch_key);
 
-    // Persist reset intent and adopted `server_epoch` BEFORE any destructive purge or projection
-    // publication so a crash mid-reset or mid-first-pull never loses epoch binding!
+    // Persist `pending_reset = true` and adopted `server_epoch` BEFORE any destructive purge or
+    // projection publication so a crash mid-reset resumes cleanup instead of returning idle!
     if epoch_adopted || needs_reset || local_wiped || state_dirty {
         state.targets.insert(target_key.clone(), target.clone());
         save_replica_state(paths, &state)?;
         state_dirty = false;
     }
-    if epoch_reset {
+    if needs_reset {
         let old_cursor_key = replica_analytics_cursor_key(&target_ns, &prev_epoch_key);
         purge_target_replicated_rows(paths, &target_prefix, &old_cursor_key)?;
+        if analytics_cursor_key != old_cursor_key {
+            let db_path = analytics_path(&paths.state);
+            if db_path.exists() {
+                let mut analytics = AnalyticsWriter::open(&db_path)?;
+                analytics.set_meta(&analytics_cursor_key, "0");
+                analytics.flush()?;
+            }
+        }
+        target.pending_reset = false;
+        state.targets.insert(target_key.clone(), target.clone());
+        save_replica_state(paths, &state)?;
         epoch_changed_during_pull = true;
     }
 
@@ -466,15 +499,15 @@ pub fn pull_replica(
         if let Some(ep) = &page.server_epoch {
             if target.server_epoch.is_some() && target.server_epoch.as_deref() != Some(ep.as_str())
             {
-                // Mid-pull server_epoch change: purge ONLY this target's old-epoch replicated rows
-                // and restart cleanly from seq 0 under the new epoch!
+                // Mid-pull server_epoch change: persist `pending_reset = true` BEFORE purging
+                // ONLY this target's old-epoch replicated rows, then clear `pending_reset`!
                 epoch_restarts += 1;
                 if epoch_restarts > 3 {
                     anyhow::bail!("remote server_epoch changed repeatedly during pull-replica");
                 }
-                purge_target_replicated_rows(paths, &target_prefix, &analytics_cursor_key)?;
-                epoch_changed_during_pull = true;
+                let old_cursor = analytics_cursor_key.clone();
                 target.server_epoch = Some(ep.clone());
+                target.pending_reset = true;
                 target.last_seq = 0;
                 target.analytics_seq = 0;
                 analytics_applied_seq = 0;
@@ -487,6 +520,12 @@ pub fn pull_replica(
                 analytics_cursor_key = replica_analytics_cursor_key(&target_ns, &epoch_key);
                 state.targets.insert(target_key.clone(), target.clone());
                 save_replica_state(paths, &state)?;
+
+                purge_target_replicated_rows(paths, &target_prefix, &old_cursor)?;
+                target.pending_reset = false;
+                state.targets.insert(target_key.clone(), target.clone());
+                save_replica_state(paths, &state)?;
+                epoch_changed_during_pull = true;
                 continue;
             }
             if target.server_epoch.is_none() {

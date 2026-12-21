@@ -54,6 +54,18 @@ pub struct PushOptions {
     /// When `true` (e.g. CLI `--no-index`), do not advance `hub_session_fingerprints` /
     /// `hub_session_pushed_ids` because local indexed records may lag behind the file on disk.
     pub skip_fingerprint_advance: bool,
+    /// Optional pre-resolved identity (used by `memex daemon` so ephemeral daemon mode keeps ONE
+    /// stable machine ID across push and pull ticks for the process lifetime).
+    pub identity_override: Option<MachineIdentity>,
+}
+
+impl PushOptions {
+    pub fn resolve_identity(&self, paths: &Paths) -> Result<MachineIdentity> {
+        if let Some(id) = &self.identity_override {
+            return Ok(id.clone());
+        }
+        MachineIdentity::resolve(paths, self.ephemeral, self.label.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -922,7 +934,7 @@ pub fn push_to_hub(
     options: &PushOptions,
 ) -> Result<PushReport> {
     let _lock = PushLock::acquire(paths)?;
-    let identity = MachineIdentity::resolve(paths, options.ephemeral, options.label.as_deref())?;
+    let identity = options.resolve_identity(paths)?;
     let mut state = load_push_state(paths);
     let target_key = format!("hub:{}:{}", client.base_url(), identity.uuid);
 
@@ -1261,6 +1273,10 @@ pub(super) fn collect_local_corpus(
     let now_ms = super::now_ms();
     let settle_ms = (settle_secs as i64).saturating_mul(1000);
     let mut pending = Vec::new();
+    // Track sessions where at least one indexed source file was temporarily unavailable or
+    // actively streaming without a cached snapshot — NEVER replace a session's remote archive
+    // with a truncated partial file list (P0.1)!
+    let mut incomplete_sessions: HashSet<(String, String)> = HashSet::new();
 
     for row in rows {
         // Never re-push sessions pulled from the hub replica back to the hub!
@@ -1271,6 +1287,16 @@ pub(super) fn collect_local_corpus(
         if excluder.is_excluded(source_path) {
             continue;
         }
+
+        let source_label = row.source.storage_label().to_string();
+        let group_key = (source_label.clone(), row.session_id.clone());
+        let effective_session_id = row
+            .parent_session_id
+            .as_deref()
+            .filter(|_| row.source == crate::types::SourceKind::Claude)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| row.session_id.clone());
+        let session_key = (source_label.clone(), effective_session_id.clone());
 
         // Resolve either a regular transcript file OR an underlying SQLite store behind a virtual path.
         let (disk_path, is_sqlite) = if let Ok(meta) = fs::metadata(source_path)
@@ -1284,11 +1310,13 @@ pub(super) fn collect_local_corpus(
             (db_path, true)
         } else {
             report.non_file_sessions_skipped += 1;
+            incomplete_sessions.insert(session_key);
             continue;
         };
 
         let Ok(meta) = fs::metadata(&disk_path) else {
             report.non_file_sessions_skipped += 1;
+            incomplete_sessions.insert(session_key);
             continue;
         };
 
@@ -1310,6 +1338,7 @@ pub(super) fn collect_local_corpus(
             settle_ms > 0 && mtime_ms > 0 && now_ms.saturating_sub(mtime_ms) < settle_ms;
 
         if is_actively_streaming && cached_append.is_none() && cached_raw.is_none() {
+            incomplete_sessions.insert(session_key);
             continue;
         }
         let (pinned_append, pinned_raw) = if is_actively_streaming {
@@ -1317,16 +1346,6 @@ pub(super) fn collect_local_corpus(
         } else {
             (None, None)
         };
-
-        let source_label = row.source.storage_label().to_string();
-        let group_key = (source_label.clone(), row.session_id.clone());
-        let effective_session_id = row
-            .parent_session_id
-            .as_deref()
-            .filter(|_| row.source == crate::types::SourceKind::Claude)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| row.session_id.clone());
-        let session_key = (source_label.clone(), effective_session_id.clone());
 
         let entry = sessions_by_key
             .entry(session_key.clone())
@@ -1386,6 +1405,11 @@ pub(super) fn collect_local_corpus(
             pinned_append,
             pinned_raw,
         });
+    }
+
+    if !incomplete_sessions.is_empty() {
+        sessions_by_key.retain(|k, _| !incomplete_sessions.contains(k));
+        pending.retain(|item| !incomplete_sessions.contains(&item.session_key));
     }
 
     let collected: Result<Vec<CollectedFile>> = pending

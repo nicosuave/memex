@@ -688,6 +688,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
                 dry_run: args.dry_run,
                 settle_secs: 0,
                 skip_fingerprint_advance: args.no_index,
+                identity_override: None,
             };
             let client = HubClient::new(&url, token)?;
             let report = if client.is_cloud_backend()? {

@@ -821,6 +821,7 @@ impl HubInner {
                 }
             }
 
+            let old_tantivy_seq = tantivy_seq;
             // 1. Catch up Tantivy projection.
             if batch_max_seq > tantivy_seq {
                 let index = SearchIndex::open_or_create_for_continuous_ingest(&self.index_dir)
@@ -934,15 +935,20 @@ impl HubInner {
 
             // 2. Catch up Analytics projection independently in ONE atomic SQLite transaction
             //    (staged deletes + session upserts + `hub_analytics_applied_seq` + `analytics_complete`)!
-            //    For incremental rows whose docs were ALREADY committed in Tantivy (e.g. crash
-            //    window where `analytics-backfill` may have ALREADY counted them!), deterministically
-            //    recompute those scopes from Tantivy instead of blind additive +1!
+            //    ONLY incremental rows with `row.seq <= old_tantivy_seq` (genuine crash/backfill
+            //    recovery where Tantivy was ALREADY ahead of Analytics!) inspect Tantivy and
+            //    recompute their scopes; normal live incremental appends stay O(1)!
             if batch_max_seq > analytics_seq {
                 let mut analytics =
                     AnalyticsWriter::open(&analytics_db).map_err(ApiError::internal)?;
-                let tantivy_index = SearchIndex::exists(&self.index_dir)
-                    .then(|| SearchIndex::open_existing(&self.index_dir).ok())
-                    .flatten();
+                let needs_tantivy_recovery_check = batch
+                    .iter()
+                    .any(|r| r.seq > analytics_seq && r.seq <= old_tantivy_seq && r.incremental);
+                let tantivy_index = if needs_tantivy_recovery_check {
+                    Some(SearchIndex::open_existing(&self.index_dir).map_err(ApiError::internal)?)
+                } else {
+                    None
+                };
                 let mut deleted_machines_analytics: HashSet<String> = HashSet::new();
                 let mut replaced_scopes_analytics: HashSet<(SourceKind, String, String)> =
                     HashSet::new();
@@ -1022,6 +1028,7 @@ impl HubInner {
                                 hub_path.clone(),
                             ));
                         if row.incremental
+                            && row.seq <= old_tantivy_seq
                             && !was_invalidated_here
                             && let Some(ref idx) = tantivy_index
                             && idx
