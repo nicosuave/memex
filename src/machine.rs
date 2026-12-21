@@ -3844,6 +3844,349 @@ pub(crate) fn spawn_rpc(
         .with_context(|| format!("failed to start SSH for '{}'", machine.id))
 }
 
+fn parse_cloud_source_kind(label: &str) -> crate::types::SourceKind {
+    crate::types::SourceKind::ALL
+        .iter()
+        .copied()
+        .find(|s| s.storage_label() == label || s.label() == label)
+        .unwrap_or(crate::types::SourceKind::Claude)
+}
+
+fn cloud_session_listing(entry: crate::sync::hub::RemoteSessionEntry) -> SessionListing {
+    let source = parse_cloud_source_kind(&entry.source);
+    let project = entry
+        .project
+        .clone()
+        .unwrap_or_else(|| crate::analytics::UNFILED_PROJECT.to_string());
+    let source_path = crate::sync::hub::encode_hub_path(
+        &entry.machine_id,
+        entry.cwd.as_deref().unwrap_or(&entry.session_id),
+    );
+    SessionListing {
+        session: SessionDetailRow {
+            source,
+            session_id: entry.session_id,
+            source_path,
+            project,
+            repo_project: entry.project,
+            cwd: entry.cwd,
+            git_root: None,
+            started_at: entry.started_at,
+            last_at: entry.last_at,
+            message_count: entry.message_count,
+            label: entry.title,
+            conversation_kind: None,
+            profile: None,
+            parent_session_id: None,
+            assigned_project: None,
+            tags: Vec::new(),
+        },
+        resume_cmd: None,
+        resume_cwd: None,
+    }
+}
+
+/// Serve native federation (`memex search`, `sessions`, `session`, `show`, `context`, etc.)
+/// directly against a Cloudflare DO + R2 control plane by Range-reading the unified Tantivy
+/// index via `/v1/cloud/index` + `/v1/r2/*` (no `POST /v1/rpc` needed on the Worker!).
+fn handle_cloud_rpc(
+    paths: &Paths,
+    client: &crate::sync::client::HubClient,
+    operation: RpcOperation,
+) -> Result<RpcPayload> {
+    let default_cfg = UserConfig::default();
+    match operation {
+        RpcOperation::Ping => {
+            let _ = client.health()?;
+            Ok(RpcPayload::Pong {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            })
+        }
+        RpcOperation::Search { spec } => {
+            let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+                return Ok(RpcPayload::Records {
+                    records: Vec::new(),
+                });
+            };
+            let seg_gen_map: HashMap<String, u64> = manifest
+                .segments
+                .iter()
+                .map(|s| (s.segment_id.clone(), s.added_gen))
+                .collect();
+            let mut opts = spec.query_options();
+            let fetch_limit = if manifest.tombstones.is_empty() {
+                spec.limit.max(1)
+            } else {
+                spec.limit.max(1).saturating_mul(4).max(40)
+            };
+            opts.limit = fetch_limit;
+            let raw = index.search_with_segment_ids(&opts)?;
+            let mut records: Vec<(f32, Record)> = Vec::new();
+            for (score, seg_id, record) in raw {
+                let (machine_id, _) = crate::sync::hub::decode_hub_path(&record.source_path);
+                let seg_gen = seg_gen_map.get(&seg_id).copied().unwrap_or(0);
+                if manifest.is_tombstoned(
+                    &machine_id,
+                    record.source.storage_label(),
+                    &record.session_id,
+                    seg_gen,
+                ) {
+                    continue;
+                }
+                records.push((score, record));
+                if records.len() >= spec.limit.max(1) {
+                    break;
+                }
+            }
+            spec.abbreviate(&mut records);
+            Ok(RpcPayload::Records { records })
+        }
+        RpcOperation::Recent { limit, .. } => {
+            let Some((index, _manifest)) = crate::sync::cas::open_cloud_index(paths, client)?
+            else {
+                return Ok(RpcPayload::Records {
+                    records: Vec::new(),
+                });
+            };
+            let records = index
+                .recent_records(limit)?
+                .into_iter()
+                .map(|r| (0.0, r))
+                .collect();
+            Ok(RpcPayload::Records { records })
+        }
+        RpcOperation::Sessions { input } => {
+            let (project, source, limit, grouping) = match input {
+                SessionsInput::Request { request } => {
+                    let src = request.source.clone();
+                    (request.project, src, request.limit, None)
+                }
+                SessionsInput::Spec { spec } => (
+                    spec.project,
+                    spec.source.map(|s| s.as_str().to_string()),
+                    spec.limit,
+                    spec.project_grouping,
+                ),
+            };
+            let rows = client.sessions(None, None, project.as_deref(), source.as_deref(), limit)?;
+            let sessions = rows
+                .into_iter()
+                .map(|r| serde_json::to_value(cloud_session_listing(r)))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(RpcPayload::Sessions {
+                sessions,
+                project_grouping: grouping,
+            })
+        }
+        RpcOperation::SessionCount { request, .. } => {
+            let rows = client.sessions(
+                None,
+                None,
+                request.project.as_deref(),
+                request.source.as_deref(),
+                500,
+            )?;
+            let count: crate::cli::SessionCount =
+                serde_json::from_value(serde_json::json!({ "total": rows.len() as u64 }))?;
+            Ok(RpcPayload::SessionCount { count })
+        }
+        RpcOperation::Projects { source, .. } => {
+            let src_str = source.map(|s| s.as_str().to_string());
+            let rows = client.sessions(None, None, None, src_str.as_deref(), 500)?;
+            let mut counts: std::collections::BTreeMap<String, (u64, u64)> =
+                std::collections::BTreeMap::new();
+            for row in rows {
+                let name = row
+                    .project
+                    .unwrap_or_else(|| crate::analytics::UNFILED_PROJECT.to_string());
+                let entry = counts.entry(name).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.max(row.last_at);
+            }
+            let projects = counts
+                .into_iter()
+                .map(|(project, (sessions, last_at))| {
+                    serde_json::json!({
+                        "project": project,
+                        "sessions": sessions,
+                        "last_at": last_at,
+                    })
+                })
+                .collect();
+            Ok(RpcPayload::Projects { projects })
+        }
+        RpcOperation::Session {
+            session_id,
+            source_path,
+        } => {
+            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+                return Ok(RpcPayload::Session {
+                    context: SessionContext::new(
+                        Vec::new(),
+                        &source_path,
+                        &session_id,
+                        &default_cfg,
+                    ),
+                });
+            };
+            let records = records_for_session(&index, &session_id, &source_path)?;
+            Ok(RpcPayload::Session {
+                context: SessionContext::new(records, &source_path, &session_id, &default_cfg),
+            })
+        }
+        RpcOperation::Show { doc_id } => {
+            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+                bail!("doc_id not found");
+            };
+            let record = index
+                .get_by_doc_id(doc_id)?
+                .ok_or_else(|| anyhow!("doc_id not found"))?;
+            Ok(RpcPayload::Record {
+                record: Box::new(record),
+            })
+        }
+        RpcOperation::ResolveRecord { selector } => {
+            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+                bail!("record not found");
+            };
+            Ok(RpcPayload::Record {
+                record: Box::new(resolve_record(&index, &selector)?),
+            })
+        }
+        RpcOperation::Context { selector, options } => {
+            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+                bail!("record not found");
+            };
+            Ok(RpcPayload::Context {
+                context: context_records(&index, &selector, options)?,
+            })
+        }
+        RpcOperation::ReadRecord {
+            selector,
+            field,
+            offset_chars,
+            max_chars,
+        } => {
+            validate_context_selector(&selector)?;
+            if max_chars == 0 {
+                bail!("max_chars must be greater than zero for a record read");
+            }
+            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+                bail!("record not found");
+            };
+            let record = resolve_record(&index, &selector)?;
+            let mut budget = ReadBudget::from_remaining(Some(max_chars));
+            Ok(RpcPayload::BoundedRecord {
+                record: Box::new(apply_record_budget(
+                    record,
+                    &mut budget,
+                    field,
+                    offset_chars,
+                )?),
+            })
+        }
+        RpcOperation::ReadContext {
+            selector,
+            options,
+            offset,
+            max_chars,
+        } => {
+            validate_context_selector(&selector)?;
+            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+                bail!("record not found");
+            };
+            let context = context_records(&index, &selector, options)?;
+            Ok(RpcPayload::BoundedContext {
+                context: apply_context_budget(context, offset, Some(max_chars))?,
+            })
+        }
+        RpcOperation::SessionPage { request } => {
+            validate_session_page_request(&request)?;
+            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+                return Ok(RpcPayload::SessionPage {
+                    context: SessionPageContext {
+                        session_id: request.session_id,
+                        source_path: request.source_path,
+                        records: Vec::new(),
+                        cwd: None,
+                        offset: request.offset,
+                        total: 0,
+                        next_offset: None,
+                    },
+                });
+            };
+            let (records, total) = records_for_session_page(&index, &request)?;
+            let next_offset =
+                (request.offset + records.len() < total).then_some(request.offset + records.len());
+            Ok(RpcPayload::SessionPage {
+                context: SessionPageContext {
+                    session_id: request.session_id,
+                    source_path: request.source_path,
+                    records,
+                    cwd: None,
+                    offset: request.offset,
+                    total,
+                    next_offset,
+                },
+            })
+        }
+        RpcOperation::SessionBatch { requests } => {
+            validate_session_batch(&requests)?;
+            let index = crate::sync::cas::open_cloud_index(paths, client)?.map(|(idx, _)| idx);
+            let mut contexts = Vec::with_capacity(requests.len());
+            for req in requests {
+                let (records, total) = match &index {
+                    Some(idx) => records_for_session_page(idx, &req)?,
+                    None => (Vec::new(), 0),
+                };
+                let next_offset =
+                    (req.offset + records.len() < total).then_some(req.offset + records.len());
+                contexts.push(SessionPageContext {
+                    session_id: req.session_id,
+                    source_path: req.source_path,
+                    records,
+                    cwd: None,
+                    offset: req.offset,
+                    total,
+                    next_offset,
+                });
+            }
+            Ok(RpcPayload::SessionBatch { contexts })
+        }
+        RpcOperation::ReadSessionPages {
+            requests,
+            max_chars,
+        } => {
+            validate_session_batch(&requests)?;
+            let index = crate::sync::cas::open_cloud_index(paths, client)?.map(|(idx, _)| idx);
+            let mut contexts = Vec::with_capacity(requests.len());
+            for req in requests {
+                let (records, total) = match &index {
+                    Some(idx) => records_for_session_page(idx, &req)?,
+                    None => (Vec::new(), 0),
+                };
+                let next_offset =
+                    (req.offset + records.len() < total).then_some(req.offset + records.len());
+                contexts.push(SessionPageContext {
+                    session_id: req.session_id,
+                    source_path: req.source_path,
+                    records,
+                    cwd: None,
+                    offset: req.offset,
+                    total,
+                    next_offset,
+                });
+            }
+            Ok(RpcPayload::BoundedSessionPages {
+                pages: apply_session_pages_budget(contexts, Some(max_chars))?,
+            })
+        }
+        _ => Ok(RpcPayload::Error {
+            message: "operation is not supported on a Cloudflare DO+R2 backend".to_string(),
+        }),
+    }
+}
+
 fn rpc(
     paths: &Paths,
     machine: &MachineConfig,
@@ -3852,12 +4195,15 @@ fn rpc(
 ) -> Result<RpcPayload> {
     if let Some(hub_url) = machine.hub_url() {
         validate_machine(machine)?;
+        let client = crate::sync::client::HubClient::new(hub_url, machine.hub_token())?;
+        if client.is_cloud_backend().unwrap_or(false) {
+            return handle_cloud_rpc(paths, &client, operation);
+        }
         let request = serde_json::to_vec(&RpcRequest {
             protocol: RPC_PROTOCOL,
             request: operation,
             usage_progress: false,
         })?;
-        let client = crate::sync::client::HubClient::new(hub_url, machine.hub_token())?;
         let raw = client.rpc_raw(&request, timeout)?;
         let response: RpcResponse = serde_json::from_slice(&raw)
             .with_context(|| format!("invalid hub RPC response from '{}'", machine.id))?;

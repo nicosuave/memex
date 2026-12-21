@@ -25,18 +25,15 @@
 
 use super::client::HubClient;
 use super::hub::{
-    CloudCompactCommitRequest, CloudPushRequest, GroupRow, HUB_PATH_PREFIX, HubPruneRequest,
-    HubSearchRequest, HubSessionRecords, MachineRow, MachineSearchSummary, MachinesReport,
-    PruneReport, RemoteSearchHit, RemoteSearchReport, RemoteSessionEntry, decode_hub_path,
-    encode_hub_path,
+    CloudCompactCommitRequest, CloudPushRequest, GroupRow, HubPruneRequest, HubSearchRequest,
+    MachineRow, MachineSearchSummary, MachinesReport, PruneReport, RemoteSearchHit,
+    RemoteSearchReport, RemoteSessionEntry, decode_hub_path, encode_hub_path,
 };
-use super::manifest::{
-    ArchivedChunk, ArchivedFile, ArchivedSession, ENCODING_ZSTD, MANIFEST_FORMAT, MachineManifest,
-};
+use super::manifest::{ArchivedFile, ENCODING_ZSTD, MANIFEST_FORMAT, MachineManifest};
 use super::push::{
-    AppendFileState, PushLock, PushOptions, PushReport, chunk_chain_digest, collect_local_corpus,
-    compute_corpus_digest, load_push_state, read_or_snapshot_source, save_push_state,
-    tail_sha256_from_slice,
+    BlobSink, ExtractedSessionDelta, PushLock, PushOptions, PushReport, collect_local_corpus,
+    compute_corpus_digest, extract_changed_session_records, load_push_state, save_push_state,
+    upload_and_record_files,
 };
 use super::restore::{
     PullOptions, PullReport, RestoreOptions, RestoreReport, pull_matched_with, restore_items_with,
@@ -177,7 +174,7 @@ impl CasIndexManifest {
         }
     }
 
-    fn is_tombstoned(
+    pub(crate) fn is_tombstoned(
         &self,
         machine_id: &str,
         source: &str,
@@ -292,7 +289,7 @@ pub fn push_to_cas(
         ..Default::default()
     };
 
-    let (mut sessions_by_key, collected_files) = collect_local_corpus(
+    let (sessions_by_key, collected_files) = collect_local_corpus(
         paths,
         config,
         target_state,
@@ -317,380 +314,21 @@ pub fn push_to_cas(
         return Ok(report);
     }
 
-    // 1. Check which blob/chunk SHAs already exist in S3/R2 in parallel.
-    let mut unique_shas: HashSet<String> = HashSet::new();
-    for file in &collected_files {
-        if let Some((delta_sha, _)) = &file.new_delta {
-            for c in &file.existing_chunks {
-                unique_shas.insert(c.sha256.clone());
-            }
-            unique_shas.insert(delta_sha.clone());
-        } else if !file.existing_chunks.is_empty() {
-            for c in &file.existing_chunks {
-                unique_shas.insert(c.sha256.clone());
-            }
-        } else {
-            unique_shas.insert(file.sha256.clone());
-        }
-    }
-    let check_keys: Vec<String> = unique_shas.iter().map(|s| blob_key(s)).collect();
-    let existing_sizes = if options.dry_run {
-        vec![None; check_keys.len()]
+    let sessions = upload_and_record_files(
+        BlobSink::Store(store),
+        collected_files,
+        sessions_by_key,
+        target_state,
+        options.dry_run,
+        &mut report,
+    )?;
+
+    let extracted = if options.raw_only {
+        ExtractedSessionDelta::default()
     } else {
-        store.head_many_concurrent(check_keys.clone(), 32)?
+        extract_changed_session_records(paths, &sessions, target_state, &mut report)?
     };
-    let existing_shas: HashSet<String> = unique_shas
-        .into_iter()
-        .zip(existing_sizes)
-        .filter_map(|(sha, sz)| sz.map(|_| sha))
-        .collect();
-
-    // 2. Compress missing blobs/chunks in parallel via rayon and upload concurrently.
-    enum UploadSource {
-        InMemory(Vec<u8>),
-        ReadFile(String),
-    }
-    let mut blobs_to_upload: HashMap<String, UploadSource> = HashMap::new();
-    let mut reupload_whole_paths: HashSet<String> = HashSet::new();
-    for file in &collected_files {
-        if file
-            .existing_chunks
-            .iter()
-            .any(|c| !existing_shas.contains(&c.sha256))
-        {
-            reupload_whole_paths.insert(file.origin_path.clone());
-            continue;
-        }
-        if let Some((delta_sha, delta_bytes)) = &file.new_delta {
-            if !existing_shas.contains(delta_sha) {
-                blobs_to_upload
-                    .entry(delta_sha.clone())
-                    .or_insert_with(|| UploadSource::InMemory(delta_bytes.clone()));
-            }
-        } else if file.existing_chunks.is_empty() && !existing_shas.contains(&file.sha256) {
-            blobs_to_upload
-                .entry(file.sha256.clone())
-                .or_insert_with(|| match &file.full_raw {
-                    Some(raw) => UploadSource::InMemory(raw.clone()),
-                    None => UploadSource::ReadFile(file.origin_path.clone()),
-                });
-        }
-    }
-
-    struct ReuploadedWhole {
-        origin: String,
-        sha: String,
-        raw_len: u64,
-        comp_bytes: Bytes,
-        tail_sha: String,
-    }
-    let mut reuploaded_whole: HashMap<String, (String, u64, u64, String)> = HashMap::new();
-    let mut s3_uploads: Vec<(String, Bytes)> = Vec::new();
-
-    if !reupload_whole_paths.is_empty() {
-        let items: Vec<String> = reupload_whole_paths.into_iter().collect();
-        let rebuilt: Result<Vec<ReuploadedWhole>> = items
-            .into_par_iter()
-            .map(|origin| -> Result<ReuploadedWhole> {
-                let raw = read_or_snapshot_source(Path::new(&origin))?;
-                let raw_len = raw.len() as u64;
-                let sha = super::sha256_hex(&raw);
-                let tail_sha = tail_sha256_from_slice(&raw);
-                let compressed = zstd::encode_all(raw.as_slice(), 3)
-                    .with_context(|| format!("compress {origin}"))?;
-                Ok(ReuploadedWhole {
-                    origin,
-                    sha,
-                    raw_len,
-                    comp_bytes: Bytes::from(compressed),
-                    tail_sha,
-                })
-            })
-            .collect();
-        for item in rebuilt? {
-            let comp_len = item.comp_bytes.len() as u64;
-            s3_uploads.push((blob_key(&item.sha), item.comp_bytes));
-            reuploaded_whole.insert(
-                item.origin,
-                (item.sha, item.raw_len, comp_len, item.tail_sha),
-            );
-        }
-    }
-
-    let compressed_items: Result<Vec<(String, Bytes)>> = blobs_to_upload
-        .into_par_iter()
-        .map(|(sha, src)| -> Result<(String, Bytes)> {
-            let raw = match src {
-                UploadSource::InMemory(bytes) => bytes,
-                UploadSource::ReadFile(origin) => read_or_snapshot_source(Path::new(&origin))?,
-            };
-            let compressed =
-                zstd::encode_all(raw.as_slice(), 3).with_context(|| format!("compress {sha}"))?;
-            Ok((sha, Bytes::from(compressed)))
-        })
-        .collect();
-    let mut uploaded_sizes: HashMap<String, u64> = HashMap::new();
-    for (sha, bytes) in compressed_items? {
-        uploaded_sizes.insert(sha.clone(), bytes.len() as u64);
-        s3_uploads.push((blob_key(&sha), bytes));
-    }
-
-    if !options.dry_run && !s3_uploads.is_empty() {
-        store.put_many_concurrent(s3_uploads, 16)?;
-    }
-
-    for file in collected_files {
-        report.files_total += 1;
-        if let Some((sha, raw_len, comp_len, tail_sha)) = reuploaded_whole.get(&file.origin_path) {
-            report.files_uploaded += 1;
-            report.bytes_uploaded += *comp_len;
-            let chunk0 = ArchivedChunk {
-                blob_key: blob_key(sha),
-                sha256: sha.clone(),
-                raw_size: *raw_len,
-                compressed_size: *comp_len,
-            };
-            if file.is_append_only {
-                target_state.append_files.insert(
-                    file.origin_path.clone(),
-                    AppendFileState {
-                        tracked_size: *raw_len,
-                        mtime_ms: file.mtime_ms,
-                        tail_sha256: tail_sha.clone(),
-                        chunks: vec![chunk0],
-                    },
-                );
-            }
-            target_state.raw_files.insert(
-                file.origin_path.clone(),
-                (file.stat_size, file.mtime_ms, sha.clone(), *comp_len),
-            );
-            if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
-                session.files.push(ArchivedFile {
-                    origin_path: file.origin_path,
-                    rel_hint: file.rel_hint,
-                    blob_key: blob_key(sha),
-                    sha256: sha.clone(),
-                    raw_size: *raw_len,
-                    compressed_size: *comp_len,
-                    mtime_ms: file.mtime_ms,
-                    compressed_origin: file.compressed_origin,
-                    chunks: Vec::new(),
-                });
-            }
-            continue;
-        }
-
-        if let Some((delta_sha, delta_bytes)) = file.new_delta {
-            let delta_comp_size = if let Some(&size) = uploaded_sizes.get(&delta_sha) {
-                report.files_uploaded += 1;
-                report.delta_chunks_uploaded += 1;
-                report.bytes_uploaded += size;
-                size
-            } else {
-                report.files_reused += 1;
-                delta_bytes.len() as u64
-            };
-            let mut chunks = file.existing_chunks;
-            chunks.push(ArchivedChunk {
-                blob_key: blob_key(&delta_sha),
-                sha256: delta_sha,
-                raw_size: delta_bytes.len() as u64,
-                compressed_size: delta_comp_size,
-            });
-            let chain_sha = chunk_chain_digest(&chunks);
-            let total_comp: u64 = chunks.iter().map(|c| c.compressed_size).sum();
-            let tail_sha = file.new_tail_sha256.unwrap_or_default();
-            target_state.append_files.insert(
-                file.origin_path.clone(),
-                AppendFileState {
-                    tracked_size: file.raw_size,
-                    mtime_ms: file.mtime_ms,
-                    tail_sha256: tail_sha,
-                    chunks: chunks.clone(),
-                },
-            );
-            target_state.raw_files.insert(
-                file.origin_path.clone(),
-                (file.stat_size, file.mtime_ms, chain_sha.clone(), total_comp),
-            );
-            if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
-                session.files.push(ArchivedFile {
-                    origin_path: file.origin_path,
-                    rel_hint: file.rel_hint,
-                    blob_key: blob_key(&chain_sha),
-                    sha256: chain_sha,
-                    raw_size: file.raw_size,
-                    compressed_size: total_comp,
-                    mtime_ms: file.mtime_ms,
-                    compressed_origin: file.compressed_origin,
-                    chunks,
-                });
-            }
-            continue;
-        }
-
-        if !file.existing_chunks.is_empty() {
-            report.files_reused += 1;
-            let total_comp: u64 = file.existing_chunks.iter().map(|c| c.compressed_size).sum();
-            let (bkey, chunks) = if file.existing_chunks.len() == 1 {
-                (file.existing_chunks[0].blob_key.clone(), Vec::new())
-            } else {
-                (blob_key(&file.sha256), file.existing_chunks)
-            };
-            if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
-                session.files.push(ArchivedFile {
-                    origin_path: file.origin_path,
-                    rel_hint: file.rel_hint,
-                    blob_key: bkey,
-                    sha256: file.sha256,
-                    raw_size: file.raw_size,
-                    compressed_size: total_comp,
-                    mtime_ms: file.mtime_ms,
-                    compressed_origin: file.compressed_origin,
-                    chunks,
-                });
-            }
-            continue;
-        }
-
-        let compressed_size = if let Some(&size) = uploaded_sizes.get(&file.sha256) {
-            report.files_uploaded += 1;
-            report.bytes_uploaded += size;
-            size
-        } else {
-            report.files_reused += 1;
-            file.cached_compressed_size.unwrap_or(file.raw_size)
-        };
-        target_state.raw_files.insert(
-            file.origin_path.clone(),
-            (
-                file.stat_size,
-                file.mtime_ms,
-                file.sha256.clone(),
-                compressed_size,
-            ),
-        );
-        if file.is_append_only
-            && let Some(tail_sha) = file.new_tail_sha256
-        {
-            target_state.append_files.insert(
-                file.origin_path.clone(),
-                AppendFileState {
-                    tracked_size: file.raw_size,
-                    mtime_ms: file.mtime_ms,
-                    tail_sha256: tail_sha,
-                    chunks: vec![ArchivedChunk {
-                        blob_key: blob_key(&file.sha256),
-                        sha256: file.sha256.clone(),
-                        raw_size: file.raw_size,
-                        compressed_size,
-                    }],
-                },
-            );
-        } else {
-            target_state.append_files.remove(&file.origin_path);
-        }
-        if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
-            session.files.push(ArchivedFile {
-                origin_path: file.origin_path,
-                rel_hint: file.rel_hint,
-                blob_key: blob_key(&file.sha256),
-                sha256: file.sha256,
-                raw_size: file.raw_size,
-                compressed_size,
-                mtime_ms: file.mtime_ms,
-                compressed_origin: file.compressed_origin,
-                chunks: Vec::new(),
-            });
-        }
-    }
-
-    let mut sessions: Vec<ArchivedSession> = sessions_by_key.into_values().collect();
-    sessions.sort_by(|a, b| {
-        b.last_at
-            .cmp(&a.last_at)
-            .then_with(|| a.session_id.cmp(&b.session_id))
-    });
-    report.sessions_total = sessions.len();
-
-    // 3. Collect ONLY new/changed records across changed sessions; detect pure appends vs rewrites.
-    let mut records_for_segment: Vec<Record> = Vec::new();
-    let mut rewritten_scopes: Vec<(String, String)> = Vec::new();
-    let mut new_fingerprints: Vec<(String, String, Vec<String>)> = Vec::new();
-
-    if !options.raw_only && SearchIndex::exists(&paths.index) {
-        let index = SearchIndex::open_existing(&paths.index)?;
-        let mut doc_id_base = random_doc_id_base();
-        for session in &sessions {
-            let fp_input: String = session
-                .files
-                .iter()
-                .map(|f| format!("{}:{}", f.origin_path, f.sha256))
-                .collect::<Vec<_>>()
-                .join("|");
-            let fingerprint = super::sha256_hex(fp_input.as_bytes());
-            let fp_key = format!("{}:{}", session.source, session.session_id);
-            if target_state.hub_session_fingerprints.get(&fp_key) == Some(&fingerprint) {
-                continue;
-            }
-            let mut records = index.records_by_session_id(&session.session_id)?;
-            records.retain(|r| {
-                r.source.storage_label() == session.source
-                    && !r.source_path.starts_with(HUB_PATH_PREFIX)
-            });
-            if records.is_empty() {
-                continue;
-            }
-
-            let mut current_ids: Vec<String> = Vec::with_capacity(records.len());
-            let mut current_set: HashSet<String> = HashSet::with_capacity(records.len());
-            for rec in &records {
-                let cid = crate::retrieval::canonical_record_id(rec);
-                if current_set.insert(cid.clone()) {
-                    current_ids.push(cid);
-                }
-            }
-
-            let (incremental, selected) = if let Some(prev_ids) =
-                target_state.hub_session_pushed_ids.get(&fp_key)
-                && !prev_ids.is_empty()
-                && prev_ids.iter().all(|id| current_set.contains(id))
-            {
-                let prev_set: HashSet<&str> = prev_ids.iter().map(String::as_str).collect();
-                let delta: Vec<_> = records
-                    .into_iter()
-                    .filter(|r| {
-                        !prev_set.contains(crate::retrieval::canonical_record_id(r).as_str())
-                    })
-                    .collect();
-                (true, delta)
-            } else {
-                if target_state.hub_session_fingerprints.contains_key(&fp_key) {
-                    rewritten_scopes.push((session.source.clone(), session.session_id.clone()));
-                }
-                (false, records)
-            };
-
-            if !selected.is_empty() {
-                if incremental {
-                    report.incremental_sessions += 1;
-                }
-                let mut seen_cids = HashSet::with_capacity(selected.len());
-                for mut rec in selected {
-                    let cid = crate::retrieval::canonical_record_id(&rec);
-                    if !seen_cids.insert(cid) {
-                        continue;
-                    }
-                    rec.doc_id = doc_id_base;
-                    doc_id_base = doc_id_base.wrapping_add(1);
-                    rec.source_path = encode_hub_path(&identity.uuid, &rec.source_path);
-                    records_for_segment.push(rec);
-                }
-            }
-            new_fingerprints.push((fp_key, fingerprint, current_ids));
-        }
-    }
+    let records_for_segment = prepare_segment_records(&identity.uuid, extracted.raw_records);
 
     if !options.dry_run {
         // 4. Write machine-owned session catalog (`sessions/<machine_id>.json`).
@@ -713,7 +351,7 @@ pub fn push_to_cas(
         }
 
         // 5. Build 1 standalone Tantivy segment + hotcache and commit via S3/R2 `If-Match` CAS!
-        if !records_for_segment.is_empty() || !rewritten_scopes.is_empty() {
+        if !records_for_segment.is_empty() || !extracted.rewritten_scopes.is_empty() {
             let record_count = records_for_segment.len();
             let uploaded_seg = if !records_for_segment.is_empty() {
                 Some(build_and_upload_segment(
@@ -723,8 +361,12 @@ pub fn push_to_cas(
             } else {
                 None
             };
-            let committed_manifest =
-                cas_commit_segment(store, &identity.uuid, uploaded_seg, &rewritten_scopes)?;
+            let committed_manifest = cas_commit_segment(
+                store,
+                &identity.uuid,
+                uploaded_seg,
+                &extracted.rewritten_scopes,
+            )?;
             report.records_indexed = record_count;
             report.index_published = record_count > 0;
             report.index_unchanged = record_count == 0;
@@ -738,7 +380,7 @@ pub fn push_to_cas(
             report.index_unchanged = true;
         }
 
-        for (k, fp, ids) in new_fingerprints {
+        for (k, fp, ids) in extracted.new_fingerprints {
             target_state.hub_session_fingerprints.insert(k.clone(), fp);
             target_state.hub_session_pushed_ids.insert(k, ids);
         }
@@ -747,6 +389,23 @@ pub fn push_to_cas(
     }
 
     Ok(report)
+}
+
+fn prepare_segment_records(machine_id: &str, raw_records: Vec<Record>) -> Vec<Record> {
+    let mut doc_id_base = random_doc_id_base();
+    let mut seen_cids = HashSet::with_capacity(raw_records.len());
+    let mut out = Vec::with_capacity(raw_records.len());
+    for mut rec in raw_records {
+        let cid = crate::retrieval::canonical_record_id(&rec);
+        if !seen_cids.insert(cid) {
+            continue;
+        }
+        rec.doc_id = doc_id_base;
+        doc_id_base = doc_id_base.wrapping_add(1);
+        rec.source_path = encode_hub_path(machine_id, &rec.source_path);
+        out.push(rec);
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -1347,7 +1006,7 @@ pub fn push_to_cloud(
         ..Default::default()
     };
 
-    let (mut sessions_by_key, collected_files) = collect_local_corpus(
+    let (sessions_by_key, collected_files) = collect_local_corpus(
         paths,
         config,
         target_state,
@@ -1372,286 +1031,22 @@ pub fn push_to_cloud(
         return Ok(report);
     }
 
-    // 1. Deduplicate blob/chunk checks against `/v1/blobs/check` and upload missing chunks.
-    let mut unique_shas: HashSet<String> = HashSet::new();
-    for file in &collected_files {
-        if let Some((delta_sha, _)) = &file.new_delta {
-            for c in &file.existing_chunks {
-                unique_shas.insert(c.sha256.clone());
-            }
-            unique_shas.insert(delta_sha.clone());
-        } else if !file.existing_chunks.is_empty() {
-            for c in &file.existing_chunks {
-                unique_shas.insert(c.sha256.clone());
-            }
-        } else {
-            unique_shas.insert(file.sha256.clone());
-        }
-    }
-    let missing_set: HashSet<String> = if options.dry_run {
-        unique_shas
+    let sessions = upload_and_record_files(
+        BlobSink::Hub(client),
+        collected_files,
+        sessions_by_key,
+        target_state,
+        options.dry_run,
+        &mut report,
+    )?;
+
+    let extracted = if options.raw_only {
+        ExtractedSessionDelta::default()
     } else {
-        client
-            .check_blobs(unique_shas.into_iter().collect())?
-            .into_iter()
-            .collect()
+        extract_changed_session_records(paths, &sessions, target_state, &mut report)?
     };
-
-    enum UploadSource {
-        InMemory(Vec<u8>),
-        ReadFile(String),
-    }
-    let mut blobs_to_upload: HashMap<String, UploadSource> = HashMap::new();
-    for file in &collected_files {
-        if let Some((delta_sha, delta_bytes)) = &file.new_delta {
-            if missing_set.contains(delta_sha) {
-                blobs_to_upload
-                    .entry(delta_sha.clone())
-                    .or_insert_with(|| UploadSource::InMemory(delta_bytes.clone()));
-            }
-        } else if file.existing_chunks.is_empty() && missing_set.contains(&file.sha256) {
-            blobs_to_upload
-                .entry(file.sha256.clone())
-                .or_insert_with(|| match &file.full_raw {
-                    Some(raw) => UploadSource::InMemory(raw.clone()),
-                    None => UploadSource::ReadFile(file.origin_path.clone()),
-                });
-        }
-    }
-
-    let uploaded_sizes: Result<HashMap<String, u64>> = blobs_to_upload
-        .into_par_iter()
-        .map(|(sha, src)| -> Result<(String, u64)> {
-            let raw = match src {
-                UploadSource::InMemory(bytes) => bytes,
-                UploadSource::ReadFile(origin) => read_or_snapshot_source(Path::new(&origin))?,
-            };
-            let compressed =
-                zstd::encode_all(raw.as_slice(), 3).with_context(|| format!("compress {sha}"))?;
-            let len = compressed.len() as u64;
-            if !options.dry_run {
-                client.put_blob(&sha, &compressed)?;
-            }
-            Ok((sha, len))
-        })
-        .collect();
-    let uploaded_sizes = uploaded_sizes?;
-
-    for file in collected_files {
-        report.files_total += 1;
-        if let Some((delta_sha, delta_bytes)) = file.new_delta {
-            let delta_comp_size = if let Some(&size) = uploaded_sizes.get(&delta_sha) {
-                report.files_uploaded += 1;
-                report.delta_chunks_uploaded += 1;
-                report.bytes_uploaded += size;
-                size
-            } else {
-                report.files_reused += 1;
-                delta_bytes.len() as u64
-            };
-            let mut chunks = file.existing_chunks;
-            chunks.push(ArchivedChunk {
-                blob_key: blob_key(&delta_sha),
-                sha256: delta_sha,
-                raw_size: delta_bytes.len() as u64,
-                compressed_size: delta_comp_size,
-            });
-            let chain_sha = chunk_chain_digest(&chunks);
-            let total_comp: u64 = chunks.iter().map(|c| c.compressed_size).sum();
-            let tail_sha = file.new_tail_sha256.unwrap_or_default();
-            target_state.append_files.insert(
-                file.origin_path.clone(),
-                AppendFileState {
-                    tracked_size: file.raw_size,
-                    mtime_ms: file.mtime_ms,
-                    tail_sha256: tail_sha,
-                    chunks: chunks.clone(),
-                },
-            );
-            target_state.raw_files.insert(
-                file.origin_path.clone(),
-                (file.stat_size, file.mtime_ms, chain_sha.clone(), total_comp),
-            );
-            if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
-                session.files.push(ArchivedFile {
-                    origin_path: file.origin_path,
-                    rel_hint: file.rel_hint,
-                    blob_key: blob_key(&chain_sha),
-                    sha256: chain_sha,
-                    raw_size: file.raw_size,
-                    compressed_size: total_comp,
-                    mtime_ms: file.mtime_ms,
-                    compressed_origin: file.compressed_origin,
-                    chunks,
-                });
-            }
-            continue;
-        }
-        if !file.existing_chunks.is_empty() {
-            report.files_reused += 1;
-            let total_comp: u64 = file.existing_chunks.iter().map(|c| c.compressed_size).sum();
-            let (bkey, chunks) = if file.existing_chunks.len() == 1 {
-                (file.existing_chunks[0].blob_key.clone(), Vec::new())
-            } else {
-                (blob_key(&file.sha256), file.existing_chunks)
-            };
-            if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
-                session.files.push(ArchivedFile {
-                    origin_path: file.origin_path,
-                    rel_hint: file.rel_hint,
-                    blob_key: bkey,
-                    sha256: file.sha256,
-                    raw_size: file.raw_size,
-                    compressed_size: total_comp,
-                    mtime_ms: file.mtime_ms,
-                    compressed_origin: file.compressed_origin,
-                    chunks,
-                });
-            }
-            continue;
-        }
-        let compressed_size = if let Some(&size) = uploaded_sizes.get(&file.sha256) {
-            report.files_uploaded += 1;
-            report.bytes_uploaded += size;
-            size
-        } else {
-            report.files_reused += 1;
-            file.cached_compressed_size.unwrap_or(file.raw_size)
-        };
-        target_state.raw_files.insert(
-            file.origin_path.clone(),
-            (
-                file.stat_size,
-                file.mtime_ms,
-                file.sha256.clone(),
-                compressed_size,
-            ),
-        );
-        if file.is_append_only
-            && let Some(tail_sha) = file.new_tail_sha256
-        {
-            target_state.append_files.insert(
-                file.origin_path.clone(),
-                AppendFileState {
-                    tracked_size: file.raw_size,
-                    mtime_ms: file.mtime_ms,
-                    tail_sha256: tail_sha,
-                    chunks: vec![ArchivedChunk {
-                        blob_key: blob_key(&file.sha256),
-                        sha256: file.sha256.clone(),
-                        raw_size: file.raw_size,
-                        compressed_size,
-                    }],
-                },
-            );
-        }
-        if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
-            session.files.push(ArchivedFile {
-                origin_path: file.origin_path,
-                rel_hint: file.rel_hint,
-                blob_key: blob_key(&file.sha256),
-                sha256: file.sha256,
-                raw_size: file.raw_size,
-                compressed_size,
-                mtime_ms: file.mtime_ms,
-                compressed_origin: file.compressed_origin,
-                chunks: Vec::new(),
-            });
-        }
-    }
-
-    let mut sessions: Vec<ArchivedSession> = sessions_by_key.into_values().collect();
-    sessions.sort_by(|a, b| {
-        b.last_at
-            .cmp(&a.last_at)
-            .then_with(|| a.session_id.cmp(&b.session_id))
-    });
-    report.sessions_total = sessions.len();
-
-    // 2. Collect incremental/rewritten records + export local embeddings for them.
-    let mut records_for_segment: Vec<Record> = Vec::new();
-    let mut raw_records_for_vectors: Vec<Record> = Vec::new();
-    let mut session_records: Vec<HubSessionRecords> = Vec::new();
-    let mut rewritten_scopes: Vec<(String, String)> = Vec::new();
-    let mut new_fingerprints: Vec<(String, String, Vec<String>)> = Vec::new();
-
-    if !options.raw_only && SearchIndex::exists(&paths.index) {
-        let index = SearchIndex::open_existing(&paths.index)?;
-        let mut doc_id_base = random_doc_id_base();
-        for session in &sessions {
-            let fp_input: String = session
-                .files
-                .iter()
-                .map(|f| format!("{}:{}", f.origin_path, f.sha256))
-                .collect::<Vec<_>>()
-                .join("|");
-            let fingerprint = super::sha256_hex(fp_input.as_bytes());
-            let fp_key = format!("{}:{}", session.source, session.session_id);
-            if target_state.hub_session_fingerprints.get(&fp_key) == Some(&fingerprint) {
-                continue;
-            }
-            let mut records = index.records_by_session_id(&session.session_id)?;
-            records.retain(|r| {
-                r.source.storage_label() == session.source
-                    && !r.source_path.starts_with(HUB_PATH_PREFIX)
-            });
-            if records.is_empty() {
-                continue;
-            }
-            let mut current_ids = Vec::with_capacity(records.len());
-            let mut current_set = HashSet::with_capacity(records.len());
-            for rec in &records {
-                let cid = crate::retrieval::canonical_record_id(rec);
-                if current_set.insert(cid.clone()) {
-                    current_ids.push(cid);
-                }
-            }
-            let (incremental, selected) = if let Some(prev_ids) =
-                target_state.hub_session_pushed_ids.get(&fp_key)
-                && !prev_ids.is_empty()
-                && prev_ids.iter().all(|id| current_set.contains(id))
-            {
-                let prev_set: HashSet<&str> = prev_ids.iter().map(String::as_str).collect();
-                let delta: Vec<_> = records
-                    .into_iter()
-                    .filter(|r| {
-                        !prev_set.contains(crate::retrieval::canonical_record_id(r).as_str())
-                    })
-                    .collect();
-                (true, delta)
-            } else {
-                if target_state.hub_session_fingerprints.contains_key(&fp_key) {
-                    rewritten_scopes.push((session.source.clone(), session.session_id.clone()));
-                }
-                (false, records)
-            };
-            if !selected.is_empty() {
-                if incremental {
-                    report.incremental_sessions += 1;
-                }
-                raw_records_for_vectors.extend(selected.iter().cloned());
-                session_records.push(HubSessionRecords {
-                    source: session.source.clone(),
-                    session_id: session.session_id.clone(),
-                    fingerprint: fingerprint.clone(),
-                    incremental,
-                    records: selected.clone(),
-                });
-                let mut seen_cids = HashSet::with_capacity(selected.len());
-                for mut rec in selected {
-                    let cid = crate::retrieval::canonical_record_id(&rec);
-                    if !seen_cids.insert(cid) {
-                        continue;
-                    }
-                    rec.doc_id = doc_id_base;
-                    doc_id_base = doc_id_base.wrapping_add(1);
-                    rec.source_path = encode_hub_path(&identity.uuid, &rec.source_path);
-                    records_for_segment.push(rec);
-                }
-            }
-            new_fingerprints.push((fp_key, fingerprint, current_ids));
-        }
-    }
+    let raw_records_for_vectors = extracted.raw_records.clone();
+    let records_for_segment = prepare_segment_records(&identity.uuid, extracted.raw_records);
 
     if !options.dry_run {
         let (_, schema_fp) = SearchIndex::current_schema_and_fingerprint()?;
@@ -1684,18 +1079,18 @@ pub fn push_to_cloud(
             group: options.group.clone(),
             ephemeral: options.ephemeral,
             sessions,
-            session_records,
+            session_records: extracted.session_records,
             metadata: (!local_meta.is_empty()).then_some(local_meta),
             schema_fingerprint: Some(schema_fp),
             segment: uploaded_seg,
-            rewritten_scopes,
+            rewritten_scopes: extracted.rewritten_scopes,
             vector_shard,
         })?;
         report.records_indexed = resp.records_indexed;
         report.index_published = resp.records_indexed > 0;
         report.index_unchanged = resp.records_indexed == 0;
 
-        for (k, fp, ids) in new_fingerprints {
+        for (k, fp, ids) in extracted.new_fingerprints {
             target_state.hub_session_fingerprints.insert(k.clone(), fp);
             target_state.hub_session_pushed_ids.insert(k, ids);
         }
@@ -1704,6 +1099,75 @@ pub fn push_to_cloud(
     }
 
     Ok(report)
+}
+
+/// Export all local embeddings in `paths.vectors` for indexed records (including pulled replica
+/// records, e.g. on a Modal GPU/CPU worker), upload the content-addressed zstd shard to
+/// `/v1/r2/vectors/<sha>.zst`, and register it via `POST /v1/vectors/register`.
+/// Skips uploading if that exact `shard_sha` is already registered remotely.
+pub fn push_vectors_to_cloud(paths: &Paths, client: &HubClient) -> Result<Option<VectorShardRef>> {
+    if !SearchIndex::exists(&paths.index) {
+        return Ok(None);
+    }
+    let index = SearchIndex::open_existing(&paths.index)?;
+    let mut all_records = Vec::new();
+    index.for_each_record(|rec| {
+        all_records.push(rec);
+        Ok(())
+    })?;
+    let Some(shard) = export_shard_for_records(paths, &all_records)? else {
+        return Ok(None);
+    };
+    let (zst, shard_sha) = shard.encode_zst()?;
+    let existing = client.vectors().unwrap_or_default();
+    if let Some(found) = existing.into_iter().find(|s| s.shard_sha == shard_sha) {
+        return Ok(Some(found));
+    }
+    let r2_key = vector_shard_key(&shard_sha);
+    client.put_r2(&r2_key, &zst)?;
+    let shard_ref = VectorShardRef {
+        shard_sha,
+        model: shard.model,
+        dimensions: shard.dimensions,
+        r2_key,
+        vector_count: shard.entries.len(),
+        created_ms: super::now_ms(),
+    };
+    client.register_vector_shard(&shard_ref)?;
+    Ok(Some(shard_ref))
+}
+
+/// Open the remote Cloudflare DO + R2 unified Tantivy index as a read-only `SearchIndex`
+/// over authenticated HTTP Range GETs (`/v1/r2/*`) + immutable local per-segment hotcaches.
+/// Used by native federation (`src/machine.rs`) when talking to a Cloudflare DO backend.
+pub fn open_cloud_index(
+    paths: &Paths,
+    client: &HubClient,
+) -> Result<Option<(SearchIndex, CasIndexManifest)>> {
+    let manifest = client.cloud_index()?;
+    if manifest.segments.is_empty() {
+        return Ok(None);
+    }
+    let (_, schema_fp) = SearchIndex::current_schema_and_fingerprint()?;
+    if !manifest.schema_fingerprint.is_empty() && manifest.schema_fingerprint != schema_fp {
+        bail!(
+            "remote cloud index schema fingerprint mismatch (remote {}, local {})",
+            manifest.schema_fingerprint,
+            schema_fp
+        );
+    }
+    let counters = Arc::new(CasCounters::default());
+    let cas_dir = CasRemoteDirectory::open(
+        paths,
+        CasObjectBackend::Cloud(client.clone()),
+        &manifest,
+        counters,
+    )?;
+    let index = SearchIndex::open_read_only_directory(
+        Box::new(cas_dir),
+        format!("cloud-gen-{}", manifest.generation),
+    )?;
+    Ok(Some((index, manifest)))
 }
 
 /// Search a Cloudflare DO + R2 control plane by fetching `GET /v1/cloud/index` and

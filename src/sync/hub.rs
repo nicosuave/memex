@@ -1230,6 +1230,9 @@ impl Hub {
     }
 
     fn handle_rpc(&self, body: &[u8]) -> Result<Vec<u8>, ApiError> {
+        if std::env::var("MEMEX_HUB_BACKEND").ok().as_deref() == Some("cloudflare-do-r2") {
+            return Err(ApiError::not_found("not found: /v1/rpc"));
+        }
         let mut config = UserConfig {
             auto_index_on_search: Some(false),
             ..UserConfig::default()
@@ -2587,10 +2590,14 @@ impl Hub {
         let cas_segments: i64 = conn
             .query_row("SELECT COUNT(*) FROM cas_segments", [], |row| row.get(0))
             .unwrap_or(0);
+        let backend_name = std::env::var("MEMEX_HUB_BACKEND")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "memex-hub".to_string());
         Ok(HubHealth {
             ok: true,
             version: env!("CARGO_PKG_VERSION").to_string(),
-            backend: Some("memex-hub".to_string()),
+            backend: Some(backend_name),
             machines: machines.max(0) as usize,
             sessions: sessions.max(0) as usize,
             auth_enabled: self.inner.auth_enabled,

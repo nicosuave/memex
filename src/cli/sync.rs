@@ -6,8 +6,8 @@ use super::*;
 use crate::machine_identity::MachineIdentity;
 use crate::sync::cas::{
     DEFAULT_GC_GRACE_MS, compact_cas, compact_cloud, list_cas_machines, list_cas_sessions,
-    load_cas_manifest, prune_cas, pull_from_cas, push_to_cas, push_to_cloud, restore_from_cas,
-    search_cas, search_cloud,
+    load_cas_manifest, prune_cas, pull_from_cas, push_to_cas, push_to_cloud, push_vectors_to_cloud,
+    restore_from_cas, search_cas, search_cloud,
 };
 use crate::sync::client::{HubClient, is_hub_url};
 use crate::sync::hub::{Hub, HubPruneRequest, HubSearchRequest, serve_blocking};
@@ -40,6 +40,8 @@ pub(super) enum SyncCommand {
     Push(SyncPushArgs),
     /// Compact small peer segments and GC expired retired segments in an S3/R2/file CAS index
     Compact(SyncCompactArgs),
+    /// Export local embeddings as a content-addressed vector shard and upload/register it remotely
+    PushVectors(SyncPushVectorsArgs),
     /// Pull incremental remote records from a hub into the local index for offline search
     PullReplica(SyncPullReplicaArgs),
     /// Search across all machines and sandboxes hosted on the hub
@@ -167,6 +169,22 @@ pub(super) struct SyncCompactArgs {
     /// Override grace window (seconds) before physically deleting retired segments [default: 900]
     #[arg(long)]
     gc_grace_secs: Option<u64>,
+    /// Emit JSON output
+    #[arg(long)]
+    json: bool,
+    /// Path to memex data directory [default: ~/.memex]
+    #[arg(long)]
+    root: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(super) struct SyncPushVectorsArgs {
+    /// Remote Cloudflare DO+R2 or hub URL (`https://`, `http://`)
+    #[arg(long)]
+    url: Option<String>,
+    /// Bearer token for authentication
+    #[arg(long)]
+    token: Option<String>,
     /// Emit JSON output
     #[arg(long)]
     json: bool,
@@ -774,6 +792,30 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
                     report.retired_segments_deleted,
                     report.retired_objects_deleted,
                 );
+            }
+            Ok(())
+        }
+
+        SyncCommand::PushVectors(args) => {
+            let paths = Paths::new(args.root)?;
+            let config = UserConfig::load(&paths)?;
+            let url = resolve_hub_url(args.url.as_deref(), &config)?;
+            let token = resolve_token(args.token, &config);
+            let client = HubClient::new(&url, token)?;
+            let shard = push_vectors_to_cloud(&paths, &client)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&shard)?);
+            } else if let Some(s) = shard {
+                println!(
+                    "Published vector shard {} ({} vectors, model {}, dim {}) -> {}",
+                    &s.shard_sha[..12.min(s.shard_sha.len())],
+                    s.vector_count,
+                    s.model,
+                    s.dimensions,
+                    s.r2_key
+                );
+            } else {
+                println!("No local vectors to publish.");
             }
             Ok(())
         }

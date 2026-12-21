@@ -622,9 +622,10 @@ export class MemexHubDO implements DurableObject {
       }
 
       // Append session records to monotonic record_log for offline laptop pull-replicas
+      let logRecords = 0;
       for (const batch of req.session_records ?? []) {
         if (!batch.records?.length) continue;
-        recordsIndexed += batch.records.length;
+        logRecords += batch.records.length;
         this.sql.exec(
           "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, records_json, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
           req.machine_id,
@@ -635,6 +636,9 @@ export class MemexHubDO implements DurableObject {
           JSON.stringify(batch.records),
           now,
         );
+      }
+      if (!req.segment) {
+        recordsIndexed = logRecords;
       }
 
       const segCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM cas_segments").one().c;
@@ -880,6 +884,10 @@ export class MemexHubDO implements DurableObject {
 
     if (path === "/v1/sessions" && request.method === "GET") {
       const limit = Math.max(1, Math.min(500, Number(url.searchParams.get("limit") ?? "30")));
+      const machineFilter = url.searchParams.get("machine")?.toLowerCase() ?? null;
+      const groupFilter = url.searchParams.get("group") ?? null;
+      const projectNeedle = url.searchParams.get("project")?.toLowerCase() ?? null;
+      const sourceFilter = url.searchParams.get("source")?.toLowerCase() ?? null;
       const rows = this.sql
         .exec<any>(
           `SELECT s.machine_id, m.label AS machine_label, m.group_name AS grp, m.ephemeral,
@@ -888,11 +896,24 @@ export class MemexHubDO implements DurableObject {
            FROM sessions s
            JOIN machines m ON m.machine_id = s.machine_id
            LEFT JOIN session_projects p ON p.source = s.source AND p.session_id = s.session_id
-           ORDER BY s.last_at DESC LIMIT ?`,
-          limit,
+           ORDER BY s.last_at DESC`,
         )
-        .toArray()
-        .map((r) => ({
+        .toArray();
+      const out = [];
+      for (const r of rows) {
+        if (
+          machineFilter &&
+          r.machine_id.toLowerCase() !== machineFilter &&
+          r.machine_label.toLowerCase() !== machineFilter
+        ) {
+          continue;
+        }
+        if (groupFilter && r.grp !== groupFilter) continue;
+        if (sourceFilter && String(r.source).toLowerCase() !== sourceFilter) continue;
+        if (projectNeedle && !(r.project && String(r.project).toLowerCase().includes(projectNeedle))) {
+          continue;
+        }
+        out.push({
           machine_id: r.machine_id,
           machine_label: r.machine_label,
           group: r.grp,
@@ -907,8 +928,10 @@ export class MemexHubDO implements DurableObject {
           message_count: r.message_count,
           files: JSON.parse(r.files_json).length,
           raw_bytes: r.raw_bytes,
-        }));
-      return jsonResponse(rows);
+        });
+        if (out.length >= limit) break;
+      }
+      return jsonResponse(out);
     }
 
     if (path === "/v1/vectors" && request.method === "GET") {

@@ -67,10 +67,19 @@ struct TestHub {
     _guard: Option<ChildGuard>,
     addr: String,
     mirror_url: Option<String>,
+    backend_override: Option<String>,
 }
 
 impl TestHub {
     fn start(mirror_url: Option<String>) -> Self {
+        Self::start_with_backend(mirror_url, None)
+    }
+
+    fn start_cloud() -> Self {
+        Self::start_with_backend(None, Some("cloudflare-do-r2".to_string()))
+    }
+
+    fn start_with_backend(mirror_url: Option<String>, backend_override: Option<String>) -> Self {
         let probe = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = probe.local_addr().unwrap().to_string();
         drop(probe);
@@ -107,6 +116,7 @@ impl TestHub {
             _guard: None,
             addr,
             mirror_url,
+            backend_override,
         };
         hub.spawn();
         hub
@@ -114,6 +124,9 @@ impl TestHub {
 
     fn spawn(&mut self) {
         let mut cmd = memex_cmd(self._home.path(), &self.claude, &self.codex);
+        if let Some(backend) = &self.backend_override {
+            cmd.env("MEMEX_HUB_BACKEND", backend);
+        }
         cmd.args([
             "sync",
             "serve",
@@ -1782,4 +1795,185 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
     );
     let vec_hits = vec_b.search(&[1.0, 0.0, 0.0, 0.0], 5).unwrap();
     assert!(!vec_hits.is_empty());
+}
+
+#[test]
+fn cloudflare_backend_native_federation_without_rpc_and_push_vectors_cli() {
+    use memex::config::Paths;
+    use memex::index::SearchIndex;
+    use memex::vector::VectorIndex;
+
+    // Start a simulated Cloudflare DO + R2 server (`backend: "cloudflare-do-r2"`, `/v1/rpc` -> 404!).
+    let cloud = TestHub::start_cloud();
+    let client =
+        memex::sync::client::HubClient::new(&cloud.url, Some(cloud.admin_token.clone())).unwrap();
+    assert!(client.is_cloud_backend().unwrap());
+    assert!(
+        client.rpc_raw(b"{}", Duration::from_secs(2)).is_err(),
+        "/v1/rpc must be disabled in cloudflare-do-r2 mode"
+    );
+
+    // 1. Mac A pushes via plain `memex sync push` (auto-routes to `/v1/cloud/push`!).
+    let mac_a = tempfile::tempdir().unwrap();
+    let root_a = mac_a.path().join("memex");
+    let claude_a = mac_a.path().join("claude");
+    let codex_a = mac_a.path().join("codex");
+    let sid = "12121212-3434-5656-7878-909090909090";
+    write_claude_session(
+        &claude_a,
+        "-Users-dev-cf-fed",
+        sid,
+        "/Users/dev/cf-fed",
+        "Check cloudflare_native_fed_sapphire",
+        "Confirmed cloudflare_native_fed_sapphire cleanly.",
+    );
+    let push_out: Value = serde_json::from_str(&run_ok(
+        memex_cmd(mac_a.path(), &claude_a, &codex_a)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .env("MEMEX_SYNC_LABEL", "mac-cf-a")
+            .args(["sync", "push", "--root", root_a.to_str().unwrap(), "--json"]),
+    ))
+    .unwrap();
+    assert_eq!(push_out["records_indexed"].as_u64(), Some(2));
+
+    // 2. Fresh reader runs NATIVE federation commands (`search`, `sessions`, `show`, `context`)
+    // WITHOUT `--remote` and WITHOUT `/v1/rpc` — all served via Range-read `CasRemoteDirectory`!
+    let reader = tempfile::tempdir().unwrap();
+    let reader_root = reader.path().join("memex");
+    let reader_claude = reader.path().join("claude");
+    let reader_codex = reader.path().join("codex");
+
+    let search_hits: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .args([
+                "search",
+                "cloudflare_native_fed_sapphire",
+                "--format",
+                "json",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    let hits = search_hits.as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["machine"], "hub");
+    let record_id = hits[0]["record_id"].as_str().unwrap().to_string();
+
+    let sessions_out: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .args([
+                "sessions",
+                "--machine",
+                "hub",
+                "--format",
+                "json",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    assert!(
+        sessions_out.to_string().contains(sid),
+        "native `memex sessions --machine hub` must list Cloudflare DO sessions; got {sessions_out}"
+    );
+
+    let show_out: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .args([
+                "show",
+                "--record-id",
+                &record_id,
+                "--machine",
+                "hub",
+                "--format",
+                "json",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    assert!(
+        show_out
+            .to_string()
+            .contains("cloudflare_native_fed_sapphire")
+    );
+
+    let ctx_out: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .args([
+                "context",
+                "--record-id",
+                &record_id,
+                "--machine",
+                "hub",
+                "--format",
+                "json",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    assert!(
+        ctx_out
+            .to_string()
+            .contains("cloudflare_native_fed_sapphire")
+    );
+
+    // 3. Simulate Modal embedding worker: pull-replica -> compute embeddings -> `memex sync push-vectors`!
+    let modal_worker = tempfile::tempdir().unwrap();
+    let modal_root = modal_worker.path().join("memex");
+    let modal_claude = modal_worker.path().join("claude");
+    let modal_codex = modal_worker.path().join("codex");
+    run_ok(
+        memex_cmd(modal_worker.path(), &modal_claude, &modal_codex)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .env("MEMEX_SYNC_PULL_REPLICA", "1")
+            .args([
+                "sync",
+                "pull-replica",
+                "--root",
+                modal_root.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+
+    let modal_paths = Paths::new(Some(modal_root.clone())).unwrap();
+    let modal_idx = SearchIndex::open_or_create(&modal_paths.index).unwrap();
+    let modal_recs = modal_idx.records_by_session_id(sid).unwrap();
+    assert_eq!(modal_recs.len(), 2);
+    let mut modal_vecs =
+        VectorIndex::open_or_create(&modal_paths.vectors, 4, Some("modal-bge-test-v1")).unwrap();
+    for rec in &modal_recs {
+        modal_vecs.add(rec.doc_id, &[0.5, 0.5, 0.5, 0.5]).unwrap();
+    }
+    modal_vecs.save().unwrap();
+    drop(modal_idx);
+
+    let shard_json: Value = serde_json::from_str(&run_ok(
+        memex_cmd(modal_worker.path(), &modal_claude, &modal_codex)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .args([
+                "sync",
+                "push-vectors",
+                "--root",
+                modal_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(shard_json["model"], "modal-bge-test-v1");
+    assert_eq!(shard_json["vector_count"].as_u64(), Some(2));
+    assert_eq!(client.vectors().unwrap().len(), 1);
 }
