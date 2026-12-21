@@ -72,9 +72,17 @@ fn fetch_raw_with(
     fetch_blob: &dyn Fn(&str) -> Result<Vec<u8>>,
     file: &ArchivedFile,
 ) -> Result<Vec<u8>> {
+    if file.raw_size > super::MAX_SYNC_ZSTD_RAW_BYTES as u64 {
+        bail!(
+            "blob {} declared raw_size {} exceeds {}-byte safety cap",
+            file.blob_key,
+            file.raw_size,
+            super::MAX_SYNC_ZSTD_RAW_BYTES
+        );
+    }
     if file.chunks.is_empty() {
         let compressed = fetch_blob(&file.sha256)?;
-        let raw = zstd::decode_all(compressed.as_slice())
+        let raw = super::decode_zstd_bounded(&compressed, super::MAX_SYNC_ZSTD_RAW_BYTES)
             .with_context(|| format!("decompress {}", file.blob_key))?;
         if raw.len() as u64 != file.raw_size {
             bail!(
@@ -103,10 +111,18 @@ fn fetch_raw_with(
             file.sha256
         );
     }
-    let mut combined = Vec::with_capacity(file.raw_size as usize);
+    let mut combined = Vec::new();
     for chunk in &file.chunks {
+        let remaining = super::MAX_SYNC_ZSTD_RAW_BYTES.saturating_sub(combined.len());
+        if chunk.raw_size > remaining as u64 {
+            bail!(
+                "chunk {} exceeds {}-byte cumulative restore safety cap",
+                chunk.blob_key,
+                super::MAX_SYNC_ZSTD_RAW_BYTES
+            );
+        }
         let compressed = fetch_blob(&chunk.sha256)?;
-        let part = zstd::decode_all(compressed.as_slice())
+        let part = super::decode_zstd_bounded(&compressed, remaining)
             .with_context(|| format!("decompress chunk {}", chunk.blob_key))?;
         if part.len() as u64 != chunk.raw_size {
             bail!(
@@ -582,6 +598,122 @@ fn forked_destination(base_root: &Path, original: &Path, old_id: &str, new_id: &
     original.with_file_name(forked)
 }
 
+fn is_transcript_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.ends_with(".jsonl") || lower.ends_with(".jsonl.zst"))
+        && !name.contains(['/', '\\', '\0'])
+        && name != "."
+        && name != ".."
+}
+
+/// Strictly allowlist harness-relative transcript paths so a malicious publisher can NEVER write
+/// `AGENTS.md`, `config.toml`, `memory/MEMORY.md`, or arbitrary files under `~/.codex` or
+/// `~/.claude/projects` via `rel_hint`!
+pub(crate) fn validate_pull_rel_hint(source: &str, rel_hint: &str) -> Result<PathBuf> {
+    if rel_hint.contains('\\') || rel_hint.contains('\0') || rel_hint.starts_with('/') {
+        bail!("refusing unsafe rel_hint {rel_hint:?}");
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for component in Path::new(rel_hint).components() {
+        match component {
+            Component::Normal(p) => {
+                let s = p
+                    .to_str()
+                    .ok_or_else(|| anyhow!("non-UTF-8 rel_hint component in {rel_hint:?}"))?;
+                if s.is_empty() || s == "." || s == ".." {
+                    bail!("refusing invalid rel_hint component in {rel_hint:?}");
+                }
+                parts.push(s.to_string());
+            }
+            _ => bail!("refusing non-relative rel_hint {rel_hint:?}"),
+        }
+    }
+    let Some(file_name) = parts.last() else {
+        bail!("empty rel_hint");
+    };
+    if !is_transcript_filename(file_name) {
+        bail!(
+            "refusing non-transcript rel_hint {rel_hint:?}: pull only writes .jsonl/.jsonl.zst transcripts"
+        );
+    }
+    match source {
+        "codex" => {
+            // Codex transcripts MUST live strictly under `sessions/...` or `archived_sessions/...`.
+            if parts.len() < 2 || !matches!(parts[0].as_str(), "sessions" | "archived_sessions") {
+                bail!(
+                    "refusing codex rel_hint {rel_hint:?}: must live under sessions/ or archived_sessions/"
+                );
+            }
+        }
+        "claude" => {
+            // Claude transcripts MUST be `<project_dir>/<id>.jsonl` OR
+            // `<project_dir>/<session>/subagents/<agent>.jsonl` (never `memory/MEMORY.md` etc.).
+            let is_top_level = parts.len() == 2;
+            let is_subagent = parts.len() == 4 && parts[2] == "subagents";
+            if !is_top_level && !is_subagent {
+                bail!(
+                    "refusing claude rel_hint {rel_hint:?}: must be <project>/<id>.jsonl or <project>/<id>/subagents/<agent>.jsonl"
+                );
+            }
+            if parts[0].eq_ignore_ascii_case("memory") {
+                bail!("refusing claude memory path in rel_hint {rel_hint:?}");
+            }
+        }
+        other => bail!("unsupported pull source {other}"),
+    }
+    let mut out = PathBuf::new();
+    for p in parts {
+        out.push(p);
+    }
+    Ok(out)
+}
+
+/// Resolve `path` by canonicalizing its deepest existing ancestor and re-appending the remaining
+/// non-existent tail components (so symlinks like macOS `/var -> /private/var` normalize identically
+/// for both `root` and `target` even before `root` is created on disk).
+fn canonicalize_best_effort(path: &Path) -> Result<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        if parent == existing {
+            break;
+        }
+        existing = parent.to_path_buf();
+    }
+    let mut resolved = if existing.exists() {
+        fs::canonicalize(&existing)
+            .with_context(|| format!("canonicalize {}", existing.display()))?
+    } else {
+        existing
+    };
+    for comp in tail.into_iter().rev() {
+        resolved.push(comp);
+    }
+    Ok(resolved)
+}
+
+/// Verify that `target` (following any existing symlinks along its ancestor chain) stays strictly
+/// inside `root`, preventing symlink escapes out of `~/.codex`, `~/.claude/projects`, or `--to`.
+fn ensure_contained_under_root(root: &Path, target: &Path) -> Result<()> {
+    let canonical_root = canonicalize_best_effort(root)?;
+    let canonical_target = canonicalize_best_effort(target)?;
+    if !canonical_target.starts_with(&canonical_root) {
+        bail!(
+            "refusing destination {} (resolves outside {})",
+            target.display(),
+            canonical_root.display()
+        );
+    }
+    Ok(())
+}
+
 fn resolve_harness_destination(
     config: &UserConfig,
     session: &ArchivedSession,
@@ -594,49 +726,56 @@ fn resolve_harness_destination(
                 .into_iter()
                 .next()
                 .unwrap_or_else(crate::config::default_claude_source);
-            if let Some(rel) = &file.rel_hint {
-                let sanitized = sanitize_relative(Path::new(rel))?;
-                return Ok((projects_root.clone(), projects_root.join(sanitized)));
-            }
-            let project_dir = session
-                .cwd
-                .as_deref()
-                .map(crate::sources::claude::claude_project_dir)
-                .unwrap_or_else(|| "pulled".to_string());
-            let file_name = Path::new(&file.origin_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| anyhow!("invalid claude file name {}", file.origin_path))?;
-            Ok((
-                projects_root.clone(),
-                projects_root.join(project_dir).join(file_name),
-            ))
+            let target = if let Some(rel) = &file.rel_hint {
+                let validated = validate_pull_rel_hint("claude", rel)?;
+                projects_root.join(validated)
+            } else {
+                let project_dir = session
+                    .cwd
+                    .as_deref()
+                    .map(crate::sources::claude::claude_project_dir)
+                    .unwrap_or_else(|| "pulled".to_string());
+                let file_name = Path::new(&file.origin_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| is_transcript_filename(n))
+                    .ok_or_else(|| {
+                        anyhow!("invalid claude transcript name {}", file.origin_path)
+                    })?;
+                projects_root.join(project_dir).join(file_name)
+            };
+            ensure_contained_under_root(&projects_root, &target)?;
+            Ok((projects_root, target))
         }
         "codex" => {
             let codex_home = crate::sources::codex::homes()
                 .into_iter()
                 .next()
                 .unwrap_or_else(|| crate::sources::common::home().join(".codex"));
-            if let Some(rel) = &file.rel_hint {
-                let sanitized = sanitize_relative(Path::new(rel))?;
-                return Ok((codex_home.clone(), codex_home.join(sanitized)));
-            }
-            let file_name = Path::new(&file.origin_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| anyhow!("invalid codex file name {}", file.origin_path))?;
-            Ok((
-                codex_home.clone(),
-                codex_home.join("sessions").join("pulled").join(file_name),
-            ))
+            let target = if let Some(rel) = &file.rel_hint {
+                let validated = validate_pull_rel_hint("codex", rel)?;
+                codex_home.join(validated)
+            } else {
+                let file_name = Path::new(&file.origin_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| is_transcript_filename(n))
+                    .ok_or_else(|| anyhow!("invalid codex transcript name {}", file.origin_path))?;
+                codex_home.join("sessions").join("pulled").join(file_name)
+            };
+            ensure_contained_under_root(&codex_home, &target)?;
+            Ok((codex_home, target))
         }
         other => bail!("unsupported pull source {other}"),
     }
 }
 
 fn safe_restore_path(dest: &Path, machine_id: &str, origin_path: &str) -> Result<PathBuf> {
+    let valid_machine = crate::machine_identity::validate_machine_id(machine_id)?;
     let rel = sanitize_relative(Path::new(origin_path))?;
-    Ok(dest.join(machine_id).join(rel))
+    let target = dest.join(valid_machine).join(rel);
+    ensure_contained_under_root(dest, &target)?;
+    Ok(target)
 }
 
 fn sanitize_relative(path: &Path) -> Result<PathBuf> {

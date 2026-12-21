@@ -37,7 +37,42 @@ const DEFAULT_GC_GRACE_MS = 15 * 60 * 1000;
 const ORPHAN_UPLOAD_GRACE_MS = 15 * 60 * 1000;
 const RECORD_LOG_INLINE_MAX_BYTES = 256 * 1024;
 const RECORD_LOG_PAGE_MAX_BYTES = 16 * 1024 * 1024;
+const MAX_JSON_BODY_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MEMEX_VERSION = "0.41.0";
+const INTERNAL_EDGE_SECRET = randomHex(16);
+
+class BodyTooLargeError extends Error {
+  constructor(limit: number) {
+    super(`request body exceeds maximum allowed size (${limit} bytes)`);
+  }
+}
+
+function isValidMachineId(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed !== raw || trimmed.length > 128) return false;
+  if (trimmed === "." || trimmed === ".." || trimmed.toLowerCase() === "local") return false;
+  return /^[a-zA-Z0-9._-]+$/.test(trimmed);
+}
+
+function findInvalidRelHint(sessions: any[]): string | null {
+  for (const s of sessions ?? []) {
+    for (const f of s?.files ?? []) {
+      const rh = f?.rel_hint;
+      if (typeof rh === "string" && rh.length > 0) {
+        if (
+          rh.startsWith("/") ||
+          rh.includes("\\") ||
+          rh.includes("\0") ||
+          rh.split("/").some((p) => p === "..")
+        ) {
+          return rh;
+        }
+      }
+    }
+  }
+  return null;
+}
 
 function sanitizeTenant(raw: string | null): string | null {
   const t = (raw ?? "default").trim();
@@ -53,6 +88,9 @@ function tenantKey(tenant: string, relKey: string): string {
 export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/internal/")) {
+      return jsonResponse({ error: "forbidden: internal route" }, 403);
+    }
     const tenant = sanitizeTenant(url.searchParams.get("tenant"));
     if (!tenant) {
       return jsonResponse({ error: "invalid tenant name" }, 400);
@@ -70,6 +108,7 @@ export default {
     }
 
     const doHeaders = new Headers(request.headers);
+    doHeaders.delete("X-Memex-Internal");
     doHeaders.set("X-Memex-Tenant", tenant);
     const forwarded = new Request(request, { headers: doHeaders });
     return stub.fetch(forwarded);
@@ -90,6 +129,7 @@ async function handleEdgeR2(
       headers: {
         Authorization: request.headers.get("Authorization") ?? "",
         "Content-Type": "application/json",
+        "X-Memex-Internal": INTERNAL_EDGE_SECRET,
       },
       body: JSON.stringify({ requirePush: isWrite }),
     }),
@@ -112,6 +152,7 @@ async function handleEdgeR2(
         headers: {
           Authorization: request.headers.get("Authorization") ?? "",
           "Content-Type": "application/json",
+          "X-Memex-Internal": INTERNAL_EDGE_SECRET,
         },
         body: JSON.stringify({ shas }),
       }),
@@ -169,6 +210,48 @@ async function handleEdgeR2(
   if (request.method === "PUT") {
     const data = await request.arrayBuffer();
     if (blobSha) {
+      // Never allow any writer to overwrite or replace an already-installed live blob with
+      // different bytes! Check whether an installed generation currently exists in R2 first.
+      const existingResolve = await stub.fetch(
+        new Request(`https://do.internal/internal/blobs/resolve?sha=${encodeURIComponent(blobSha)}`, {
+          method: "GET",
+          headers: {
+            Authorization: request.headers.get("Authorization") ?? "",
+            "X-Memex-Internal": INTERNAL_EDGE_SECRET,
+          },
+        }),
+      );
+      if (!existingResolve.ok) return existingResolve;
+      const resolvedCur = (await existingResolve.json()) as {
+        r2_key: string | null;
+        generation: number | null;
+      };
+      let replaceMissingGeneration: number | null = null;
+      if (resolvedCur.r2_key) {
+        const existingObj = await env.MEMEX_R2.get(tenantKey(tenant, resolvedCur.r2_key));
+        if (existingObj) {
+          if (existingObj.size !== data.byteLength) {
+            await existingObj.body?.cancel?.().catch(() => {});
+            return jsonResponse(
+              { error: `blob ${blobSha} already installed with different length` },
+              409,
+            );
+          }
+          const [incomingHash, existingHash] = await Promise.all([
+            sha256HexBytes(data),
+            sha256HexR2Object(existingObj),
+          ]);
+          if (incomingHash === existingHash) {
+            return new Response(null, { status: 204 });
+          }
+          return jsonResponse(
+            { error: `blob ${blobSha} already installed with different content` },
+            409,
+          );
+        }
+        replaceMissingGeneration = resolvedCur.generation;
+      }
+
       // Allocate a fresh immutable generation-specific R2 key (`blobs/<sha>.g<gen>.zst`) so a
       // stalled GC deletion of an older generation can NEVER delete a newly uploaded blob!
       const allocResp = await stub.fetch(
@@ -177,6 +260,7 @@ async function handleEdgeR2(
           headers: {
             Authorization: request.headers.get("Authorization") ?? "",
             "Content-Type": "application/json",
+            "X-Memex-Internal": INTERNAL_EDGE_SECRET,
           },
           body: JSON.stringify({ sha: blobSha }),
         }),
@@ -184,6 +268,7 @@ async function handleEdgeR2(
       if (!allocResp.ok) return allocResp;
       const alloc = (await allocResp.json()) as { generation: number; r2_key: string };
       await env.MEMEX_R2.put(tenantKey(tenant, alloc.r2_key), data, {
+        onlyIf: new Headers({ "If-None-Match": "*" }),
         httpMetadata: {
           contentType: request.headers.get("Content-Type") ?? "application/octet-stream",
         },
@@ -194,11 +279,13 @@ async function handleEdgeR2(
           headers: {
             Authorization: request.headers.get("Authorization") ?? "",
             "Content-Type": "application/json",
+            "X-Memex-Internal": INTERNAL_EDGE_SECRET,
           },
           body: JSON.stringify({
             sha: blobSha,
             generation: alloc.generation,
             r2_key: alloc.r2_key,
+            replace_missing_generation: replaceMissingGeneration,
           }),
         }),
       );
@@ -206,11 +293,8 @@ async function handleEdgeR2(
       return new Response(null, { status: 204 });
     }
     const fullR2Key = tenantKey(tenant, relKey);
-    const isImmutableIndexObj =
-      relKey.startsWith("index/segments/") ||
-      relKey.startsWith("index/hotcache/") ||
-      relKey.startsWith("vectors/");
-    if (isImmutableIndexObj) {
+    const isVectorPut = url.pathname.startsWith("/v1/vectors/shards/");
+    if (!isVectorPut) {
       if (relKey.startsWith("index/hotcache/")) {
         if (!/^index\/hotcache\/[0-9a-f]{32}\.zst$/.test(relKey)) {
           return jsonResponse({ error: `invalid canonical hotcache key: ${relKey}` }, 400);
@@ -220,51 +304,50 @@ async function handleEdgeR2(
         if (!m || m[1] !== m[2]) {
           return jsonResponse({ error: `invalid canonical segment object key: ${relKey}` }, 400);
         }
-      }
-      // Atomic conditional creation in R2 (`etagDoesNotMatch: "*"`) eliminates the concurrent
-      // initial-PUT overwrite race. On precondition failure (`null`), verify whether existing
-      // content is byte-identical (204) or conflicting (409) without overwriting.
-      const created = await env.MEMEX_R2.put(fullR2Key, data, {
-        onlyIf: { etagDoesNotMatch: "*" },
-        httpMetadata: {
-          contentType: request.headers.get("Content-Type") ?? "application/octet-stream",
-        },
-      });
-      if (created !== null) {
-        return new Response(null, { status: 204 });
-      }
-      const existing = await env.MEMEX_R2.get(fullR2Key);
-      if (!existing) {
+      } else {
         return jsonResponse(
-          { error: `concurrent conflict creating immutable object ${relKey}; retry` },
-          409,
+          { error: `PUT /v1/r2/ is restricted to canonical index/segments and index/hotcache objects` },
+          403,
         );
       }
-      if (existing.size !== data.byteLength) {
-        await existing.body?.cancel?.().catch(() => {});
-        return jsonResponse(
-          { error: `immutable object ${relKey} already exists with different length` },
-          409,
-        );
-      }
-      const [incomingHash, existingHash] = await Promise.all([
-        sha256HexBytes(data),
-        sha256HexR2Object(existing),
-      ]);
-      if (incomingHash === existingHash) {
-        return new Response(null, { status: 204 });
-      }
-      return jsonResponse(
-        { error: `immutable object ${relKey} already exists with different content` },
-        409,
-      );
     }
-    await env.MEMEX_R2.put(fullR2Key, data, {
+    // Atomic conditional creation in R2 (`If-None-Match: "*"`) eliminates the concurrent
+    // initial-PUT overwrite race. On precondition failure (`null`), verify whether existing
+    // content is byte-identical (204) or conflicting (409) without overwriting.
+    const created = await env.MEMEX_R2.put(fullR2Key, data, {
+      onlyIf: new Headers({ "If-None-Match": "*" }),
       httpMetadata: {
         contentType: request.headers.get("Content-Type") ?? "application/octet-stream",
       },
     });
-    return new Response(null, { status: 204 });
+    if (created !== null) {
+      return new Response(null, { status: 204 });
+    }
+    const existing = await env.MEMEX_R2.get(fullR2Key);
+    if (!existing) {
+      return jsonResponse(
+        { error: `concurrent conflict creating immutable object ${relKey}; retry` },
+        409,
+      );
+    }
+    if (existing.size !== data.byteLength) {
+      await existing.body?.cancel?.().catch(() => {});
+      return jsonResponse(
+        { error: `immutable object ${relKey} already exists with different length` },
+        409,
+      );
+    }
+    const [incomingHash, existingHash] = await Promise.all([
+      sha256HexBytes(data),
+      sha256HexR2Object(existing),
+    ]);
+    if (incomingHash === existingHash) {
+      return new Response(null, { status: 204 });
+    }
+    return jsonResponse(
+      { error: `immutable object ${relKey} already exists with different content` },
+      409,
+    );
   }
 
   // For GET/HEAD on `/v1/blobs/{sha}`, resolve the active immutable generation key from DO.
@@ -273,7 +356,10 @@ async function handleEdgeR2(
     const resResp = await stub.fetch(
       new Request(`https://do.internal/internal/blobs/resolve?sha=${encodeURIComponent(blobSha)}`, {
         method: "GET",
-        headers: { Authorization: request.headers.get("Authorization") ?? "" },
+        headers: {
+          Authorization: request.headers.get("Authorization") ?? "",
+          "X-Memex-Internal": INTERNAL_EDGE_SECRET,
+        },
       }),
     );
     if (!resResp.ok) return resResp;
@@ -344,14 +430,23 @@ async function handleEdgeR2(
 }
 
 export class MemexHubDO implements DurableObject {
+  private storage: DurableObjectStorage;
   private sql: SqlStorage;
   private env: Env;
   private gcInFlight = new Set<string>();
 
   constructor(state: DurableObjectState, env: Env) {
+    this.storage = state.storage;
     this.sql = state.storage.sql;
     this.env = env;
     this.initSchema();
+  }
+
+  private txSync<T>(fn: () => T): T {
+    if (typeof this.storage?.transactionSync === "function") {
+      return this.storage.transactionSync(fn);
+    }
+    return fn();
   }
 
   private initSchema() {
@@ -754,7 +849,8 @@ export class MemexHubDO implements DurableObject {
     if (!bearer) {
       return jsonResponse({ error: "missing Bearer token" }, 401);
     }
-    if (this.env.BOOTSTRAP_ADMIN_TOKEN && bearer === this.env.BOOTSTRAP_ADMIN_TOKEN) {
+    const bootstrap = (this.env.BOOTSTRAP_ADMIN_TOKEN ?? "").trim();
+    if (bootstrap && (await constantTimeEqual(bearer, bootstrap))) {
       return {
         id: "bootstrap",
         name: "bootstrap-admin",
@@ -780,6 +876,9 @@ export class MemexHubDO implements DurableObject {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
+    if (path.startsWith("/internal/") && request.headers.get("X-Memex-Internal") !== INTERNAL_EDGE_SECRET) {
+      return jsonResponse({ error: "forbidden: internal route" }, 403);
+    }
     const tenant = sanitizeTenant(request.headers.get("X-Memex-Tenant") ?? url.searchParams.get("tenant")) ?? "default";
 
     if (path === "/v1/health" && request.method === "GET") {
@@ -831,33 +930,41 @@ export class MemexHubDO implements DurableObject {
         return jsonResponse({ error: "invalid sha256" }, 400);
       }
       const now = Date.now();
-      const nextGen = this.sql
-        .exec<{ g: number }>("SELECT blob_gen + 1 AS g FROM cas_meta WHERE id = 1")
-        .one().g;
-      const r2Key = `blobs/${sha}.g${nextGen}.zst`;
-      this.sql.exec("UPDATE cas_meta SET blob_gen = ? WHERE id = 1", nextGen);
-      this.sql.exec(
-        "INSERT INTO blob_generations (sha256, generation, r2_key, state, created_ms, retired_ms) VALUES (?, ?, ?, 'allocated', ?, NULL)",
-        sha,
-        nextGen,
-        r2Key,
-        now,
-      );
-      this.sql.exec(
-        "INSERT OR REPLACE INTO blob_reservations (reservation_id, sha256, generation, expires_ms) VALUES (?, ?, ?, ?)",
-        `alloc:${nextGen}`,
-        sha,
-        nextGen,
-        now + ORPHAN_UPLOAD_GRACE_MS,
-      );
-      return jsonResponse({ generation: nextGen, r2_key: r2Key });
+      const allocated = this.txSync(() => {
+        const nextGen = this.sql
+          .exec<{ g: number }>("SELECT blob_gen + 1 AS g FROM cas_meta WHERE id = 1")
+          .one().g;
+        const r2Key = `blobs/${sha}.g${nextGen}.zst`;
+        this.sql.exec("UPDATE cas_meta SET blob_gen = ? WHERE id = 1", nextGen);
+        this.sql.exec(
+          "INSERT INTO blob_generations (sha256, generation, r2_key, state, created_ms, retired_ms) VALUES (?, ?, ?, 'allocated', ?, NULL)",
+          sha,
+          nextGen,
+          r2Key,
+          now,
+        );
+        this.sql.exec(
+          "INSERT OR REPLACE INTO blob_reservations (reservation_id, sha256, generation, expires_ms) VALUES (?, ?, ?, ?)",
+          `alloc:${nextGen}`,
+          sha,
+          nextGen,
+          now + ORPHAN_UPLOAD_GRACE_MS,
+        );
+        return { generation: nextGen, r2_key: r2Key };
+      });
+      return jsonResponse(allocated);
     }
 
     if (path === "/internal/blobs/commit" && request.method === "POST") {
       if (token.role === "read") {
         return jsonResponse({ error: "token does not have push permission" }, 403);
       }
-      const body = (await request.json()) as { sha?: string; generation?: number; r2_key?: string };
+      const body = (await request.json()) as {
+        sha?: string;
+        generation?: number;
+        r2_key?: string;
+        replace_missing_generation?: number | null;
+      };
       const sha = body.sha ?? "";
       if (
         !/^[0-9a-f]{64}$/i.test(sha) ||
@@ -869,66 +976,85 @@ export class MemexHubDO implements DurableObject {
         return jsonResponse({ error: "invalid blob commit" }, 400);
       }
       const now = Date.now();
-      // Fence allocation->installation atomically: reject if GC already retired this generation
-      // OR its allocation reservation expired before commit!
-      const genRow = this.sql
-        .exec<{ state: string; r2_key: string }>(
-          "SELECT state, r2_key FROM blob_generations WHERE sha256 = ? AND generation = ?",
+      return this.txSync(() => {
+        // Fence allocation->installation atomically: reject if GC already retired this generation
+        // OR its allocation reservation expired before commit!
+        const genRow = this.sql
+          .exec<{ state: string; r2_key: string }>(
+            "SELECT state, r2_key FROM blob_generations WHERE sha256 = ? AND generation = ?",
+            sha,
+            body.generation,
+          )
+          .toArray();
+        const allocRes = this.sql
+          .exec<{ expires_ms: number }>(
+            "SELECT expires_ms FROM blob_reservations WHERE reservation_id = ? AND sha256 = ? AND generation = ?",
+            `alloc:${body.generation}`,
+            sha,
+            body.generation,
+          )
+          .toArray();
+        if (
+          genRow.length === 0 ||
+          genRow[0].state !== "allocated" ||
+          genRow[0].r2_key !== body.r2_key ||
+          allocRes.length === 0 ||
+          allocRes[0].expires_ms <= now
+        ) {
+          return jsonResponse(
+            { error: `blob allocation ${sha} gen ${body.generation} expired or was retired by GC; re-upload` },
+            409,
+          );
+        }
+        // Never allow a concurrent uploader to silently replace an already-installed generation
+        // unless the caller verified that specific generation was missing from R2.
+        const curInstalled = this.sql
+          .exec<{ generation: number }>(
+            "SELECT generation FROM blob_objects WHERE sha256 = ?",
+            sha,
+          )
+          .toArray();
+        if (
+          curInstalled.length > 0 &&
+          curInstalled[0].generation !== body.replace_missing_generation
+        ) {
+          return jsonResponse(
+            { error: `blob ${sha} was already installed at generation ${curInstalled[0].generation}; retry` },
+            409,
+          );
+        }
+        this.sql.exec(
+          "UPDATE blob_generations SET state = 'installed' WHERE sha256 = ? AND generation = ?",
           sha,
           body.generation,
-        )
-        .toArray();
-      const allocRes = this.sql
-        .exec<{ expires_ms: number }>(
-          "SELECT expires_ms FROM blob_reservations WHERE reservation_id = ? AND sha256 = ? AND generation = ?",
+        );
+        this.sql.exec(
+          `INSERT INTO blob_objects (sha256, generation, r2_key, created_ms) VALUES (?, ?, ?, ?)
+           ON CONFLICT(sha256) DO UPDATE SET
+             generation = excluded.generation,
+             r2_key = excluded.r2_key,
+             created_ms = excluded.created_ms
+           WHERE excluded.generation >= blob_objects.generation`,
+          sha,
+          body.generation,
+          body.r2_key,
+          now,
+        );
+        this.sql.exec(
+          "DELETE FROM blob_reservations WHERE reservation_id = ? AND sha256 = ?",
           `alloc:${body.generation}`,
           sha,
-          body.generation,
-        )
-        .toArray();
-      if (
-        genRow.length === 0 ||
-        genRow[0].state !== "allocated" ||
-        genRow[0].r2_key !== body.r2_key ||
-        allocRes.length === 0 ||
-        allocRes[0].expires_ms <= now
-      ) {
-        return jsonResponse(
-          { error: `blob allocation ${sha} gen ${body.generation} expired or was retired by GC; re-upload` },
-          409,
         );
-      }
-      this.sql.exec(
-        "UPDATE blob_generations SET state = 'installed' WHERE sha256 = ? AND generation = ?",
-        sha,
-        body.generation,
-      );
-      this.sql.exec(
-        `INSERT INTO blob_objects (sha256, generation, r2_key, created_ms) VALUES (?, ?, ?, ?)
-         ON CONFLICT(sha256) DO UPDATE SET
-           generation = excluded.generation,
-           r2_key = excluded.r2_key,
-           created_ms = excluded.created_ms
-         WHERE excluded.generation >= blob_objects.generation`,
-        sha,
-        body.generation,
-        body.r2_key,
-        now,
-      );
-      this.sql.exec(
-        "DELETE FROM blob_reservations WHERE reservation_id = ? AND sha256 = ?",
-        `alloc:${body.generation}`,
-        sha,
-      );
-      this.sql.exec(
-        `INSERT OR REPLACE INTO blob_reservations (reservation_id, sha256, generation, expires_ms)
-         VALUES (?, ?, ?, ?)`,
-        `upload:${body.generation}`,
-        sha,
-        body.generation,
-        now + ORPHAN_UPLOAD_GRACE_MS,
-      );
-      return jsonResponse({ ok: true });
+        this.sql.exec(
+          `INSERT OR REPLACE INTO blob_reservations (reservation_id, sha256, generation, expires_ms)
+           VALUES (?, ?, ?, ?)`,
+          `upload:${body.generation}`,
+          sha,
+          body.generation,
+          now + ORPHAN_UPLOAD_GRACE_MS,
+        );
+        return jsonResponse({ ok: true });
+      });
     }
 
     if (path === "/internal/blobs/resolve" && request.method === "GET") {
@@ -992,16 +1118,28 @@ export class MemexHubDO implements DurableObject {
       if (!machineId) {
         return jsonResponse({ error: "missing machine_id" }, 400);
       }
+      if (token.role === "sandbox" && token.machine_id && token.machine_id !== machineId) {
+        return jsonResponse({ error: "token machine scope mismatch" }, 403);
+      }
       const opId = url.searchParams.get("op_id")?.trim() ?? "";
       const meta = this.sql
         .exec<{ server_epoch: string }>("SELECT server_epoch FROM cas_meta WHERE id = 1")
         .one();
       const mrows = this.sql
-        .exec<{ incarnation: string; revision: number; deleted: number }>(
-          "SELECT incarnation, revision, deleted FROM machines WHERE machine_id = ?",
+        .exec<{ incarnation: string; revision: number; deleted: number; group_name: string | null }>(
+          "SELECT incarnation, revision, deleted, group_name FROM machines WHERE machine_id = ?",
           machineId,
         )
         .toArray();
+      if (
+        token.role === "sandbox" &&
+        token.group_name &&
+        mrows.length > 0 &&
+        !mrows[0].deleted &&
+        mrows[0].group_name !== token.group_name
+      ) {
+        return jsonResponse({ error: "token group scope mismatch with existing machine" }, 403);
+      }
       let opApplied: unknown = null;
       if (opId) {
         const prior = this.sql
@@ -1036,20 +1174,37 @@ export class MemexHubDO implements DurableObject {
     if (path === "/v1/tokens" && request.method === "POST") {
       if (token.role !== "admin") return jsonResponse({ error: "admin required" }, 403);
       const req = (await request.json()) as {
-        name: string;
-        role?: TokenRole;
+        name?: string;
+        role?: string;
         group?: string | null;
         machine_id?: string | null;
       };
+      const name = typeof req.name === "string" ? req.name.trim() : "";
+      if (!name) {
+        return jsonResponse({ error: "token name must not be empty" }, 400);
+      }
+      const rawRole = (req.role ?? "sandbox").trim().toLowerCase();
+      let role: TokenRole;
+      if (rawRole === "admin") {
+        role = "admin";
+      } else if (rawRole === "sandbox") {
+        role = "sandbox";
+      } else if (rawRole === "read" || rawRole === "readonly") {
+        role = "read";
+      } else {
+        return jsonResponse(
+          { error: `invalid token role '${req.role}': expected admin, sandbox, or read` },
+          400,
+        );
+      }
       const secret = `mmx_${randomHex(24)}`;
       const tokenHash = await sha256Hex(secret);
       const id = `tok_${randomHex(8)}`;
       const now = Date.now();
-      const role: TokenRole = req.role ?? "sandbox";
       this.sql.exec(
         "INSERT INTO tokens (id, name, token_hash, role, group_name, machine_id, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
         id,
-        req.name,
+        name,
         tokenHash,
         role,
         req.group ?? null,
@@ -1059,10 +1214,10 @@ export class MemexHubDO implements DurableObject {
       return jsonResponse({
         record: {
           id,
-          name: req.name,
+          name,
           role,
-          group: req.group,
-          machine_id: req.machine_id,
+          group: req.group ?? null,
+          machine_id: req.machine_id ?? null,
           created_ms: now,
         },
         secret,
@@ -1110,7 +1265,22 @@ export class MemexHubDO implements DurableObject {
       if (enc && enc !== "gzip" && enc !== "identity") {
         return jsonResponse({ error: `unsupported Content-Encoding: ${enc}` }, 415);
       }
-      const req = await readJsonBody(request);
+      let req: any;
+      try {
+        req = await readJsonBody(request);
+      } catch (err) {
+        if (err instanceof BodyTooLargeError) {
+          return jsonResponse({ error: err.message }, 413);
+        }
+        throw err;
+      }
+      if (!isValidMachineId(req.machine_id)) {
+        return jsonResponse({ error: "invalid or reserved machine_id" }, 400);
+      }
+      const badRelHint = findInvalidRelHint(req.sessions);
+      if (badRelHint !== null) {
+        return jsonResponse({ error: `invalid rel_hint '${badRelHint}'` }, 400);
+      }
       if (token.role === "sandbox") {
         if (token.machine_id && token.machine_id !== req.machine_id) {
           return jsonResponse({ error: "token machine scope mismatch" }, 403);
@@ -1286,8 +1456,9 @@ export class MemexHubDO implements DurableObject {
           });
         }
 
-        // --- Synchronous SQLite critical section (ZERO awaits below!) ---
+        // --- Synchronous atomic SQLite critical section (ZERO awaits inside txSync!) ---
         const commitNow = Date.now();
+        return this.txSync(() => {
         if (opId) {
           const prior = this.sql
             .exec<{ machine_id: string | null; response_json: string }>(
@@ -1345,11 +1516,27 @@ export class MemexHubDO implements DurableObject {
         // Validate publisher incarnation & revision (including conditional initial create,
         // pruned-machine tombstone transitions, and requiring BOTH fields for live machines!).
         const existingMachine = this.sql
-          .exec<{ incarnation: string; revision: number; deleted: number }>(
-            "SELECT incarnation, revision, deleted FROM machines WHERE machine_id = ?",
+          .exec<{ incarnation: string; revision: number; deleted: number; group_name: string | null }>(
+            "SELECT incarnation, revision, deleted, group_name FROM machines WHERE machine_id = ?",
             req.machine_id,
           )
           .toArray();
+        if (token.role !== "admin" && existingMachine.length > 0 && !existingMachine[0].deleted) {
+          const existingGroup = existingMachine[0].group_name ?? null;
+          const incomingGroup = req.group ?? null;
+          if (token.group_name && existingGroup !== token.group_name) {
+            return jsonResponse(
+              { error: "token group scope mismatch with existing machine" },
+              403,
+            );
+          }
+          if (incomingGroup !== existingGroup) {
+            return jsonResponse(
+              { error: "non-admin token cannot change existing machine group" },
+              403,
+            );
+          }
+        }
         const expectedInc =
           typeof req.expected_incarnation === "string" && req.expected_incarnation.trim()
             ? req.expected_incarnation.trim()
@@ -1545,15 +1732,14 @@ export class MemexHubDO implements DurableObject {
           );
         }
 
-        // Merge SQLite metadata with origin-qualified machine_id + deterministic LWW tie-breaking
+        // Merge SQLite metadata strictly bound to `req.machine_id` with bounded LWW timestamps
         const meta = req.metadata;
+        const maxAllowedTs = commitNow + 60_000;
         if (meta) {
           for (const p of meta.session_meta?.projects ?? []) {
             const del = p.deleted ? 1 : 0;
-            const mOwner =
-              typeof p.machine_id === "string" && p.machine_id.trim()
-                ? p.machine_id.trim()
-                : req.machine_id;
+            const mOwner = req.machine_id;
+            const updatedAt = Math.min(Number(p.updated_at ?? 0), maxAllowedTs);
             this.sql.exec(
               `INSERT INTO session_projects (machine_id, source, session_id, project, updated_at, deleted)
                VALUES (?, ?, ?, ?, ?, ?)
@@ -1569,16 +1755,14 @@ export class MemexHubDO implements DurableObject {
               p.source,
               p.session_id,
               p.project,
-              p.updated_at,
+              updatedAt,
               del,
             );
           }
           for (const t of meta.session_meta?.tags ?? []) {
             const del = t.deleted ? 1 : 0;
-            const mOwner =
-              typeof t.machine_id === "string" && t.machine_id.trim()
-                ? t.machine_id.trim()
-                : req.machine_id;
+            const mOwner = req.machine_id;
+            const createdAt = Math.min(Number(t.created_at ?? 0), maxAllowedTs);
             this.sql.exec(
               `INSERT INTO session_tags (machine_id, source, session_id, tag, created_at, deleted)
                VALUES (?, ?, ?, ?, ?, ?)
@@ -1591,7 +1775,7 @@ export class MemexHubDO implements DurableObject {
               t.source,
               t.session_id,
               t.tag,
-              t.created_at,
+              createdAt,
               del,
             );
           }
@@ -1827,6 +2011,7 @@ export class MemexHubDO implements DurableObject {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
+        });
       } finally {
         releasePushReservation();
       }
@@ -1886,7 +2071,7 @@ export class MemexHubDO implements DurableObject {
 
     // Atomic compaction swap + grace-window R2 GC with strict segment-identity & tombstone fencing!
     if (path === "/v1/cloud/compact/commit" && request.method === "POST") {
-      if (token.role === "read") return jsonResponse({ error: "write permission required" }, 403);
+      if (token.role !== "admin") return jsonResponse({ error: "admin required for compaction" }, 403);
       const req = (await request.json()) as {
         base_generation?: number;
         schema_fingerprint?: string;
@@ -1910,7 +2095,8 @@ export class MemexHubDO implements DurableObject {
           }
         }
 
-        // --- Synchronous SQLite validation + atomic manifest swap (ZERO awaits!) ---
+        // --- Synchronous atomic SQLite validation + manifest swap (ZERO awaits!) ---
+        const swapErr = this.txSync<Response | null>(() => {
         const commitNow = Date.now();
         if (
           typeof req.base_generation !== "number" ||
@@ -2185,6 +2371,9 @@ export class MemexHubDO implements DurableObject {
         if (minGen !== null) {
           this.sql.exec("DELETE FROM cas_tombstones WHERE replaced_at_gen <= ?", minGen);
         }
+        return null;
+        });
+        if (swapErr) return swapErr;
       }
 
       // Grace-window R2 deletion for retired segments older than `graceMs` (timestamped AFTER commit!).
@@ -2387,7 +2576,16 @@ export class MemexHubDO implements DurableObject {
       const meta = this.sql
         .exec<{ server_epoch: string }>("SELECT server_epoch FROM cas_meta WHERE id = 1")
         .one();
-      return jsonResponse({ entries, next_seq, has_more, server_epoch: meta.server_epoch });
+      const headSeq = this.sql
+        .exec<{ h: number }>("SELECT COALESCE(MAX(seq), 0) AS h FROM record_log")
+        .one().h;
+      return jsonResponse({
+        entries,
+        next_seq,
+        head_seq: headSeq,
+        has_more,
+        server_epoch: meta.server_epoch,
+      });
     }
 
     if (path === "/v1/machines" && request.method === "GET") {
@@ -2828,48 +3026,69 @@ export class MemexHubDO implements DurableObject {
         victims = liveRows.filter(passesFilters).map((m) => m.machine_id);
       }
 
-      if (!dryRun && victims.length > 0) {
-        const nextGen =
-          this.sql.exec<{ g: number }>("SELECT generation + 1 AS g FROM cas_meta WHERE id = 1").one().g;
-        this.sql.exec("UPDATE cas_meta SET generation = ?, updated_ms = ? WHERE id = 1", nextGen, now);
-        for (const mid of victims) {
-          // Finite tombstone at `nextGen`: hides all segments with `added_gen < nextGen`,
-          // while allowing a future push from `mid` (at `added_gen > nextGen`) to be visible!
-          this.sql.exec(
-            "INSERT INTO cas_tombstones (machine_id, source, session_id, replaced_at_gen) VALUES (?, '', '', ?)",
-            mid,
-            nextGen,
-          );
-          // Emit explicit deletion event in record_log so offline replicas purge `mid` too!
-          this.sql.exec(
-            `INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_json, records_r2_key, records_sha256, records_count, created_ms)
-             VALUES (?, '', '', NULL, 0, 1, '[]', NULL, NULL, 0, ?)`,
-            mid,
-            now,
-          );
-          this.sql.exec("DELETE FROM session_projects WHERE machine_id = ?", mid);
-          this.sql.exec("DELETE FROM session_tags WHERE machine_id = ?", mid);
-          this.sql.exec("DELETE FROM usage_rollups WHERE machine_id = ?", mid);
-          this.sql.exec("DELETE FROM artifacts WHERE machine_id = ?", mid);
-          this.sql.exec("DELETE FROM sessions WHERE machine_id = ?", mid);
-          // Retain durable machine deletion tombstone (advancing `revision`) and keep historical
-          // `applied_ops` so delayed initial pushes can NEVER resurrect a pruned machine!
-          this.sql.exec(
-            "UPDATE machines SET deleted = 1, revision = revision + 1, deleted_at_ms = ?, updated_ms = ? WHERE machine_id = ?",
-            now,
-            now,
-            mid,
-          );
-        }
-      }
       const respObj = { dry_run: dryRun, machines_deleted: victims, objects_deleted: victims.length };
-      if (opId && !dryRun) {
-        this.sql.exec(
-          "INSERT OR IGNORE INTO applied_ops (op_kind, op_id, machine_id, response_json, created_ms) VALUES ('prune', ?, NULL, ?, ?)",
-          opId,
-          JSON.stringify(respObj),
-          now,
-        );
+      const spilledRecordKeys: string[] = [];
+      if (!dryRun) {
+        this.txSync(() => {
+          if (victims.length > 0) {
+            const nextGen =
+              this.sql.exec<{ g: number }>("SELECT generation + 1 AS g FROM cas_meta WHERE id = 1").one().g;
+            this.sql.exec("UPDATE cas_meta SET generation = ?, updated_ms = ? WHERE id = 1", nextGen, now);
+            for (const mid of victims) {
+              // Finite tombstone at `nextGen`: hides all segments with `added_gen < nextGen`,
+              // while allowing a future push from `mid` (at `added_gen > nextGen`) to be visible!
+              this.sql.exec(
+                "INSERT INTO cas_tombstones (machine_id, source, session_id, replaced_at_gen) VALUES (?, '', '', ?)",
+                mid,
+                nextGen,
+              );
+              // Collect and remove historical record_log rows for `mid` before inserting the
+              // single deletion tombstone so new replicas never receive pruned machine content!
+              for (const sp of this.sql
+                .exec<{ records_r2_key: string | null }>(
+                  "SELECT records_r2_key FROM record_log WHERE machine_id = ? AND records_r2_key IS NOT NULL",
+                  mid,
+                )
+                .toArray()) {
+                if (sp.records_r2_key) {
+                  spilledRecordKeys.push(tenantKey(tenant, sp.records_r2_key));
+                }
+              }
+              this.sql.exec("DELETE FROM record_log WHERE machine_id = ?", mid);
+              // Emit explicit deletion event in record_log so offline replicas purge `mid` too!
+              this.sql.exec(
+                `INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_json, records_r2_key, records_sha256, records_count, created_ms)
+                 VALUES (?, '', '', NULL, 0, 1, '[]', NULL, NULL, 0, ?)`,
+                mid,
+                now,
+              );
+              this.sql.exec("DELETE FROM session_projects WHERE machine_id = ?", mid);
+              this.sql.exec("DELETE FROM session_tags WHERE machine_id = ?", mid);
+              this.sql.exec("DELETE FROM usage_rollups WHERE machine_id = ?", mid);
+              this.sql.exec("DELETE FROM artifacts WHERE machine_id = ?", mid);
+              this.sql.exec("DELETE FROM sessions WHERE machine_id = ?", mid);
+              // Retain durable machine deletion tombstone (advancing `revision`) and keep historical
+              // `applied_ops` so delayed initial pushes can NEVER resurrect a pruned machine!
+              this.sql.exec(
+                "UPDATE machines SET deleted = 1, revision = revision + 1, deleted_at_ms = ?, updated_ms = ? WHERE machine_id = ?",
+                now,
+                now,
+                mid,
+              );
+            }
+          }
+          if (opId) {
+            this.sql.exec(
+              "INSERT OR IGNORE INTO applied_ops (op_kind, op_id, machine_id, response_json, created_ms) VALUES ('prune', ?, NULL, ?, ?)",
+              opId,
+              JSON.stringify(respObj),
+              now,
+            );
+          }
+        });
+        if (spilledRecordKeys.length > 0) {
+          await this.env.MEMEX_R2.delete(spilledRecordKeys).catch(() => {});
+        }
       }
       return jsonResponse(respObj);
     }
@@ -2939,11 +3158,53 @@ async function sha256HexR2Object(obj: R2ObjectBody): Promise<string> {
   return sha256HexBytes(await obj.arrayBuffer());
 }
 
+async function constantTimeEqual(a: string, b: string): Promise<boolean> {
+  const [ha, hb] = await Promise.all([sha256Hex(a), sha256Hex(b)]);
+  let diff = ha.length ^ hb.length;
+  for (let i = 0; i < ha.length; i++) {
+    diff |= ha.charCodeAt(i) ^ hb.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function readStreamBounded(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new BodyTooLargeError(maxBytes);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
 async function readJsonBody(request: Request): Promise<any> {
   const enc = (request.headers.get("Content-Encoding") ?? "").toLowerCase();
   if (enc === "gzip" && request.body) {
     const decompressed = request.body.pipeThrough(new DecompressionStream("gzip"));
-    const text = await new Response(decompressed).text();
+    const text = await readStreamBounded(decompressed, MAX_JSON_BODY_BYTES);
+    return JSON.parse(text);
+  }
+  if (request.body) {
+    const text = await readStreamBounded(request.body, MAX_JSON_BODY_BYTES);
     return JSON.parse(text);
   }
   return request.json();

@@ -71,7 +71,11 @@ class InMemoryR2Bucket {
   }
 
   async put(key, value, options) {
-    if (options?.onlyIf?.etagDoesNotMatch === "*" && this.objects.has(key)) {
+    const ifNoneMatch =
+      options?.onlyIf instanceof Headers
+        ? options.onlyIf.get("If-None-Match") === "*"
+        : options?.onlyIf?.etagDoesNotMatch === "*";
+    if (ifNoneMatch && this.objects.has(key)) {
       return null;
     }
     let buf;
@@ -153,7 +157,21 @@ const env = {
       let instance = dos.get(id);
       if (!instance) {
         const sql = new InMemorySqlStorage();
-        instance = new MemexHubDO({ storage: { sql } }, env);
+        let savepointId = 0;
+        const transactionSync = (fn) => {
+          const sp = `sp_${++savepointId}`;
+          sql.db.exec(`SAVEPOINT ${sp}`);
+          try {
+            const res = fn();
+            sql.db.exec(`RELEASE SAVEPOINT ${sp}`);
+            return res;
+          } catch (err) {
+            sql.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+            sql.db.exec(`RELEASE SAVEPOINT ${sp}`);
+            throw err;
+          }
+        };
+        instance = new MemexHubDO({ storage: { sql, transactionSync } }, env);
         dos.set(id, instance);
       }
       return {

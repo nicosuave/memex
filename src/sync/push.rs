@@ -491,7 +491,7 @@ pub(super) struct CollectedFile {
     /// Optional newly appended byte chunk `(chunk_sha256, raw_delta_bytes)` to upload.
     pub(super) new_delta: Option<(String, Vec<u8>)>,
     /// Optional full raw payload already in memory (used for newly read / snapshotted files).
-    pub(super) full_raw: Option<Vec<u8>>,
+    pub(super) full_raw: Option<std::sync::Arc<Vec<u8>>>,
     /// New tail hash at `raw_size` for append-only files so the next push can verify in O(1).
     pub(super) new_tail_sha256: Option<String>,
     pub(super) cached_compressed_size: Option<u64>,
@@ -538,7 +538,7 @@ pub(super) fn upload_and_record_files(
     };
 
     enum UploadSource {
-        InMemory(Vec<u8>),
+        InMemory(std::sync::Arc<Vec<u8>>),
         ReadFile(String),
     }
     let mut blobs_to_upload: HashMap<String, UploadSource> = HashMap::new();
@@ -554,15 +554,15 @@ pub(super) fn upload_and_record_files(
         }
         if let Some((delta_sha, delta_bytes)) = &file.new_delta {
             if missing_set.contains(delta_sha) {
-                blobs_to_upload
-                    .entry(delta_sha.clone())
-                    .or_insert_with(|| UploadSource::InMemory(delta_bytes.clone()));
+                blobs_to_upload.entry(delta_sha.clone()).or_insert_with(|| {
+                    UploadSource::InMemory(std::sync::Arc::new(delta_bytes.clone()))
+                });
             }
         } else if file.existing_chunks.is_empty() && missing_set.contains(&file.sha256) {
             blobs_to_upload
                 .entry(file.sha256.clone())
                 .or_insert_with(|| match &file.full_raw {
-                    Some(raw) => UploadSource::InMemory(raw.clone()),
+                    Some(raw) => UploadSource::InMemory(std::sync::Arc::clone(raw)),
                     None => UploadSource::ReadFile(file.origin_path.clone()),
                 });
         }
@@ -622,7 +622,7 @@ pub(super) fn upload_and_record_files(
                             "file {origin} changed during push (expected {sha}, got {actual_sha}); retry push"
                         );
                     }
-                    bytes
+                    std::sync::Arc::new(bytes)
                 }
             };
             let compressed =
@@ -1357,10 +1357,19 @@ pub(super) fn collect_local_corpus(
 
         let source_label = row.source.storage_label().to_string();
         let group_key = (source_label.clone(), row.session_id.clone());
+        // Fold ONLY Claude subagent transcripts into their parent session; never fold Claude
+        // fork sessions (which have their own distinct session_id and transcript records).
+        let is_claude_subagent = row.source == crate::types::SourceKind::Claude
+            && (row
+                .conversation_kind
+                .as_deref()
+                .is_some_and(|k| k.eq_ignore_ascii_case("subagent"))
+                || row.source_path.contains("/subagents/")
+                || row.source_path.contains("\\subagents\\"));
         let effective_session_id = row
             .parent_session_id
             .as_deref()
-            .filter(|_| row.source == crate::types::SourceKind::Claude)
+            .filter(|_| is_claude_subagent)
             .map(ToString::to_string)
             .unwrap_or_else(|| row.session_id.clone());
         let session_key = (source_label.clone(), effective_session_id.clone());
@@ -1513,9 +1522,44 @@ pub(super) fn collect_local_corpus(
         pending.retain(|item| !incomplete_sessions.contains(&item.session_key));
     }
 
-    let collected: Result<Vec<CollectedFile>> = pending
+    // Deduplicate SQLite online-backup snapshots per physical `disk_path` BEFORE fanning out
+    // across logical sessions (so 100+ Cursor/OpenCode/OpenClaw sessions sharing a single DB
+    // trigger exactly ONE online backup + SHA-256 pass instead of N redundant backups!).
+    let mut sqlite_paths_to_snapshot: HashSet<PathBuf> = HashSet::new();
+    for item in &pending {
+        if !item.is_sqlite || item.pinned_append.is_some() || item.pinned_raw.is_some() {
+            continue;
+        }
+        let stat_hit = target_state
+            .raw_files
+            .get(&item.origin_path)
+            .is_some_and(|cached| {
+                cached.stat_size == item.stat_size
+                    && cached.mtime_ms == item.mtime_ms
+                    && !cached.legacy_raw_size_unverified
+            });
+        if !stat_hit {
+            sqlite_paths_to_snapshot.insert(item.disk_path.clone());
+        }
+    }
+    type SqliteSnapshotOutcome = std::result::Result<(std::sync::Arc<Vec<u8>>, String), String>;
+    let sqlite_snapshots: HashMap<PathBuf, SqliteSnapshotOutcome> = sqlite_paths_to_snapshot
         .into_par_iter()
-        .map(|item| -> Result<CollectedFile> {
+        .map(|path| {
+            let res = snapshot_sqlite_bytes(&path)
+                .map(|raw| {
+                    let sha = super::sha256_hex(&raw);
+                    (std::sync::Arc::new(raw), sha)
+                })
+                .map_err(|err| format!("{err:#}"));
+            (path, res)
+        })
+        .collect();
+
+    type FileCollectOutcome = std::result::Result<CollectedFile, ((String, String), String)>;
+    let collected_results: Vec<FileCollectOutcome> = pending
+        .into_par_iter()
+        .map(|item| -> FileCollectOutcome {
             let compressed_origin = item
                 .disk_path
                 .extension()
@@ -1592,36 +1636,43 @@ pub(super) fn collect_local_corpus(
                     });
                 }
 
-                if let Some((delta_bytes, new_prefix_sha)) =
-                    try_read_append_delta(&item.disk_path, item.stat_size, prev)?
-                {
-                    let delta_sha = super::sha256_hex(&delta_bytes);
-                    let mut preview_chunks = prev.chunks.clone();
-                    preview_chunks.push(ArchivedChunk {
-                        blob_key: format!("blobs/{delta_sha}.zst"),
-                        sha256: delta_sha.clone(),
-                        raw_size: delta_bytes.len() as u64,
-                        compressed_size: 0,
-                    });
-                    let chain_sha = chunk_chain_digest(&preview_chunks);
-                    return Ok(CollectedFile {
-                        session_key: item.session_key,
-                        origin_path: item.origin_path,
-                        rel_hint,
-                        raw_size: item.stat_size,
-                        stat_size: item.stat_size,
-                        mtime_ms: item.mtime_ms,
-                        compressed_origin,
-                        sha256: chain_sha,
-                        existing_chunks: prev.chunks.clone(),
-                        new_delta: Some((delta_sha, delta_bytes)),
-                        full_raw: None,
-                        new_tail_sha256: Some(new_prefix_sha),
-                        cached_compressed_size: None,
-                        pinned_streaming: false,
-                        snapshotted_sqlite: false,
-                        is_append_only: true,
-                    });
+                match try_read_append_delta(&item.disk_path, item.stat_size, prev) {
+                    Ok(Some((delta_bytes, new_prefix_sha))) => {
+                        let delta_sha = super::sha256_hex(&delta_bytes);
+                        let mut preview_chunks = prev.chunks.clone();
+                        preview_chunks.push(ArchivedChunk {
+                            blob_key: format!("blobs/{delta_sha}.zst"),
+                            sha256: delta_sha.clone(),
+                            raw_size: delta_bytes.len() as u64,
+                            compressed_size: 0,
+                        });
+                        let chain_sha = chunk_chain_digest(&preview_chunks);
+                        return Ok(CollectedFile {
+                            session_key: item.session_key,
+                            origin_path: item.origin_path,
+                            rel_hint,
+                            raw_size: item.stat_size,
+                            stat_size: item.stat_size,
+                            mtime_ms: item.mtime_ms,
+                            compressed_origin,
+                            sha256: chain_sha,
+                            existing_chunks: prev.chunks.clone(),
+                            new_delta: Some((delta_sha, delta_bytes)),
+                            full_raw: None,
+                            new_tail_sha256: Some(new_prefix_sha),
+                            cached_compressed_size: None,
+                            pinned_streaming: false,
+                            snapshotted_sqlite: false,
+                            is_append_only: true,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        return Err((
+                            item.session_key,
+                            format!("read append delta {}: {err:#}", item.disk_path.display()),
+                        ));
+                    }
                 }
             }
 
@@ -1654,15 +1705,34 @@ pub(super) fn collect_local_corpus(
                 });
             }
 
-            // Full read / SQLite online backup snapshot.
-            let raw = if item.is_sqlite {
-                snapshot_sqlite_bytes(&item.disk_path)?
+            // Full read / deduplicated SQLite online backup snapshot (isolated per session on error).
+            let (raw, sha256) = if item.is_sqlite {
+                match sqlite_snapshots.get(&item.disk_path) {
+                    Some(Ok((bytes, sha))) => (std::sync::Arc::clone(bytes), sha.clone()),
+                    Some(Err(err)) => return Err((item.session_key, err.clone())),
+                    None => match snapshot_sqlite_bytes(&item.disk_path) {
+                        Ok(bytes) => {
+                            let sha = super::sha256_hex(&bytes);
+                            (std::sync::Arc::new(bytes), sha)
+                        }
+                        Err(err) => return Err((item.session_key, format!("{err:#}"))),
+                    },
+                }
             } else {
-                fs::read(&item.disk_path)
-                    .with_context(|| format!("read transcript {}", item.disk_path.display()))?
+                match fs::read(&item.disk_path) {
+                    Ok(bytes) => {
+                        let sha = super::sha256_hex(&bytes);
+                        (std::sync::Arc::new(bytes), sha)
+                    }
+                    Err(err) => {
+                        return Err((
+                            item.session_key,
+                            format!("read transcript {}: {err}", item.disk_path.display()),
+                        ));
+                    }
+                }
             };
             let raw_size = raw.len() as u64;
-            let sha256 = super::sha256_hex(&raw);
             let new_tail_sha256 = is_append_only.then(|| sha256.clone());
             Ok(CollectedFile {
                 session_key: item.session_key,
@@ -1684,7 +1754,26 @@ pub(super) fn collect_local_corpus(
             })
         })
         .collect();
-    let collected = collected?;
+
+    let mut failed_sessions: HashSet<(String, String)> = HashSet::new();
+    let mut collected = Vec::with_capacity(collected_results.len());
+    for res in collected_results {
+        match res {
+            Ok(file) => collected.push(file),
+            Err((session_key, err)) => {
+                eprintln!(
+                    "memex sync push: skipping session {}:{} due to unreadable source file: {err}",
+                    session_key.0, session_key.1
+                );
+                failed_sessions.insert(session_key);
+            }
+        }
+    }
+    if !failed_sessions.is_empty() {
+        report.non_file_sessions_skipped += failed_sessions.len();
+        sessions_by_key.retain(|k, _| !failed_sessions.contains(k));
+        collected.retain(|f| !failed_sessions.contains(&f.session_key));
+    }
 
     let unique_snapshotted_dbs: HashSet<&str> = collected
         .iter()

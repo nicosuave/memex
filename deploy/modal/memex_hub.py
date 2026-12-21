@@ -106,6 +106,7 @@ HEALTH_TIMEOUT_SECS = 55.0
 LEASE_TIP_KEY = "lease_tip_epoch"
 LEASE_TTL_SECS = 30.0
 LEASE_RENEW_INTERVAL_SECS = 6.0
+WATCHDOG_POLL_SECS = 2.0
 LEASE_SAFETY_MARGIN_SECS = 5.0
 LEASE_RECLAIM_GRACE_SECS = 5.0
 LEASE_ACQUIRE_TIMEOUT_SECS = 45.0
@@ -270,6 +271,14 @@ def _renew_writer_lease(
     if not _check_writer_lease(lease_dict, owner_id, epoch, min_remaining_secs=0.0):
         return False
     lease_dict.put(_hb_key(epoch), time.time() + ttl_secs)
+    # Refresh the cached tip hint so long-lived containers (>7 days) do not lose `LEASE_TIP_KEY`
+    # to Modal Dict TTL expiration while still holding `epoch`.
+    try:
+        cur_tip = lease_dict.get(LEASE_TIP_KEY)
+        if not isinstance(cur_tip, int) or cur_tip <= epoch:
+            lease_dict.put(LEASE_TIP_KEY, epoch)
+    except Exception:  # noqa: BLE001
+        pass
     # Re-verify no successor slot appeared during our heartbeat write!
     return (
         lease_dict.get(_slot_key(epoch + 1)) is None
@@ -437,7 +446,27 @@ class MemexHub:
                 assert self._owner_id is not None
                 assert self._lease_epoch is not None
                 last_good = time.monotonic()
-                while not self._stop_heartbeat.wait(LEASE_RENEW_INTERVAL_SECS):
+                next_renew = last_good + LEASE_RENEW_INTERVAL_SECS
+                while not self._stop_heartbeat.wait(WATCHDOG_POLL_SECS):
+                    # Watchdog: if the Rust `memex sync serve` child exits unexpectedly while the
+                    # container is supposed to be serving, release the writer lease and exit the
+                    # container so Modal immediately recycles `max_containers=1` instead of
+                    # stranding a dead container with an active heartbeat!
+                    if self.proc is not None:
+                        rc = self.proc.poll()
+                        if rc is not None:
+                            print(
+                                f"memex-hub child process exited unexpectedly (code {rc}); "
+                                "releasing lease and terminating container for restart",
+                                flush=True,
+                            )
+                            _release_writer_lease(HUB_LEASE_DICT, self._owner_id, self._lease_epoch)
+                            os._exit(1)
+
+                    now_mono = time.monotonic()
+                    if now_mono < next_renew:
+                        continue
+                    next_renew = now_mono + LEASE_RENEW_INTERVAL_SECS
                     # Heartbeat renewal is decoupled from `_commit_lock` so a slow volume commit
                     # can NEVER starve lease renewal.
                     try:
@@ -447,7 +476,7 @@ class MemexHub:
                         if not ok:
                             print("memex-hub lost writer lease; terminating Hub", flush=True)
                             self._on_lease_lost()
-                            return
+                            os._exit(1)
                         last_good = time.monotonic()
                     except Exception as exc:  # noqa: BLE001
                         print(f"memex-hub lease renewal error: {exc}", flush=True)
@@ -459,7 +488,7 @@ class MemexHub:
                                 flush=True,
                             )
                             self._on_lease_lost()
-                            return
+                            os._exit(1)
 
             self._heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
             self._heartbeat_thread.start()
@@ -502,7 +531,10 @@ class MemexHub:
                         flush=True,
                     )
                     self.proc.kill()
-                    self.proc.wait(timeout=2.0)
+                    try:
+                        self.proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        print("memex-hub: killed process did not reap within 2s", flush=True)
             clean_exit = self.proc.returncode == 0
 
         if (

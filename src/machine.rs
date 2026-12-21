@@ -2553,6 +2553,18 @@ pub(crate) fn handle_hub_rpc(paths: &Paths, config: &UserConfig, input: &[u8]) -
                 request.protocol
             ),
         }
+    } else if matches!(
+        request.request,
+        RpcOperation::SessionAssignment { .. } | RpcOperation::Index
+    ) {
+        // Sync hubs serve read-only federation over `/v1/rpc` so read tokens and RPC clients
+        // can never mutate `session-metadata.sqlite` or run `Index` bypassing `write_lock`,
+        // `hub.sqlite`, and `volume_dirty`.
+        RpcPayload::Error {
+            message:
+                "mutating RPC operations are disabled on sync hubs; push metadata via /v1/push"
+                    .to_string(),
+        }
     } else {
         match handle_rpc(paths, config, request.request, false) {
             Ok(payload) => payload,

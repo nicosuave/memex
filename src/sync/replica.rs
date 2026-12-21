@@ -358,6 +358,7 @@ pub fn pull_replica_with_identity(
         .server_epoch
         .as_deref()
         .is_some_and(|ep| peek_epoch.is_some() && peek_epoch != Some(ep));
+    let peek_head_regressed = first_page.head_seq.is_some_and(|h| h < peek_seq);
 
     // Check independent metadata & vector shard freshness too (never skip metadata-only or
     // late vector updates when 0 new records arrived!).
@@ -388,6 +389,7 @@ pub fn pull_replica_with_identity(
 
     let records_idle = !peek_needs_rebuild
         && !epoch_changed
+        && !peek_head_regressed
         && first_page.entries.is_empty()
         && first_page.next_seq == peek_seq;
     if records_idle && !meta_changed && !vectors_need_work {
@@ -418,14 +420,17 @@ pub fn pull_replica_with_identity(
         first_page = client.records(target.last_seq, REPLICA_PAGE_LIMIT, Some(&identity.uuid))?;
     }
 
-    // Auto-recover if the local index was rebuilt OR the remote server_epoch changed.
+    // Auto-recover if the local index was rebuilt, the remote server_epoch changed, OR the
+    // remote head_seq regressed behind our saved cursor (e.g. Hub restored from an older backup
+    // keeping the same server_epoch).
     let remote_epoch_now = first_page.server_epoch.clone();
     let epoch_reset = remote_epoch_now.as_deref().is_some_and(|ep| {
         target.server_epoch.is_some() && target.server_epoch.as_deref() != Some(ep)
     });
+    let head_regressed = first_page.head_seq.is_some_and(|h| h < target.last_seq);
     let mut state_dirty = false;
     let mut epoch_changed_during_pull = epoch_changed_while_waiting;
-    let needs_reset = epoch_reset || target.pending_reset;
+    let needs_reset = epoch_reset || head_regressed || target.pending_reset;
 
     let local_wiped = !needs_reset
         && target.last_seq > 0
@@ -506,52 +511,54 @@ pub fn pull_replica_with_identity(
             Some(p) => p,
             None => client.records(cursor, REPLICA_PAGE_LIMIT, Some(&identity.uuid))?,
         };
-        if let Some(ep) = &page.server_epoch {
-            if target.server_epoch.is_some() && target.server_epoch.as_deref() != Some(ep.as_str())
-            {
-                // Mid-pull server_epoch change: persist `pending_reset = true` BEFORE purging
-                // ONLY this target's old-epoch replicated rows and ALL its epoch-scoped cursors!
-                epoch_restarts += 1;
-                if epoch_restarts > 3 {
-                    anyhow::bail!("remote server_epoch changed repeatedly during pull-replica");
-                }
+        let mid_pull_epoch_changed = page.server_epoch.as_deref().is_some_and(|ep| {
+            target.server_epoch.is_some() && target.server_epoch.as_deref() != Some(ep)
+        });
+        let mid_pull_head_regressed = page.head_seq.is_some_and(|h| h < cursor);
+        if mid_pull_epoch_changed || mid_pull_head_regressed {
+            // Mid-pull server_epoch change or head_seq regression: persist `pending_reset = true`
+            // BEFORE purging ONLY this target's replicated rows and ALL its epoch-scoped cursors!
+            epoch_restarts += 1;
+            if epoch_restarts > 3 {
+                anyhow::bail!(
+                    "remote server_epoch or head_seq changed repeatedly during pull-replica"
+                );
+            }
+            if let Some(ep) = &page.server_epoch {
                 target.server_epoch = Some(ep.clone());
-                target.pending_reset = true;
-                target.last_seq = 0;
-                target.analytics_seq = 0;
-                analytics_applied_seq = 0;
-                target.has_applied_foreign_records = false;
-                target.imported_vector_shards.clear();
-                target.last_meta_digest = None;
-                target.last_vector_probe_key = None;
-                cursor = 0;
                 epoch_key = ep.clone();
-                analytics_cursor_key = replica_analytics_cursor_key(&target_ns, &epoch_key);
-                state.targets.insert(target_key.clone(), target.clone());
-                save_replica_state(paths, &state)?;
+            }
+            target.pending_reset = true;
+            target.last_seq = 0;
+            target.analytics_seq = 0;
+            analytics_applied_seq = 0;
+            target.has_applied_foreign_records = false;
+            target.imported_vector_shards.clear();
+            target.last_meta_digest = None;
+            target.last_vector_probe_key = None;
+            cursor = 0;
+            analytics_cursor_key = replica_analytics_cursor_key(&target_ns, &epoch_key);
+            state.targets.insert(target_key.clone(), target.clone());
+            save_replica_state(paths, &state)?;
 
-                purge_target_replicated_rows(
-                    paths,
-                    &target_ns,
-                    &target_prefix,
-                    &analytics_cursor_key,
-                )?;
-                target.pending_reset = false;
-                state.targets.insert(target_key.clone(), target.clone());
-                save_replica_state(paths, &state)?;
-                epoch_changed_during_pull = true;
-                continue;
-            }
-            if target.server_epoch.is_none() {
-                target.server_epoch = Some(ep.clone());
-                epoch_key = ep.clone();
-                analytics_cursor_key = replica_analytics_cursor_key(&target_ns, &epoch_key);
-                analytics_applied_seq =
-                    AnalyticsStore::meta_i64(&analytics_db, &analytics_cursor_key).unwrap_or(0);
-                // Persist newly adopted server_epoch BEFORE publishing any projections!
-                state.targets.insert(target_key.clone(), target.clone());
-                save_replica_state(paths, &state)?;
-            }
+            purge_target_replicated_rows(paths, &target_ns, &target_prefix, &analytics_cursor_key)?;
+            target.pending_reset = false;
+            state.targets.insert(target_key.clone(), target.clone());
+            save_replica_state(paths, &state)?;
+            epoch_changed_during_pull = true;
+            continue;
+        }
+        if let Some(ep) = &page.server_epoch
+            && target.server_epoch.is_none()
+        {
+            target.server_epoch = Some(ep.clone());
+            epoch_key = ep.clone();
+            analytics_cursor_key = replica_analytics_cursor_key(&target_ns, &epoch_key);
+            analytics_applied_seq =
+                AnalyticsStore::meta_i64(&analytics_db, &analytics_cursor_key).unwrap_or(0);
+            // Persist newly adopted server_epoch BEFORE publishing any projections!
+            state.targets.insert(target_key.clone(), target.clone());
+            save_replica_state(paths, &state)?;
         }
         let advanced = page.next_seq > cursor;
         let next_cursor = page.next_seq;

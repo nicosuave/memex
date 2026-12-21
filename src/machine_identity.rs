@@ -89,11 +89,14 @@ pub fn validate_machine_id(id: &str) -> Result<String> {
         || trimmed.contains(['/', '\\', '\0'])
         || trimmed == "."
         || trimmed == ".."
+        || trimmed.eq_ignore_ascii_case("local")
         || !trimmed
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     {
-        bail!("invalid machine id {id:?}: must be 1..=128 ASCII letters, digits, '-', '_' or '.'");
+        bail!(
+            "invalid machine id {id:?}: must be 1..=128 ASCII letters, digits, '-', '_' or '.' (and cannot be reserved 'local')"
+        );
     }
     Ok(trimmed.to_string())
 }

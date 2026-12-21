@@ -29,8 +29,13 @@ pub mod store;
 pub mod tokens;
 pub mod vectors;
 
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Maximum decompressed payload accepted by sync zstd decoders unless a tighter per-artifact cap applies.
+pub const MAX_SYNC_ZSTD_RAW_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -41,4 +46,19 @@ pub fn now_ms() -> i64 {
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Stream-decompress zstd bytes with a strict output byte ceiling to prevent decompression bombs.
+pub fn decode_zstd_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let decoder = zstd::stream::read::Decoder::new(compressed).context("open zstd decoder")?;
+    let limit = max_bytes.saturating_add(1) as u64;
+    let mut out = Vec::new();
+    decoder
+        .take(limit)
+        .read_to_end(&mut out)
+        .context("decompress zstd stream")?;
+    if out.len() > max_bytes {
+        bail!("decompressed zstd payload exceeded {max_bytes}-byte limit");
+    }
+    Ok(out)
 }

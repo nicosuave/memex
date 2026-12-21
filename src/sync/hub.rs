@@ -341,6 +341,10 @@ pub struct HubRecordLogResponse {
     pub has_more: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_epoch: Option<String>,
+    /// Authoritative highest durable `record_log.seq` on this server; if `head_seq < replica_cursor`,
+    /// the hub was restored from an older backup with the same `server_epoch` and replicas reset cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_seq: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,6 +612,7 @@ pub struct Hub {
 
 struct PushJob {
     req: HubPushRequest,
+    token: Option<TokenRecord>,
     reply: tokio::sync::oneshot::Sender<Result<HubPushResponse, ApiError>>,
 }
 
@@ -1159,8 +1164,9 @@ impl HubInner {
         let mut prepared: Vec<PreparedPush> = Vec::with_capacity(batch.len());
         let mut batch_op_ids: HashMap<String, usize> = HashMap::new();
         let mut superseded_shas: HashSet<String> = HashSet::new();
-        // Track updated incarnations/revisions/deleted flag within this coalesced batch.
-        let mut pending_machine_state: HashMap<String, (String, u64, bool)> = HashMap::new();
+        // Track updated incarnations/revisions/deleted/group within this coalesced batch.
+        let mut pending_machine_state: HashMap<String, (String, u64, bool, Option<String>)> =
+            HashMap::new();
         type BatchSessionKey = (String, String, String);
         type BatchSessionState = (Option<String>, Vec<String>);
         // Track updated per-session fingerprints, indexed paths, and dirty status within this
@@ -1242,10 +1248,19 @@ impl HubInner {
                 }
             }
 
-            // 1. Validate EVERY referenced blob SHA actually exists on disk before committing!
+            // 1. Validate EVERY referenced blob SHA exists on disk AND reject unsafe `rel_hint`s
+            //    before committing!
             let blob_check_res: Result<(), ApiError> = (|| {
                 for session in &sessions {
                     for file in &session.files {
+                        if let Some(rel) = &file.rel_hint
+                            && (rel.contains("..")
+                                || rel.starts_with('/')
+                                || rel.contains('\\')
+                                || rel.contains('\0'))
+                        {
+                            return Err(ApiError::bad_request(anyhow!("invalid rel_hint {rel:?}")));
+                        }
                         for sha in file.referenced_shas() {
                             let path = self.blob_path(sha).map_err(ApiError::bad_request)?;
                             if !path.is_file() {
@@ -1263,30 +1278,52 @@ impl HubInner {
                 continue;
             }
 
-            // 2. Validate publisher incarnation/revision (including conditional initial create and
-            //    pruned-machine tombstone transitions!) and prepare session writes + record_log.
+            // 2. Validate token ownership against the EXISTING machine record (preventing a
+            //    group-scoped sandbox token from hijacking an ungrouped laptop or another group's
+            //    machine!), validate incarnation/revision, and prepare session writes + record_log.
+            let job_token = job.token;
             type SessionFpUpdate = (BatchSessionKey, Option<String>, Vec<String>);
             let plan_res: Result<(PreparedPush, Vec<SessionFpUpdate>), ApiError> = (|| {
                 let conn = self.db.lock().expect("hub db");
 
-                let current_machine: Option<(String, u64, bool)> =
-                    if let Some(m) = pending_machine_state.get(&machine_id) {
-                        Some(m.clone())
-                    } else {
-                        conn.query_row(
-                        "SELECT incarnation, revision, deleted FROM machines WHERE machine_id = ?1",
+                let current_machine: Option<(String, u64, bool, Option<String>)> = if let Some(m) =
+                    pending_machine_state.get(&machine_id)
+                {
+                    Some(m.clone())
+                } else {
+                    conn.query_row(
+                        "SELECT incarnation, revision, deleted, group_name FROM machines WHERE machine_id = ?1",
                         params![machine_id],
                         |row| {
                             Ok((
                                 row.get::<_, String>(0)?,
                                 row.get::<_, i64>(1)?.max(0) as u64,
                                 row.get::<_, i64>(2)? != 0,
+                                row.get::<_, Option<String>>(3)?,
                             ))
                         },
                     )
                     .optional()
                     .map_err(|e| ApiError::internal(e.into()))?
-                    };
+                };
+
+                if let Some(ref tok) = job_token
+                    && !tok.role.can_admin()
+                    && let Some((_, _, _, ref existing_group)) = current_machine
+                {
+                    if !tok.allows_push(&machine_id, existing_group.as_deref()) {
+                        return Err(ApiError::forbidden(format!(
+                            "token {:?} cannot push to existing machine {machine_id} owned by group {existing_group:?}",
+                            tok.name
+                        )));
+                    }
+                    if group.as_deref() != existing_group.as_deref() {
+                        return Err(ApiError::forbidden(format!(
+                            "non-admin token {:?} cannot change machine {machine_id} group from {existing_group:?} to {group:?}",
+                            tok.name
+                        )));
+                    }
+                }
 
                 let exp_inc = expected_incarnation
                     .as_deref()
@@ -1313,7 +1350,7 @@ impl HubInner {
                         }
                         (format!("inc_{}", uuid::Uuid::new_v4().simple()), 1u64)
                     }
-                    Some((cur_inc, cur_rev, true)) => {
+                    Some((cur_inc, cur_rev, true, _)) => {
                         // Pruned machine tombstone: MUST explicitly reference the tombstone's
                         // incarnation & revision AND send a full baseline (never resurrect via
                         // a delayed initial create or stale incarnation!).
@@ -1332,7 +1369,7 @@ impl HubInner {
                             cur_rev.saturating_add(1),
                         )
                     }
-                    Some((cur_inc, cur_rev, false)) => {
+                    Some((cur_inc, cur_rev, false, _)) => {
                         if expected_revision == Some(0) {
                             return Err(ApiError::conflict(format!(
                                 "machine {machine_id} already exists at revision {cur_rev} (conditional create expected revision 0)"
@@ -1598,7 +1635,12 @@ impl HubInner {
                     prep.replies.push(job.reply);
                     pending_machine_state.insert(
                         prep.machine_id.clone(),
-                        (prep.incarnation.clone(), prep.revision, false),
+                        (
+                            prep.incarnation.clone(),
+                            prep.revision,
+                            false,
+                            prep.group.clone(),
+                        ),
                     );
                     for sw in &prep.session_writes {
                         dirty_sessions_in_batch.insert((
@@ -1698,12 +1740,14 @@ impl HubInner {
                 }
 
                 if let Some(meta) = &item.metadata {
+                    // Always bind metadata ownership to the authenticated pushing `item.machine_id`
+                    // (never trusting payload `machine_id`, blocking `"local"` spoofing!) and clamp
+                    // timestamps to server time + 60s so compromised sandboxes cannot plant
+                    // far-future LWW tombstones!
+                    let max_ts = now.saturating_add(60_000);
+                    let m_owner = item.machine_id.as_str();
                     for p in &meta.session_meta.projects {
-                        let m_owner = if p.machine_id.trim().is_empty() {
-                            item.machine_id.as_str()
-                        } else {
-                            p.machine_id.trim()
-                        };
+                        let clamped_ts = p.updated_at.min(max_ts);
                         tx.execute(
                             "INSERT INTO session_projects(machine_id, source, session_id, project, updated_at, deleted)
                              VALUES(?1, ?2, ?3, ?4, ?5, ?6)
@@ -1721,18 +1765,14 @@ impl HubInner {
                                 p.source,
                                 p.session_id,
                                 p.project,
-                                p.updated_at,
+                                clamped_ts,
                                 i64::from(p.deleted)
                             ],
                         )
                         .map_err(|e| ApiError::internal(e.into()))?;
                     }
                     for t in &meta.session_meta.tags {
-                        let m_owner = if t.machine_id.trim().is_empty() {
-                            item.machine_id.as_str()
-                        } else {
-                            t.machine_id.trim()
-                        };
+                        let clamped_ts = t.created_at.min(max_ts);
                         tx.execute(
                             "INSERT INTO session_tags(machine_id, source, session_id, tag, created_at, deleted)
                              VALUES(?1, ?2, ?3, ?4, ?5, ?6)
@@ -1747,7 +1787,7 @@ impl HubInner {
                                 t.source,
                                 t.session_id,
                                 t.tag,
-                                t.created_at,
+                                clamped_ts,
                                 i64::from(t.deleted)
                             ],
                         )
@@ -1904,6 +1944,7 @@ impl HubInner {
         })();
 
         let mut needs_post_commit_maintenance = false;
+        let mut mirror_uploads: Vec<(String, Vec<u8>)> = Vec::new();
         for item in prepared {
             match &proj_res {
                 Err(err) => {
@@ -1921,10 +1962,10 @@ impl HubInner {
                     }
                 }
             }
-            if let Some(mirror) = &self.mirror {
+            if self.mirror.is_some() {
                 // Build the S3 mirror manifest from the COMPLETE committed SQLite catalog for
-                // this machine (never just `item.sessions`!), so partial pushes that deferred
-                // active sessions never overwrite the mirror manifest with an incomplete corpus!
+                // this machine (never just `item.sessions`!), and execute network `mirror.put`
+                // AFTER releasing `_write_guard` so remote S3 I/O can never deadlock `write_lock`!
                 let full_sessions = self.load_machine_sessions_for_mirror(&item.machine_id);
                 if let Ok(sessions_for_mirror) = full_sessions {
                     let mirror_manifest = super::manifest::MachineManifest {
@@ -1938,7 +1979,8 @@ impl HubInner {
                         sessions: sessions_for_mirror,
                     };
                     if let Ok(json) = serde_json::to_vec(&mirror_manifest) {
-                        let _ = mirror.put(&super::manifest::manifest_key(&item.machine_id), json);
+                        mirror_uploads
+                            .push((super::manifest::manifest_key(&item.machine_id), json));
                     }
                 }
             }
@@ -1996,6 +2038,15 @@ impl HubInner {
                 > 0
         {
             let _ = compact.publish_generation();
+        }
+
+        // Release `write_lock` BEFORE performing remote S3 mirror uploads so network I/O on the
+        // shared Tokio runtime can NEVER deadlock waiting Hub requests!
+        drop(_write_guard);
+        if let Some(mirror) = &self.mirror {
+            for (key, json) in mirror_uploads {
+                let _ = mirror.put(&key, json);
+            }
         }
     }
 }
@@ -2258,7 +2309,7 @@ impl Hub {
         let path = self
             .vector_shard_path(sha256)
             .map_err(ApiError::bad_request)?;
-        let raw = zstd::decode_all(compressed).map_err(|error| {
+        let raw = super::decode_zstd_bounded(compressed, 64 * 1024 * 1024).map_err(|error| {
             ApiError::bad_request(anyhow!("invalid zstd vector shard: {error}"))
         })?;
         let actual = super::sha256_hex(&raw);
@@ -2388,8 +2439,19 @@ impl Hub {
         &self,
         machine_id: &str,
         op_id: Option<&str>,
+        token: Option<&TokenRecord>,
     ) -> Result<PushStateResponse, ApiError> {
         crate::machine_identity::validate_machine_id(machine_id).map_err(ApiError::bad_request)?;
+        if let Some(tok) = token
+            && !tok.role.can_admin()
+            && let Some(ref bound_mid) = tok.machine_id
+            && bound_mid != machine_id
+        {
+            return Err(ApiError::forbidden(format!(
+                "token {:?} is bound to machine {bound_mid}, not {machine_id}",
+                tok.name
+            )));
+        }
         // First drain any projection backlog, pending metadata projection, OR unpersisted volume
         // writes under `write_lock`! If volume persistence is still failing (e.g. Modal lease lost),
         // fail closed instead of returning an unpersisted `op_applied` receipt!
@@ -2473,20 +2535,31 @@ impl Hub {
         .unwrap_or(0);
         let projections_caught_up = t_s >= max_s && a_s >= max_s;
 
-        let machine: Option<(String, u64, bool)> = conn
+        let machine: Option<(String, u64, bool, Option<String>)> = conn
             .query_row(
-                "SELECT incarnation, revision, deleted FROM machines WHERE machine_id = ?1",
+                "SELECT incarnation, revision, deleted, group_name FROM machines WHERE machine_id = ?1",
                 params![machine_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, i64>(1)?.max(0) as u64,
                         row.get::<_, i64>(2)? != 0,
+                        row.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .optional()
             .map_err(|e| ApiError::internal(e.into()))?;
+        if let Some(tok) = token
+            && tok.role == TokenRole::Sandbox
+            && let Some((_, _, _, ref existing_group)) = machine
+            && !tok.allows_push(machine_id, existing_group.as_deref())
+        {
+            return Err(ApiError::forbidden(format!(
+                "sandbox token {:?} cannot inspect push state for machine {machine_id} (group {existing_group:?})",
+                tok.name
+            )));
+        }
         let op_applied = if let Some(oid) = op_id.map(str::trim).filter(|s| !s.is_empty()) {
             conn.query_row(
                 "SELECT response_json FROM applied_ops WHERE op_kind = 'push' AND op_id = ?1 AND machine_id = ?2",
@@ -2499,14 +2572,14 @@ impl Hub {
         } else {
             None
         };
-        let exists = machine.as_ref().is_some_and(|(_, _, del)| !*del);
-        let deleted = machine.as_ref().is_some_and(|(_, _, del)| *del);
+        let exists = machine.as_ref().is_some_and(|(_, _, del, _)| !*del);
+        let deleted = machine.as_ref().is_some_and(|(_, _, del, _)| *del);
         Ok(PushStateResponse {
             server_epoch,
             exists,
             deleted,
-            incarnation: machine.as_ref().map(|(inc, _, _)| inc.clone()),
-            revision: machine.map(|(_, rev, _)| rev).unwrap_or(0),
+            incarnation: machine.as_ref().map(|(inc, _, _, _)| inc.clone()),
+            revision: machine.map(|(_, rev, _, _)| rev).unwrap_or(0),
             op_applied,
             projections_caught_up,
         })
@@ -2518,6 +2591,10 @@ impl Hub {
         }
         let now = super::now_ms();
         let expires = now.saturating_add(ORPHAN_UPLOAD_GRACE_MS);
+        // Serialize SQLite writes & WAL truncation under `write_lock` when volume sync is enabled
+        // so reservations can NEVER race with an in-flight Modal `volume.commit()`.
+        let _vol_guard =
+            volume_sync_enabled().then(|| self.inner.write_lock.lock().expect("hub write lock"));
         let mut conn = self.inner.db.lock().expect("hub db");
         let tx = conn
             .transaction()
@@ -2567,6 +2644,8 @@ impl Hub {
                 revoked_ms: None,
             }));
         }
+        let _vol_guard =
+            volume_sync_enabled().then(|| self.inner.write_lock.lock().expect("hub write lock"));
         let conn = self.inner.db.lock().expect("hub db");
         let (token, touched) = authenticate_token_with_touch(&conn, header)
             .map_err(ApiError::internal)?
@@ -2596,8 +2675,9 @@ impl Hub {
 
     fn put_blob(&self, sha256: &str, compressed: &[u8]) -> Result<(), ApiError> {
         let path = self.blob_path(sha256).map_err(ApiError::bad_request)?;
-        // Verify decompressed SHA-256 matches the content-addressed name before persisting.
-        let raw = zstd::decode_all(compressed)
+        // Verify decompressed SHA-256 matches the content-addressed name before persisting (with a
+        // strict decompression ceiling to stop zstd bombs).
+        let raw = super::decode_zstd_bounded(compressed, MAX_HUB_BODY_BYTES)
             .map_err(|error| ApiError::bad_request(anyhow!("invalid zstd blob: {error}")))?;
         let actual = super::sha256_hex(&raw);
         if actual != sha256 {
@@ -2640,7 +2720,11 @@ impl Hub {
         }
     }
 
-    async fn enqueue_push(&self, req: HubPushRequest) -> Result<HubPushResponse, ApiError> {
+    async fn enqueue_push(
+        &self,
+        req: HubPushRequest,
+        token: Option<TokenRecord>,
+    ) -> Result<HubPushResponse, ApiError> {
         crate::machine_identity::validate_machine_id(&req.machine_id)
             .map_err(ApiError::bad_request)?;
         let tx_chan = self
@@ -2650,9 +2734,19 @@ impl Hub {
             .clone()
             .ok_or_else(|| ApiError::service_unavailable("hub is shutting down or catalog-only"))?;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        tx_chan
-            .send(PushJob { req, reply: tx })
-            .map_err(|_| ApiError::service_unavailable("hub commit worker stopped"))?;
+        tokio::task::spawn_blocking(move || {
+            tx_chan
+                .send(PushJob {
+                    req,
+                    token,
+                    reply: tx,
+                })
+                .is_ok()
+        })
+        .await
+        .map_err(|e| ApiError::internal(anyhow!("enqueue push task join: {e}")))?
+        .then_some(())
+        .ok_or_else(|| ApiError::service_unavailable("hub commit worker stopped"))?;
         rx.await
             .map_err(|_| ApiError::service_unavailable("hub commit worker dropped reply"))?
     }
@@ -3317,6 +3411,7 @@ impl Hub {
             report.machines_deleted.push(victim.machine_id.clone());
         }
 
+        let mut pruned_mirror_keys: Vec<String> = Vec::new();
         if !req.dry_run {
             // Commit authoritative SQLite deletions + record_log deletion tombstones + idempotent
             // prune receipt in ONE transaction, then drive Tantivy + Analytics from the journal!
@@ -3328,6 +3423,14 @@ impl Hub {
                     .transaction()
                     .map_err(|e| ApiError::internal(e.into()))?;
                 for victim in &victims {
+                    // Delete all historical `record_log` transcript payloads for the pruned
+                    // machine BEFORE inserting the single deletion tombstone row so pruned
+                    // transcripts are no longer readable from `GET /v1/records?since=0`!
+                    tx.execute(
+                        "DELETE FROM record_log WHERE machine_id = ?1",
+                        params![victim.machine_id],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
                     tx.execute(
                         "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, previous_paths_json, records_zst, created_ms)
                          VALUES (?1, '', '', NULL, 0, 1, '[]', ?2, ?3)",
@@ -3368,6 +3471,7 @@ impl Hub {
                         params![now, victim.machine_id],
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
+                    pruned_mirror_keys.push(super::manifest::manifest_key(&victim.machine_id));
                 }
                 if let Some(ref oid) = op_id {
                     let resp_json =
@@ -3387,6 +3491,13 @@ impl Hub {
             }
             self.inner.sync_session_metadata_projection_if_dirty()?;
             self.inner.persist_volume_state()?;
+        }
+
+        drop(_write_guard);
+        if let Some(mirror) = &self.inner.mirror {
+            for key in pruned_mirror_keys {
+                let _ = mirror.delete(&key);
+            }
         }
 
         Ok(report)
@@ -3473,8 +3584,8 @@ impl Hub {
                 next_seq = next_seq.max(*seq);
                 continue;
             }
-            let json_bytes =
-                zstd::decode_all(zst.as_slice()).map_err(|e| ApiError::internal(e.into()))?;
+            let json_bytes = super::decode_zstd_bounded(zst.as_slice(), MAX_HUB_BODY_BYTES)
+                .map_err(ApiError::internal)?;
             if !entries.is_empty() && total_bytes + json_bytes.len() > 16 * 1024 * 1024 {
                 has_more = true;
                 break;
@@ -3509,6 +3620,7 @@ impl Hub {
             next_seq,
             has_more,
             server_epoch,
+            head_seq: Some(durable_max),
         })
     }
 
@@ -4120,8 +4232,18 @@ impl IntoResponse for ApiError {
     }
 }
 
+async fn run_blocking<F, T>(f: F) -> Result<T, ApiError>
+where
+    F: FnOnce() -> Result<T, ApiError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApiError::internal(anyhow!("hub worker task join: {e}")))?
+}
+
 async fn api_health(State(hub): State<Hub>) -> Result<Json<HubHealth>, ApiError> {
-    Ok(Json(hub.health()?))
+    Ok(Json(run_blocking(move || hub.health()).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -4136,10 +4258,12 @@ async fn api_push_state(
     headers: HeaderMap,
     Query(query): Query<PushStateQuery>,
 ) -> Result<Json<PushStateResponse>, ApiError> {
-    let _ = hub.auth(&headers)?;
-    Ok(Json(
-        hub.push_state(&query.machine_id, query.op_id.as_deref())?,
-    ))
+    let resp = run_blocking(move || {
+        let token = hub.auth(&headers)?;
+        hub.push_state(&query.machine_id, query.op_id.as_deref(), token.as_ref())
+    })
+    .await?;
+    Ok(Json(resp))
 }
 
 async fn api_check_blobs(
@@ -4147,13 +4271,16 @@ async fn api_check_blobs(
     headers: HeaderMap,
     Json(req): Json<BlobCheckRequest>,
 ) -> Result<Json<BlobCheckResponse>, ApiError> {
-    let token = hub.auth(&headers)?;
-    if let Some(t) = token
-        && !t.role.can_push()
-    {
-        return Err(ApiError::forbidden("token does not have push permission"));
-    }
-    let missing = hub.check_blobs(&req.sha256s)?;
+    let missing = run_blocking(move || {
+        let token = hub.auth(&headers)?;
+        if let Some(t) = token
+            && !t.role.can_push()
+        {
+            return Err(ApiError::forbidden("token does not have push permission"));
+        }
+        hub.check_blobs(&req.sha256s)
+    })
+    .await?;
     Ok(Json(BlobCheckResponse { missing }))
 }
 
@@ -4163,13 +4290,16 @@ async fn api_put_blob(
     AxumPath(sha256): AxumPath<String>,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let token = hub.auth(&headers)?;
-    if let Some(t) = token
-        && !t.role.can_push()
-    {
-        return Err(ApiError::forbidden("token does not have push permission"));
-    }
-    hub.put_blob(&sha256, &body)?;
+    run_blocking(move || {
+        let token = hub.auth(&headers)?;
+        if let Some(t) = token
+            && !t.role.can_push()
+        {
+            return Err(ApiError::forbidden("token does not have push permission"));
+        }
+        hub.put_blob(&sha256, &body)
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4178,8 +4308,11 @@ async fn api_get_blob(
     headers: HeaderMap,
     AxumPath(sha256): AxumPath<String>,
 ) -> Result<Bytes, ApiError> {
-    let _ = hub.auth(&headers)?;
-    let bytes = hub.get_blob(&sha256)?;
+    let bytes = run_blocking(move || {
+        let _ = hub.auth(&headers)?;
+        hub.get_blob(&sha256)
+    })
+    .await?;
     Ok(Bytes::from(bytes))
 }
 
@@ -4187,8 +4320,12 @@ async fn api_list_vectors(
     State(hub): State<Hub>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<VectorShardRef>>, ApiError> {
-    let _ = hub.auth(&headers)?;
-    Ok(Json(hub.list_vector_shards()?))
+    let shards = run_blocking(move || {
+        let _ = hub.auth(&headers)?;
+        hub.list_vector_shards()
+    })
+    .await?;
+    Ok(Json(shards))
 }
 
 async fn api_register_vector_shard(
@@ -4196,13 +4333,16 @@ async fn api_register_vector_shard(
     headers: HeaderMap,
     Json(shard): Json<VectorShardRef>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let token = hub.auth(&headers)?;
-    if let Some(t) = token
-        && !t.role.can_push()
-    {
-        return Err(ApiError::forbidden("token does not have push permission"));
-    }
-    hub.register_vector_shard(&shard)?;
+    run_blocking(move || {
+        let token = hub.auth(&headers)?;
+        if let Some(t) = token
+            && !t.role.can_push()
+        {
+            return Err(ApiError::forbidden("token does not have push permission"));
+        }
+        hub.register_vector_shard(&shard)
+    })
+    .await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -4212,13 +4352,16 @@ async fn api_put_vector_shard(
     AxumPath(sha256): AxumPath<String>,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let token = hub.auth(&headers)?;
-    if let Some(t) = token
-        && !t.role.can_push()
-    {
-        return Err(ApiError::forbidden("token does not have push permission"));
-    }
-    hub.put_vector_shard(&sha256, &body)?;
+    run_blocking(move || {
+        let token = hub.auth(&headers)?;
+        if let Some(t) = token
+            && !t.role.can_push()
+        {
+            return Err(ApiError::forbidden("token does not have push permission"));
+        }
+        hub.put_vector_shard(&sha256, &body)
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4227,8 +4370,11 @@ async fn api_get_vector_shard(
     headers: HeaderMap,
     AxumPath(sha256): AxumPath<String>,
 ) -> Result<Bytes, ApiError> {
-    let _ = hub.auth(&headers)?;
-    let bytes = hub.get_vector_shard(&sha256)?;
+    let bytes = run_blocking(move || {
+        let _ = hub.auth(&headers)?;
+        hub.get_vector_shard(&sha256)
+    })
+    .await?;
     Ok(Bytes::from(bytes))
 }
 
@@ -4237,28 +4383,33 @@ async fn api_push(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<HubPushResponse>, ApiError> {
-    let token = hub.auth(&headers)?;
-    let is_zstd = headers
-        .get(axum::http::header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|enc| enc.eq_ignore_ascii_case("zstd"));
-    let json_bytes = if is_zstd {
-        zstd::decode_all(body.as_ref())
-            .map_err(|e| ApiError::bad_request(anyhow!("decompress push body: {e}")))?
-    } else {
-        body.to_vec()
-    };
-    let req: HubPushRequest = serde_json::from_slice(&json_bytes)
-        .map_err(|e| ApiError::bad_request(anyhow!("parse push payload: {e}")))?;
-    if let Some(t) = token
-        && !t.allows_push(&req.machine_id, req.group.as_deref())
-    {
-        return Err(ApiError::forbidden(format!(
-            "token {:?} is not allowed to push for machine {} (group {:?})",
-            t.name, req.machine_id, req.group
-        )));
-    }
-    let resp = hub.enqueue_push(req).await?;
+    let hub_for_parse = hub.clone();
+    let (req, token) = run_blocking(move || {
+        let token = hub_for_parse.auth(&headers)?;
+        let is_zstd = headers
+            .get(axum::http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|enc| enc.eq_ignore_ascii_case("zstd"));
+        let json_bytes = if is_zstd {
+            super::decode_zstd_bounded(body.as_ref(), MAX_HUB_BODY_BYTES)
+                .map_err(|e| ApiError::bad_request(anyhow!("decompress push body: {e}")))?
+        } else {
+            body.to_vec()
+        };
+        let req: HubPushRequest = serde_json::from_slice(&json_bytes)
+            .map_err(|e| ApiError::bad_request(anyhow!("parse push payload: {e}")))?;
+        if let Some(ref t) = token
+            && !t.allows_push(&req.machine_id, req.group.as_deref())
+        {
+            return Err(ApiError::forbidden(format!(
+                "token {:?} is not allowed to push for machine {} (group {:?})",
+                t.name, req.machine_id, req.group
+            )));
+        }
+        Ok((req, token))
+    })
+    .await?;
+    let resp = hub.enqueue_push(req, token).await?;
     Ok(Json(resp))
 }
 
@@ -4266,8 +4417,12 @@ async fn api_metadata(
     State(hub): State<Hub>,
     headers: HeaderMap,
 ) -> Result<Json<HubMetadataResponse>, ApiError> {
-    let _ = hub.auth(&headers)?;
-    Ok(Json(hub.handle_metadata()?))
+    let resp = run_blocking(move || {
+        let _ = hub.auth(&headers)?;
+        hub.handle_metadata()
+    })
+    .await?;
+    Ok(Json(resp))
 }
 
 async fn api_records(
@@ -4275,8 +4430,12 @@ async fn api_records(
     headers: HeaderMap,
     Query(query): Query<HubRecordLogQuery>,
 ) -> Result<Json<HubRecordLogResponse>, ApiError> {
-    let _ = hub.auth(&headers)?;
-    Ok(Json(hub.handle_records(query)?))
+    let resp = run_blocking(move || {
+        let _ = hub.auth(&headers)?;
+        hub.handle_records(query)
+    })
+    .await?;
+    Ok(Json(resp))
 }
 
 async fn api_rpc(
@@ -4284,10 +4443,11 @@ async fn api_rpc(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Bytes, ApiError> {
-    let _ = hub.auth(&headers)?;
-    let resp = tokio::task::spawn_blocking(move || hub.handle_rpc(&body))
-        .await
-        .map_err(|e| ApiError::internal(anyhow!("rpc task join: {e}")))??;
+    let resp = run_blocking(move || {
+        let _ = hub.auth(&headers)?;
+        hub.handle_rpc(&body)
+    })
+    .await?;
     Ok(Bytes::from(resp))
 }
 
@@ -4296,8 +4456,12 @@ async fn api_search(
     headers: HeaderMap,
     Json(req): Json<HubSearchRequest>,
 ) -> Result<Json<RemoteSearchReport>, ApiError> {
-    let _ = hub.auth(&headers)?;
-    Ok(Json(hub.handle_search(req)?))
+    let resp = run_blocking(move || {
+        let _ = hub.auth(&headers)?;
+        hub.handle_search(req)
+    })
+    .await?;
+    Ok(Json(resp))
 }
 
 async fn api_sessions(
@@ -4305,8 +4469,12 @@ async fn api_sessions(
     headers: HeaderMap,
     Query(query): Query<HubSessionsQuery>,
 ) -> Result<Json<Vec<RemoteSessionEntry>>, ApiError> {
-    let _ = hub.auth(&headers)?;
-    Ok(Json(hub.handle_sessions(query)?))
+    let resp = run_blocking(move || {
+        let _ = hub.auth(&headers)?;
+        hub.handle_sessions(query)
+    })
+    .await?;
+    Ok(Json(resp))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -4324,12 +4492,16 @@ async fn api_session_files(
     headers: HeaderMap,
     Query(query): Query<SessionFilesQuery>,
 ) -> Result<Json<Vec<HubSessionMatch>>, ApiError> {
-    let _ = hub.auth(&headers)?;
-    Ok(Json(hub.handle_session_files(
-        query.session_id.as_deref(),
-        query.machine.as_deref(),
-        query.group.as_deref(),
-    )?))
+    let resp = run_blocking(move || {
+        let _ = hub.auth(&headers)?;
+        hub.handle_session_files(
+            query.session_id.as_deref(),
+            query.machine.as_deref(),
+            query.group.as_deref(),
+        )
+    })
+    .await?;
+    Ok(Json(resp))
 }
 
 async fn api_machines(
@@ -4337,8 +4509,12 @@ async fn api_machines(
     headers: HeaderMap,
     Query(query): Query<HubMachinesQuery>,
 ) -> Result<Json<MachinesReport>, ApiError> {
-    let _ = hub.auth(&headers)?;
-    Ok(Json(hub.handle_machines(query)?))
+    let resp = run_blocking(move || {
+        let _ = hub.auth(&headers)?;
+        hub.handle_machines(query)
+    })
+    .await?;
+    Ok(Json(resp))
 }
 
 async fn api_prune(
@@ -4346,13 +4522,17 @@ async fn api_prune(
     headers: HeaderMap,
     Json(req): Json<HubPruneRequest>,
 ) -> Result<Json<PruneReport>, ApiError> {
-    let token = hub.auth(&headers)?;
-    if let Some(t) = token
-        && !t.role.can_admin()
-    {
-        return Err(ApiError::forbidden("prune requires an admin token"));
-    }
-    Ok(Json(hub.handle_prune(req)?))
+    let resp = run_blocking(move || {
+        let token = hub.auth(&headers)?;
+        if let Some(t) = token
+            && !t.role.can_admin()
+        {
+            return Err(ApiError::forbidden("prune requires an admin token"));
+        }
+        hub.handle_prune(req)
+    })
+    .await?;
+    Ok(Json(resp))
 }
 
 #[derive(Debug, Deserialize)]
@@ -4370,15 +4550,18 @@ async fn api_list_tokens(
     State(hub): State<Hub>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<TokenRecord>>, ApiError> {
-    let token = hub.auth(&headers)?;
-    if let Some(t) = token
-        && !t.role.can_admin()
-    {
-        return Err(ApiError::forbidden(
-            "listing tokens requires an admin token",
-        ));
-    }
-    let tokens = hub.list_tokens().map_err(ApiError::internal)?;
+    let tokens = run_blocking(move || {
+        let token = hub.auth(&headers)?;
+        if let Some(t) = token
+            && !t.role.can_admin()
+        {
+            return Err(ApiError::forbidden(
+                "listing tokens requires an admin token",
+            ));
+        }
+        hub.list_tokens().map_err(ApiError::internal)
+    })
+    .await?;
     Ok(Json(tokens))
 }
 
@@ -4387,24 +4570,27 @@ async fn api_create_token(
     headers: HeaderMap,
     Json(req): Json<CreateTokenRequest>,
 ) -> Result<Json<CreatedToken>, ApiError> {
-    let token = hub.auth(&headers)?;
-    if let Some(t) = token
-        && !t.role.can_admin()
-    {
-        return Err(ApiError::forbidden(
-            "creating tokens requires an admin token",
-        ));
-    }
-    let role = match req.role.as_deref() {
-        Some(raw) => TokenRole::parse(raw).map_err(ApiError::bad_request)?,
-        None => TokenRole::Sandbox,
-    };
-    let created = hub.create_token_api(
-        &req.name,
-        role,
-        req.group.as_deref(),
-        req.machine_id.as_deref(),
-    )?;
+    let created = run_blocking(move || {
+        let token = hub.auth(&headers)?;
+        if let Some(t) = token
+            && !t.role.can_admin()
+        {
+            return Err(ApiError::forbidden(
+                "creating tokens requires an admin token",
+            ));
+        }
+        let role = match req.role.as_deref() {
+            Some(raw) => TokenRole::parse(raw).map_err(ApiError::bad_request)?,
+            None => TokenRole::Sandbox,
+        };
+        hub.create_token_api(
+            &req.name,
+            role,
+            req.group.as_deref(),
+            req.machine_id.as_deref(),
+        )
+    })
+    .await?;
     Ok(Json(created))
 }
 
@@ -4413,15 +4599,18 @@ async fn api_revoke_token(
     headers: HeaderMap,
     AxumPath(selector): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let token = hub.auth(&headers)?;
-    if let Some(t) = token
-        && !t.role.can_admin()
-    {
-        return Err(ApiError::forbidden(
-            "revoking tokens requires an admin token",
-        ));
-    }
-    let revoked = hub.revoke_token_api(&selector)?;
+    let revoked = run_blocking(move || {
+        let token = hub.auth(&headers)?;
+        if let Some(t) = token
+            && !t.role.can_admin()
+        {
+            return Err(ApiError::forbidden(
+                "revoking tokens requires an admin token",
+            ));
+        }
+        hub.revoke_token_api(&selector)
+    })
+    .await?;
     Ok(Json(serde_json::json!({ "revoked": revoked })))
 }
 

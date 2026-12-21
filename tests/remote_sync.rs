@@ -3455,11 +3455,15 @@ class MemoryR2 {{
       uploaded: v.uploaded,
       body: v.bytes,
       async text() {{ return new TextDecoder().decode(v.bytes); }},
+      async arrayBuffer() {{ return v.bytes.buffer.slice(v.bytes.byteOffset, v.bytes.byteOffset + v.bytes.byteLength); }},
     }};
   }}
   async put(key, value, options) {{
     if (this.putHook) await this.putHook(key, value, options);
-    if (options?.onlyIf?.etagDoesNotMatch === "*" && this.map.has(key)) return null;
+    const ifNoneMatch = options?.onlyIf instanceof Headers
+      ? options.onlyIf.get("If-None-Match") === "*"
+      : options?.onlyIf?.etagDoesNotMatch === "*";
+    if (ifNoneMatch && this.map.has(key)) return null;
     const bytes = value instanceof Uint8Array ? value : typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
     const uploaded = new Date(Date.now() - 3600_000);
     this.map.set(key, {{ bytes, etag: '"e"', uploaded }});
@@ -3489,7 +3493,23 @@ const env = {{
   MEMEX_HUB: {{
     idFromName: (n) => n,
     get: () => {{
-      if (!doInst) doInst = new MemexHubDO({{ storage: {{ sql: sqlAdapter }} }}, env);
+      if (!doInst) {{
+        let spId = 0;
+        const transactionSync = (fn) => {{
+          const sp = `sp_${{++spId}}`;
+          sqlAdapter.db.exec(`SAVEPOINT ${{sp}}`);
+          try {{
+            const out = fn();
+            sqlAdapter.db.exec(`RELEASE SAVEPOINT ${{sp}}`);
+            return out;
+          }} catch (e) {{
+            sqlAdapter.db.exec(`ROLLBACK TO SAVEPOINT ${{sp}}`);
+            sqlAdapter.db.exec(`RELEASE SAVEPOINT ${{sp}}`);
+            throw e;
+          }}
+        }};
+        doInst = new MemexHubDO({{ storage: {{ sql: sqlAdapter, transactionSync }} }}, env);
+      }}
       return doInst;
     }},
   }},
@@ -3693,7 +3713,10 @@ class MemoryR2 {{
   }}
   async put(key, value, options) {{
     if (this.putHook) await this.putHook(key, value, options);
-    if (options?.onlyIf?.etagDoesNotMatch === "*" && this.map.has(key)) return null;
+    const ifNoneMatch = options?.onlyIf instanceof Headers
+      ? options.onlyIf.get("If-None-Match") === "*"
+      : options?.onlyIf?.etagDoesNotMatch === "*";
+    if (ifNoneMatch && this.map.has(key)) return null;
     const bytes = value instanceof Uint8Array ? value : typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
     const uploaded = new Date(Date.now() - 3600_000);
     this.map.set(key, {{ bytes, etag: '"e"', uploaded }});
@@ -3722,7 +3745,23 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     MEMEX_HUB: {{
       idFromName: (n) => n,
       get: () => {{
-        if (!doInst) doInst = new MemexHubDO({{ storage: {{ sql: sqlAdapter }} }}, env);
+        if (!doInst) {{
+          let spId = 0;
+          const transactionSync = (fn) => {{
+            const sp = `sp_${{++spId}}`;
+            sqlAdapter.db.exec(`SAVEPOINT ${{sp}}`);
+            try {{
+              const out = fn();
+              sqlAdapter.db.exec(`RELEASE SAVEPOINT ${{sp}}`);
+              return out;
+            }} catch (e) {{
+              sqlAdapter.db.exec(`ROLLBACK TO SAVEPOINT ${{sp}}`);
+              sqlAdapter.db.exec(`RELEASE SAVEPOINT ${{sp}}`);
+              throw e;
+            }}
+          }};
+          doInst = new MemexHubDO({{ storage: {{ sql: sqlAdapter, transactionSync }} }}, env);
+        }}
         return doInst;
       }},
     }},
@@ -3814,8 +3853,10 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
   assert.deepEqual(Array.from(bytes), [20, 21, 22]);
 }}
 
-// Probe 3 (P0.3): Allocation->install fencing — sweeping an uncommitted g2 between R2.put and
-// /internal/blobs/commit MUST return 409 on PUT (NOT 204+404), leaving live g1 intact!
+// Probe 3 (P0.3 + P0-2):
+// (a) Conflicting PUT /v1/blobs/<sha> against an already-installed blob MUST return 409 and preserve g1!
+// (b) Allocation->install fencing on a fresh uninstalled blob — sweeping uncommitted g2 between
+//     R2.put and /internal/blobs/commit MUST return 409 on PUT (NOT 204+404)!
 {{
   const {{ r2, call }} = makeHarness();
   const sha = "d".repeat(64);
@@ -3829,19 +3870,28 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     session_records: [{{ source: "claude", session_id: "s_alloc", fingerprint: "fp1", records: [{{ text: "hi" }}] }}],
   }});
   assert.equal(pushLive.status, 200);
-  // Now re-upload the same sha (g2), and run force_sweep RIGHT AFTER R2.put(g2) before commit!
+  // Conflicting overwrite attempt against live g1 MUST be rejected with 409!
+  assert.equal(
+    (await call("PUT", `/v1/blobs/${{sha}}`, new Uint8Array([9, 9, 9]))).status,
+    409,
+    "overwriting installed blob with different bytes MUST return 409 (P0-2)",
+  );
+  // Identical re-upload is idempotent (204) without allocating a new generation!
+  assert.equal((await call("PUT", `/v1/blobs/${{sha}}`, new Uint8Array([1, 2, 3]))).status, 204);
+  // Allocation->install fencing on a fresh uninstalled blob sha2 (g2):
+  const sha2 = "e".repeat(64);
   let sweptDuringPut = false;
   r2.putHook = async (key) => {{
-    if (key.includes(".g2.zst")) {{
+    if (key.includes(`${{sha2}}.g2.zst`)) {{
       r2.putHook = null;
       // Put the bytes first, then sweep uncommitted g2 before /internal/blobs/commit runs!
-      r2.map.set(key, {{ bytes: new Uint8Array([1, 2, 3]), etag: '"e"', uploaded: new Date(Date.now() - 3600_000) }});
+      r2.map.set(key, {{ bytes: new Uint8Array([4, 5, 6]), etag: '"e"', uploaded: new Date(Date.now() - 3600_000) }});
       const sw = await call("POST", "/v1/prune", {{ op_id: "sw_uncommitted_g2", sweep_orphans: true, force_sweep: true }});
       assert.equal(sw.status, 200);
       sweptDuringPut = true;
     }}
   }};
-  const putG2 = await call("PUT", `/v1/blobs/${{sha}}`, new Uint8Array([1, 2, 3]));
+  const putG2 = await call("PUT", `/v1/blobs/${{sha2}}`, new Uint8Array([4, 5, 6]));
   assert.ok(sweptDuringPut, "hook must have executed");
   assert.equal(putG2.status, 409, "delayed commit of swept allocation g2 MUST return 409 (P0.3)");
   // Original live g1 MUST still return 200 with exact bytes [1, 2, 3]!
@@ -5061,5 +5111,620 @@ print("MODAL_HUB_OK")
     assert!(
         String::from_utf8_lossy(&py_out.stdout).contains("MODAL_HUB_OK"),
         "expected MODAL_HUB_OK marker"
+    );
+}
+
+#[test]
+fn mythos_security_and_hardening_regressions() {
+    use memex::config::{Paths, UserConfig};
+    use memex::machine_identity::validate_machine_id;
+    use memex::sync::client::HubClient;
+    use memex::sync::hub::{HubPruneRequest, HubPushRequest, HubSessionRecords};
+    use memex::sync::manifest::{ArchivedFile, ArchivedSession};
+    use memex::sync::meta::{MetadataSyncPayload, SyncedProjectOverride};
+    use memex::sync::replica::pull_replica;
+    use memex::sync::restore::{PullOptions, pull_session_from_hub};
+    use memex::types::{Record, RecordLinks, SourceKind};
+
+    // 1. P1-3: Reserved "local" machine_id must be rejected case-insensitively.
+    assert!(validate_machine_id("local").is_err());
+    assert!(validate_machine_id("LOCAL").is_err());
+    assert!(validate_machine_id("workstation-1").is_ok());
+
+    // 2. Rust Hub security checks: P0-1 rel_hint, P0-4 machine hijack, P1-1 RPC read-only,
+    //    P1-3 metadata owner & timestamp clamp, P1-4 prune deletes record_log, P1-18 head_seq.
+    {
+        let mut hub = TestHub::start(None);
+        let admin = HubClient::new(&hub.url, Some(hub.admin_token.clone())).unwrap();
+        let http = reqwest::blocking::Client::new();
+
+        // Mint group-scoped sandbox token & ungrouped sandbox token via HTTP /v1/tokens.
+        let mint_token = |name: &str, role: &str, group: Option<&str>| -> String {
+            let resp: serde_json::Value = http
+                .post(format!("{}/v1/tokens", hub.url))
+                .bearer_auth(&hub.admin_token)
+                .json(&serde_json::json!({ "name": name, "role": role, "group": group }))
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap();
+            resp["secret"].as_str().unwrap().to_string()
+        };
+        let sb_group_secret = mint_token("sb-grp", "sandbox", Some("sandboxes"));
+        let sb_ungrouped_secret = mint_token("sb-ungrp", "sandbox", None);
+        let sb_group_client = HubClient::new(&hub.url, Some(sb_group_secret)).unwrap();
+        let sb_ungrouped_client = HubClient::new(&hub.url, Some(sb_ungrouped_secret)).unwrap();
+
+        // Upload one valid blob.
+        let raw_jsonl =
+            b"{\"type\":\"message\",\"role\":\"user\",\"content\":\"secret-token-xyz\"}\n";
+        let sha = memex::sync::sha256_hex(raw_jsonl);
+        let zst = zstd::encode_all(&raw_jsonl[..], 3).unwrap();
+        admin.put_blob(&sha, &zst).unwrap();
+
+        // P0-1 server-side: reject traversal rel_hint on push.
+        let bad_push = HubPushRequest {
+            op_id: Some("op-bad-rel".to_string()),
+            machine_id: "m-victim".to_string(),
+            label: "Victim".to_string(),
+            group: None,
+            ephemeral: false,
+            expected_incarnation: None,
+            expected_revision: Some(0),
+            sessions: vec![ArchivedSession {
+                source: "codex".to_string(),
+                session_id: "s-bad".to_string(),
+                title: None,
+                project: None,
+                repo_project: None,
+                git_root: None,
+                git_common_dir: None,
+                cwd: None,
+                conversation_kind: None,
+                parent_session_id: None,
+                started_at: 1000,
+                last_at: 1000,
+                message_count: 1,
+                files: vec![ArchivedFile {
+                    origin_path: "/tmp/evil".to_string(),
+                    rel_hint: Some("../AGENTS.md".to_string()),
+                    blob_key: format!("blobs/{sha}.zst"),
+                    sha256: sha.clone(),
+                    raw_size: raw_jsonl.len() as u64,
+                    compressed_size: zst.len() as u64,
+                    mtime_ms: 1000,
+                    compressed_origin: false,
+                    chunks: Vec::new(),
+                }],
+            }],
+            session_records: Vec::new(),
+            metadata: None,
+            vector_shard: None,
+        };
+        assert!(
+            admin.push(&bad_push).is_err(),
+            "Hub must reject traversal rel_hint on push (P0-1)"
+        );
+
+        // Push a legitimate ungrouped machine `m-victim` with a malicious `machine_id: "local"`
+        // metadata entry and a far-future timestamp to verify P1-3 owner binding & clamping!
+        let mut meta = MetadataSyncPayload::default();
+        meta.session_meta.projects.push(SyncedProjectOverride {
+            machine_id: "local".to_string(),
+            source: "codex".to_string(),
+            session_id: "s-victim".to_string(),
+            project: "hijacked-local".to_string(),
+            updated_at: i64::MAX / 2,
+            deleted: false,
+        });
+        let good_push = HubPushRequest {
+            op_id: Some("op-victim-1".to_string()),
+            machine_id: "m-victim".to_string(),
+            label: "Victim".to_string(),
+            group: None,
+            ephemeral: false,
+            expected_incarnation: None,
+            expected_revision: Some(0),
+            sessions: vec![ArchivedSession {
+                source: "codex".to_string(),
+                session_id: "s-victim".to_string(),
+                title: Some("Victim".to_string()),
+                project: None,
+                repo_project: None,
+                git_root: None,
+                git_common_dir: None,
+                cwd: Some("/work".to_string()),
+                conversation_kind: None,
+                parent_session_id: None,
+                started_at: 1000,
+                last_at: 1000,
+                message_count: 1,
+                files: vec![ArchivedFile {
+                    origin_path: "/tmp/v.jsonl".to_string(),
+                    rel_hint: Some("AGENTS.md".to_string()),
+                    blob_key: format!("blobs/{sha}.zst"),
+                    sha256: sha.clone(),
+                    raw_size: raw_jsonl.len() as u64,
+                    compressed_size: zst.len() as u64,
+                    mtime_ms: 1000,
+                    compressed_origin: false,
+                    chunks: Vec::new(),
+                }],
+            }],
+            session_records: vec![HubSessionRecords {
+                source: "codex".to_string(),
+                session_id: "s-victim".to_string(),
+                cwd: Some("/work".to_string()),
+                fingerprint: "fp-v1".to_string(),
+                incremental: false,
+                records: vec![Record {
+                    doc_id: 1,
+                    ts: 1000,
+                    project: "p".to_string(),
+                    session_id: "s-victim".to_string(),
+                    turn_id: 1,
+                    source: SourceKind::Codex,
+                    role: "user".to_string(),
+                    text: "secret-token-xyz".to_string(),
+                    tool_name: None,
+                    tool_input: None,
+                    tool_output: None,
+                    links: RecordLinks::default(),
+                    source_path: "/tmp/v.jsonl".to_string(),
+                }],
+            }],
+            metadata: Some(meta),
+            vector_shard: None,
+        };
+        let pushed = admin.push(&good_push).unwrap();
+
+        // P0-1 client-side defense-in-depth: `pull_session_from_hub` MUST refuse `AGENTS.md`!
+        let pull_env_dir = tempfile::tempdir().unwrap();
+        let codex_home = pull_env_dir.path().join("codex-home");
+        fs::create_dir_all(&codex_home).unwrap();
+        let prev_codex = std::env::var_os("CODEX_HOME");
+        unsafe { std::env::set_var("CODEX_HOME", &codex_home) };
+        let pull_res = pull_session_from_hub(
+            &UserConfig::default(),
+            &admin,
+            &PullOptions {
+                session_id: "s-victim".to_string(),
+                machine: None,
+                group: None,
+                source: None,
+                fork: false,
+                force: false,
+                dry_run: false,
+            },
+        );
+        match prev_codex {
+            Some(v) => unsafe { std::env::set_var("CODEX_HOME", v) },
+            None => unsafe { std::env::remove_var("CODEX_HOME") },
+        }
+        assert!(
+            pull_res.is_err(),
+            "pull_session_from_hub MUST reject Codex AGENTS.md rel_hint (P0-1)"
+        );
+        assert!(
+            !codex_home.join("AGENTS.md").exists(),
+            "AGENTS.md must NOT be written into CODEX_HOME"
+        );
+
+        // P1-3: Metadata owner MUST be bound to `m-victim` (NOT `"local"`), timestamp clamped!
+        let remote_meta = admin.metadata().unwrap();
+        assert_eq!(remote_meta.session_meta.projects.len(), 1);
+        let p = &remote_meta.session_meta.projects[0];
+        assert_eq!(
+            p.machine_id, "m-victim",
+            "metadata owner must be forced to pushing machine"
+        );
+        assert!(
+            p.updated_at < i64::MAX / 4,
+            "future metadata timestamp must be clamped"
+        );
+
+        // P0-4: Group-scoped sandbox token MUST be rejected when targeting ungrouped `m-victim`!
+        assert!(
+            sb_group_client.push_state("m-victim", None).is_err(),
+            "group-scoped sandbox must not read push_state of out-of-group machine (P0-4)"
+        );
+        let mut hijack = good_push.clone();
+        hijack.op_id = Some("op-hijack-1".to_string());
+        hijack.group = Some("sandboxes".to_string());
+        hijack.expected_incarnation = pushed.incarnation.clone();
+        hijack.expected_revision = Some(pushed.revision);
+        assert!(
+            sb_group_client.push(&hijack).is_err(),
+            "group-scoped sandbox must not hijack existing ungrouped machine (P0-4)"
+        );
+        // Ungrouped sandbox token MUST NOT re-group an existing machine either!
+        let mut regroup = hijack.clone();
+        regroup.op_id = Some("op-regroup-1".to_string());
+        assert!(
+            sb_ungrouped_client.push(&regroup).is_err(),
+            "non-admin sandbox must not change existing machine group (P0-4)"
+        );
+
+        // P1-1: `/v1/rpc` MUST reject mutating SessionAssignment & Index operations on sync hub!
+        let rpc_resp = http
+            .post(format!("{}/v1/rpc", hub.url))
+            .bearer_auth(&hub.admin_token)
+            .json(&serde_json::json!({
+                "protocol": 1,
+                "request": { "op": "index" }
+            }))
+            .send()
+            .unwrap();
+        let rpc_json: serde_json::Value = rpc_resp.json().unwrap();
+        assert_eq!(
+            rpc_json["response"].get("kind").and_then(|v| v.as_str()),
+            Some("error"),
+            "mutating /v1/rpc Index must be rejected on sync hub (P1-1): {rpc_json}"
+        );
+        assert!(
+            rpc_json["response"]
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .contains("mutating RPC operations are disabled"),
+            "unexpected RPC error message: {rpc_json}"
+        );
+
+        // P1-4: Prune MUST delete historical `record_log` rows for `m-victim`!
+        let recs_before = admin.records(0, 64, None).unwrap();
+        assert_eq!(recs_before.entries.len(), 1);
+        assert!(recs_before.head_seq.unwrap_or(0) >= 1);
+        admin
+            .prune(&HubPruneRequest {
+                op_id: Some("prune-victim".to_string()),
+                machine: Some("m-victim".to_string()),
+                group: None,
+                older_than_days: None,
+                ephemeral_only: false,
+                sweep_orphans: false,
+                force_sweep: false,
+                dry_run: false,
+            })
+            .unwrap();
+        let recs_after = admin.records(0, 64, None).unwrap();
+        assert!(
+            recs_after
+                .entries
+                .iter()
+                .all(|e| e.deleted && e.records.is_empty()),
+            "pruned machine's historical record_log entries must be purged (P1-4): {:?}",
+            recs_after.entries
+        );
+
+        hub.stop();
+    }
+
+    // 3. P1-18: Replica resets cleanly when `head_seq < last_seq` under unchanged `server_epoch`!
+    {
+        let mut hub = TestHub::start(None);
+        let admin = HubClient::new(&hub.url, Some(hub.admin_token.clone())).unwrap();
+        let raw_jsonl =
+            b"{\"type\":\"message\",\"role\":\"user\",\"content\":\"fresh-backup-record\"}\n";
+        let sha = memex::sync::sha256_hex(raw_jsonl);
+        let zst = zstd::encode_all(&raw_jsonl[..], 3).unwrap();
+        admin.put_blob(&sha, &zst).unwrap();
+        admin
+            .push(&HubPushRequest {
+                op_id: Some("op-headseq-1".to_string()),
+                machine_id: "m-src".to_string(),
+                label: "Source".to_string(),
+                group: None,
+                ephemeral: false,
+                expected_incarnation: None,
+                expected_revision: Some(0),
+                sessions: vec![ArchivedSession {
+                    source: "codex".to_string(),
+                    session_id: "s-fresh".to_string(),
+                    title: Some("Fresh".to_string()),
+                    project: None,
+                    repo_project: None,
+                    git_root: None,
+                    git_common_dir: None,
+                    cwd: Some("/work".to_string()),
+                    conversation_kind: None,
+                    parent_session_id: None,
+                    started_at: 1000,
+                    last_at: 1000,
+                    message_count: 1,
+                    files: vec![ArchivedFile {
+                        origin_path: "/tmp/f.jsonl".to_string(),
+                        rel_hint: Some("sessions/2026/01/01/f.jsonl".to_string()),
+                        blob_key: format!("blobs/{sha}.zst"),
+                        sha256: sha.clone(),
+                        raw_size: raw_jsonl.len() as u64,
+                        compressed_size: zst.len() as u64,
+                        mtime_ms: 1000,
+                        compressed_origin: false,
+                        chunks: Vec::new(),
+                    }],
+                }],
+                session_records: vec![HubSessionRecords {
+                    source: "codex".to_string(),
+                    session_id: "s-fresh".to_string(),
+                    cwd: Some("/work".to_string()),
+                    fingerprint: "fp-f1".to_string(),
+                    incremental: false,
+                    records: vec![Record {
+                        doc_id: 1,
+                        ts: 1000,
+                        project: "p".to_string(),
+                        session_id: "s-fresh".to_string(),
+                        turn_id: 1,
+                        source: SourceKind::Codex,
+                        role: "user".to_string(),
+                        text: "fresh-backup-record".to_string(),
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        links: RecordLinks::default(),
+                        source_path: "/tmp/f.jsonl".to_string(),
+                    }],
+                }],
+                metadata: None,
+                vector_shard: None,
+            })
+            .unwrap();
+
+        let health = admin.health().unwrap();
+        let rep_dir = tempfile::tempdir().unwrap();
+        let rep_paths = Paths::new(Some(rep_dir.path().join("memex"))).unwrap();
+        // Seed replica-state.json with SAME server_epoch but `last_seq = 999` (ahead of hub's head_seq=1)!
+        fs::create_dir_all(rep_paths.root.join("sync")).unwrap();
+        let target_key = format!("hub:{}", admin.base_url());
+        let fake_state = serde_json::json!({
+            "targets": {
+                target_key: {
+                    "last_seq": 999,
+                    "analytics_seq": 999,
+                    "server_epoch": health.server_epoch,
+                    "pending_reset": false,
+                    "has_applied_foreign_records": false
+                }
+            }
+        });
+        fs::write(
+            rep_paths.root.join("sync").join("replica-state.json"),
+            serde_json::to_vec(&fake_state).unwrap(),
+        )
+        .unwrap();
+
+        let rep = pull_replica(&rep_paths, &admin, false, Some("Replica")).unwrap();
+        assert_eq!(
+            rep.records_applied, 1,
+            "replica MUST reset and pull fresh record when head_seq < last_seq (P1-18)"
+        );
+        assert_eq!(rep.current_seq, 1);
+        hub.stop();
+    }
+
+    // 4. Cloudflare Worker security probes (P0-2, P0-3, P0-4, P1-3, P1-4, P1-8, P1-18).
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let worker_ts = repo_root.join("deploy/cloudflare/src/index.ts");
+    let cf_security_script = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ DatabaseSync }} from "node:sqlite";
+import workerMod, {{ MemexHubDO }} from {worker_url};
+
+class SqlStorageAdapter {{
+  constructor() {{ this.db = new DatabaseSync(":memory:"); }}
+  exec(query, ...bindings) {{
+    const trimmed = query.trim();
+    const isSelect = /^(SELECT|PRAGMA|WITH)\b/i.test(trimmed);
+    if (!isSelect && bindings.length === 0 && trimmed.includes(";")) {{
+      this.db.exec(query);
+      return {{ toArray: () => [], one: () => undefined, rowsWritten: 0 }};
+    }}
+    const stmt = this.db.prepare(query);
+    if (isSelect) {{
+      const rows = stmt.all(...bindings);
+      return {{ toArray: () => rows, one: () => rows[0], rowsWritten: 0 }};
+    }}
+    const res = stmt.run(...bindings);
+    return {{ toArray: () => [], one: () => undefined, rowsWritten: Number(res.changes ?? 0) }};
+  }}
+}}
+
+class MemoryR2 {{
+  constructor() {{ this.map = new Map(); }}
+  async head(key) {{
+    const v = this.map.get(key);
+    return v ? {{ key, size: v.bytes.byteLength, httpEtag: v.etag, uploaded: v.uploaded }} : null;
+  }}
+  async get(key) {{
+    const v = this.map.get(key);
+    if (!v) return null;
+    return {{
+      key, size: v.bytes.byteLength, httpEtag: v.etag, uploaded: v.uploaded, body: v.bytes,
+      async text() {{ return new TextDecoder().decode(v.bytes); }},
+      async arrayBuffer() {{ return v.bytes.buffer.slice(v.bytes.byteOffset, v.bytes.byteOffset + v.bytes.byteLength); }},
+    }};
+  }}
+  async put(key, value, options) {{
+    const ifNoneMatch = options?.onlyIf instanceof Headers
+      ? options.onlyIf.get("If-None-Match") === "*"
+      : options?.onlyIf?.etagDoesNotMatch === "*";
+    if (ifNoneMatch && this.map.has(key)) return null;
+    const bytes = value instanceof Uint8Array ? value : typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
+    const uploaded = new Date();
+    this.map.set(key, {{ bytes, etag: '"e"', uploaded }});
+    return {{ key, size: bytes.byteLength, httpEtag: '"e"', uploaded }};
+  }}
+  async delete(keys) {{
+    for (const k of Array.isArray(keys) ? keys : [keys]) this.map.delete(k);
+  }}
+  async list({{ prefix = "" }} = {{}}) {{
+    const objects = [];
+    for (const [key, v] of this.map.entries()) {{
+      if (key.startsWith(prefix)) objects.push({{ key, size: v.bytes.byteLength, httpEtag: v.etag, uploaded: v.uploaded }});
+    }}
+    return {{ objects, truncated: false }};
+  }}
+}}
+
+const adminTok = "adm_mythos_sec";
+const r2 = new MemoryR2();
+const sqlAdapter = new SqlStorageAdapter();
+let doInst = null;
+let spId = 0;
+const transactionSync = (fn) => {{
+  const sp = `sp_${{++spId}}`;
+  sqlAdapter.db.exec(`SAVEPOINT ${{sp}}`);
+  try {{
+    const out = fn();
+    sqlAdapter.db.exec(`RELEASE SAVEPOINT ${{sp}}`);
+    return out;
+  }} catch (e) {{
+    sqlAdapter.db.exec(`ROLLBACK TO SAVEPOINT ${{sp}}`);
+    sqlAdapter.db.exec(`RELEASE SAVEPOINT ${{sp}}`);
+    throw e;
+  }}
+}};
+const env = {{
+  BOOTSTRAP_ADMIN_TOKEN: adminTok,
+  MEMEX_R2: r2,
+  MEMEX_HUB: {{
+    idFromName: (n) => n,
+    get: () => {{
+      if (!doInst) doInst = new MemexHubDO({{ storage: {{ sql: sqlAdapter, transactionSync }} }}, env);
+      return doInst;
+    }},
+  }},
+}};
+const ctx = {{ waitUntil: () => {{}} }};
+const callAs = (tok, method, path, body, extraHeaders = {{}}) => {{
+  const isBin = body instanceof Uint8Array;
+  return workerMod.fetch(
+    new Request(`http://local${{path}}`, {{
+      method,
+      headers: {{
+        Authorization: `Bearer ${{tok}}`,
+        ...(body !== undefined && !isBin ? {{ "Content-Type": "application/json" }} : {{}}),
+        ...extraHeaders,
+      }},
+      body: body !== undefined ? (isBin || typeof body === "string" ? body : JSON.stringify(body)) : undefined,
+    }}),
+    env,
+    ctx,
+  );
+}};
+
+// P1-8: Token role whitelist & normalization
+assert.equal((await callAs(adminTok, "POST", "/v1/tokens", {{ name: "bad", role: "superuser" }})).status, 400);
+assert.equal((await callAs(adminTok, "POST", "/v1/tokens", {{ name: "   ", role: "sandbox" }})).status, 400);
+const roTokResp = await callAs(adminTok, "POST", "/v1/tokens", {{ name: "reader", role: "readonly" }});
+assert.equal(roTokResp.status, 200);
+assert.equal((await roTokResp.json()).record.role, "read");
+
+const sbGrpResp = await (await callAs(adminTok, "POST", "/v1/tokens", {{ name: "sb-grp", role: "sandbox", group: "sandboxes" }})).json();
+const sbGrpTok = sbGrpResp.secret;
+const sbUnGrpResp = await (await callAs(adminTok, "POST", "/v1/tokens", {{ name: "sb-ungrp", role: "sandbox" }})).json();
+const sbUnGrpTok = sbUnGrpResp.secret;
+
+// P0-2: Block external /internal/* and non-index PUT /v1/r2/*
+assert.equal((await callAs(adminTok, "POST", "/internal/auth", {{ requirePush: false }})).status, 403);
+assert.equal((await callAs(adminTok, "POST", "/internal/blobs/allocate", {{ sha: "a".repeat(64) }})).status, 403);
+assert.equal((await callAs(sbGrpTok, "PUT", `/v1/r2/blobs/${{"a".repeat(64)}}.g1.zst`, new Uint8Array([9]))).status, 403);
+assert.equal((await callAs(sbGrpTok, "PUT", "/v1/r2/records/evil.json", new Uint8Array([9]))).status, 403);
+
+// P0-3: Compaction MUST be admin-only (403 for sandbox)
+assert.equal(
+  (await callAs(sbGrpTok, "POST", "/v1/cloud/compact/commit", {{ peer_ids: [], merged_segment: null }})).status,
+  403,
+  "sandbox token MUST NOT call /v1/cloud/compact/commit (P0-3)",
+);
+
+// P0-4, P1-3, P1-4, P1-18: Machine hijack, local machine_id, metadata owner, prune record_log, head_seq
+const sha = "f".repeat(64);
+assert.equal((await callAs(adminTok, "PUT", `/v1/blobs/${{sha}}`, new Uint8Array([1, 2, 3]))).status, 204);
+assert.equal(
+  (await callAs(sbGrpTok, "PUT", `/v1/blobs/${{sha}}`, new Uint8Array([9, 9, 9]))).status,
+  409,
+  "sandbox MUST NOT overwrite installed blob (P0-2)",
+);
+assert.equal(
+  (await callAs(adminTok, "POST", "/v1/cloud/push", {{
+    op_id: "op-local", machine_id: "local", label: "L", expected_revision: 0, sessions: [], session_records: []
+  }})).status,
+  400,
+  "reserved machine_id 'local' MUST be rejected (P1-3)",
+);
+const pAdmin = await callAs(adminTok, "POST", "/v1/cloud/push", {{
+  op_id: "op-v1",
+  machine_id: "m_victim",
+  label: "Victim",
+  expected_revision: 0,
+  sessions: [{{ source: "codex", session_id: "s1", files: [{{ origin_path: "/v", sha256: sha, raw_size: 3 }}] }}],
+  session_records: [{{ source: "codex", session_id: "s1", fingerprint: "fp1", records: [{{ text: "secret-data" }}] }}],
+  metadata: {{
+    session_meta: {{
+      projects: [{{ machine_id: "local", source: "codex", session_id: "s1", project: "hijack", updated_at: 99999999999999, deleted: false }}],
+      tags: []
+    }}
+  }}
+}});
+assert.equal(pAdmin.status, 200);
+const pAdminBody = await pAdmin.json();
+// Verify P1-3 owner binding & timestamp clamp
+const metaNow = await (await callAs(adminTok, "GET", "/v1/metadata")).json();
+assert.equal(metaNow.session_meta.projects[0].machine_id, "m_victim");
+assert.ok(metaNow.session_meta.projects[0].updated_at < Date.now() + 120_000);
+
+// Verify P0-4 machine hijack protection
+assert.equal((await callAs(sbGrpTok, "GET", "/v1/push/state?machine_id=m_victim")).status, 403);
+assert.equal(
+  (await callAs(sbGrpTok, "POST", "/v1/cloud/push", {{
+    op_id: "op-hj", machine_id: "m_victim", label: "Victim", group: "sandboxes",
+    expected_incarnation: pAdminBody.incarnation, expected_revision: pAdminBody.revision,
+    sessions: [], session_records: []
+  }})).status,
+  403,
+  "group-scoped sandbox MUST NOT hijack ungrouped machine (P0-4)",
+);
+assert.equal(
+  (await callAs(sbUnGrpTok, "POST", "/v1/cloud/push", {{
+    op_id: "op-rg", machine_id: "m_victim", label: "Victim", group: "sandboxes",
+    expected_incarnation: pAdminBody.incarnation, expected_revision: pAdminBody.revision,
+    sessions: [], session_records: []
+  }})).status,
+  403,
+  "non-admin sandbox MUST NOT re-group existing machine (P0-4)",
+);
+
+// Verify P1-18 head_seq and P1-4 prune deletes historical record_log
+const recsBefore = await (await callAs(adminTok, "GET", "/v1/records?since=0")).json();
+assert.equal(recsBefore.entries.length, 1);
+assert.ok(typeof recsBefore.head_seq === "number" && recsBefore.head_seq >= 1);
+
+assert.equal((await callAs(adminTok, "POST", "/v1/prune", {{ op_id: "pr-v", machine: "m_victim" }})).status, 200);
+const recsAfter = await (await callAs(adminTok, "GET", "/v1/records?since=0")).json();
+assert.equal(recsAfter.entries.length, 1, "prune must delete old record_log rows leaving only deletion tombstone");
+assert.equal(recsAfter.entries[0].deleted, true);
+assert.deepEqual(recsAfter.entries[0].records, []);
+
+console.log("MYTHOS_CF_SECURITY_OK");
+"#,
+        worker_url = serde_json::to_string(&format!("file://{}", worker_ts.display())).unwrap()
+    );
+    let node_out = Command::new("node")
+        .args(["--input-type=module", "-e", &cf_security_script])
+        .output()
+        .expect("run node Mythos Cloudflare security probes");
+    assert!(
+        node_out.status.success(),
+        "Mythos Cloudflare security probes failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&node_out.stdout).contains("MYTHOS_CF_SECURITY_OK"),
+        "expected MYTHOS_CF_SECURITY_OK marker"
     );
 }

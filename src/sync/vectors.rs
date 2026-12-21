@@ -68,7 +68,8 @@ impl VectorShard {
     }
 
     pub fn decode_zst(compressed: &[u8]) -> Result<Self> {
-        let raw = zstd::decode_all(compressed).context("decompress vector shard")?;
+        let raw = super::decode_zstd_bounded(compressed, 64 * 1024 * 1024)
+            .context("decompress vector shard")?;
         let shard: Self = serde_json::from_slice(&raw).context("parse vector shard")?;
         if shard.format != VECTOR_SHARD_FORMAT {
             bail!(
@@ -80,7 +81,8 @@ impl VectorShard {
     }
 
     pub fn decode_zst_verified(compressed: &[u8], expected_sha: &str) -> Result<Self> {
-        let raw = zstd::decode_all(compressed).context("decompress vector shard")?;
+        let raw = super::decode_zstd_bounded(compressed, 64 * 1024 * 1024)
+            .context("decompress vector shard")?;
         let actual_sha = super::sha256_hex(&raw);
         if actual_sha != expected_sha {
             bail!("vector shard sha256 mismatch: expected {expected_sha}, got {actual_sha}");

@@ -968,6 +968,19 @@ impl MachineConfig {
             .map(|secret| secret.expose().trim().to_string())
             .filter(|value| !value.is_empty())
             .or_else(|| {
+                // Only fall back to `MEMEX_SYNC_TOKEN` when this machine's URL matches the
+                // configured `MEMEX_SYNC_URL` origin (preventing leaking the user's hub bearer
+                // token to arbitrary third-party `[[machines]]` URLs!).
+                let my_url = self.hub_url()?;
+                let env_url = std::env::var("MEMEX_SYNC_URL").ok()?;
+                let a = url::Url::parse(my_url).ok()?;
+                let b = url::Url::parse(env_url.trim()).ok()?;
+                if a.scheme() != b.scheme()
+                    || a.host_str() != b.host_str()
+                    || a.port_or_known_default() != b.port_or_known_default()
+                {
+                    return None;
+                }
                 std::env::var("MEMEX_SYNC_TOKEN")
                     .ok()
                     .map(|value| value.trim().to_string())

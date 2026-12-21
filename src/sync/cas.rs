@@ -183,7 +183,8 @@ impl SegmentHotcache {
     }
 
     fn decode(compressed: &[u8]) -> Result<Self> {
-        let raw = zstd::decode_all(compressed).context("decompress segment hotcache")?;
+        let raw = super::decode_zstd_bounded(compressed, 64 * 1024 * 1024)
+            .context("decompress segment hotcache")?;
         serde_json::from_slice(&raw).context("parse segment hotcache")
     }
 }
@@ -1231,41 +1232,81 @@ impl CasRemoteDirectory {
             }
         }
 
-        // Load immutable per-segment hotcaches from local disk cache; fetch missing ones in parallel!
+        // Load immutable per-segment hotcaches from local disk cache (namespaced by hub URL so
+        // two hubs/tenants never collide on disk!); fetch missing ones in parallel.
         let hc_cache_dir = paths.root.join("sync").join("cas-cache").join("hotcache");
         let _ = fs::create_dir_all(&hc_cache_dir);
+        let hub_scope = &super::sha256_hex(client.base_url().as_bytes())[..12];
 
-        let mut whole_files = HashMap::new();
-        let mut slices = HashMap::new();
-        let mut to_fetch: Vec<(String, String, PathBuf)> = Vec::new();
+        let mut whole_files: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut slices: HashMap<String, Vec<CachedSlice>> = HashMap::new();
+        let mut to_fetch: Vec<(CasSegmentEntry, PathBuf)> = Vec::new();
+
+        // Only merge hotcache entries whose filename belongs strictly to THIS segment (`<seg_id>.*`),
+        // is declared in `seg.files`, and matches the manifest's declared byte length!
+        let merge_verified_hotcache =
+            |seg: &CasSegmentEntry,
+             hc: SegmentHotcache,
+             whole_out: &mut HashMap<String, Vec<u8>>,
+             slices_out: &mut HashMap<String, Vec<CachedSlice>>| {
+                let prefix = format!("{}.", seg.segment_id);
+                for (fname, bytes) in hc.whole_files {
+                    if !fname.starts_with(&prefix) {
+                        continue;
+                    }
+                    if seg
+                        .files
+                        .get(&fname)
+                        .is_some_and(|&expected| bytes.len() as u64 == expected)
+                    {
+                        whole_out.insert(fname, bytes);
+                    }
+                }
+                for (fname, seg_slices) in hc.slices {
+                    if !fname.starts_with(&prefix) {
+                        continue;
+                    }
+                    let Some(&expected) = seg.files.get(&fname) else {
+                        continue;
+                    };
+                    let valid: Vec<CachedSlice> = seg_slices
+                        .into_iter()
+                        .filter(|s| s.offset.saturating_add(s.bytes.len() as u64) <= expected)
+                        .collect();
+                    if !valid.is_empty() {
+                        slices_out.insert(fname, valid);
+                    }
+                }
+            };
 
         for seg in &manifest.segments {
-            let local_hc = hc_cache_dir.join(format!("{}.zst", seg.segment_id));
+            let local_hc = hc_cache_dir.join(format!("{hub_scope}_{}.zst", seg.segment_id));
             if let Ok(compressed) = fs::read(&local_hc)
                 && let Ok(hc) = SegmentHotcache::decode(&compressed)
             {
-                whole_files.extend(hc.whole_files);
-                slices.extend(hc.slices);
+                merge_verified_hotcache(seg, hc, &mut whole_files, &mut slices);
                 continue;
             }
-            to_fetch.push((seg.segment_id.clone(), seg.hotcache_key.clone(), local_hc));
+            to_fetch.push((seg.clone(), local_hc));
         }
 
         if !to_fetch.is_empty() {
-            let keys: Vec<String> = to_fetch.iter().map(|(_, k, _)| k.clone()).collect();
+            let keys: Vec<String> = to_fetch
+                .iter()
+                .map(|(s, _)| s.hotcache_key.clone())
+                .collect();
             counters
                 .hotcaches_fetched
                 .fetch_add(keys.len() as u64, Ordering::Relaxed);
             let fetched: Result<Vec<Option<Bytes>>> =
                 keys.into_par_iter().map(|k| client.get_r2(&k)).collect();
             let fetched = fetched?;
-            for ((_seg_id, _key, local_hc), maybe_bytes) in to_fetch.into_iter().zip(fetched) {
+            for ((seg, local_hc), maybe_bytes) in to_fetch.into_iter().zip(fetched) {
                 let Some(compressed) = maybe_bytes else {
                     continue;
                 };
                 if let Ok(hc) = SegmentHotcache::decode(&compressed) {
-                    whole_files.extend(hc.whole_files);
-                    slices.extend(hc.slices);
+                    merge_verified_hotcache(&seg, hc, &mut whole_files, &mut slices);
                     if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&hc_cache_dir)
                         && tmp.write_all(&compressed).is_ok()
                     {
