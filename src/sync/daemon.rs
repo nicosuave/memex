@@ -74,14 +74,14 @@ impl SyncDaemonHandle {
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let sync_thread = if let Some(url) = sync_url {
+        let sync_thread = if sync_url.is_some() {
             let paths = paths.clone();
             let flag = Arc::clone(&shutdown);
             let interval = config.sync.push_interval();
             let handle = std::thread::Builder::new()
                 .name("memex-daemon-sync".to_string())
                 .spawn(move || {
-                    run_sync_worker(&paths, &url, interval, &flag);
+                    run_sync_worker(&paths, interval, &flag);
                 })
                 .context("spawn daemon sync worker")?;
             Some(handle)
@@ -106,13 +106,13 @@ impl Drop for SyncDaemonHandle {
     }
 }
 
-fn run_sync_worker(paths: &Paths, url: &str, interval: Duration, shutdown: &AtomicBool) {
+fn run_sync_worker(paths: &Paths, interval: Duration, shutdown: &AtomicBool) {
     // Brief startup delay so the daemon's initial index pass can finish first.
     if !sleep_interruptible(Duration::from_secs(5).min(interval), shutdown) {
         return;
     }
     while !shutdown.load(Ordering::Relaxed) {
-        if let Err(error) = run_one_cycle(paths, url) {
+        if let Err(error) = run_one_cycle(paths) {
             eprintln!("daemon sync cycle failed: {error:#}");
         }
         if !sleep_interruptible(interval, shutdown) {
@@ -121,18 +121,22 @@ fn run_sync_worker(paths: &Paths, url: &str, interval: Duration, shutdown: &Atom
     }
 }
 
-fn run_one_cycle(paths: &Paths, url: &str) -> Result<()> {
-    if !is_hub_url(url) {
+fn run_one_cycle(paths: &Paths) -> Result<()> {
+    let config = UserConfig::load(paths)?;
+    let Some(url) = config.sync.resolved_url() else {
+        return Ok(());
+    };
+    if !is_hub_url(&url) {
         bail!(
             "unsupported sync URL {url:?}; daemon sync requires an http:// or https:// Cloudflare DO+R2 worker or `memex sync serve` hub"
         );
     }
-    let config = UserConfig::load(paths)?;
     let label = config.sync.resolved_label();
     let ephemeral = config.sync.is_ephemeral();
 
-    let client = HubClient::new(url, config.sync.resolved_token())?;
+    let client = HubClient::new(&url, config.sync.resolved_token())?;
     let is_cloud = client.is_cloud_backend().unwrap_or(false);
+    let mut first_err: Option<anyhow::Error> = None;
     if config.sync.auto_push() {
         let options = PushOptions {
             label: label.clone(),
@@ -143,16 +147,26 @@ fn run_one_cycle(paths: &Paths, url: &str) -> Result<()> {
             settle_secs: 60,
             skip_fingerprint_advance: false,
         };
-        if is_cloud {
-            let _ = push_to_cloud(paths, &config, &client, &options)?;
+        let push_res = if is_cloud {
+            push_to_cloud(paths, &config, &client, &options)
         } else {
-            let _ = push_to_hub(paths, &config, &client, &options)?;
+            push_to_hub(paths, &config, &client, &options)
+        };
+        if let Err(err) = push_res {
+            first_err = Some(err);
         }
     }
-    if config.sync.pull_replica() {
-        let _ = pull_replica(paths, &client, ephemeral, label.as_deref())?;
+    // Always attempt pull_replica even if push failed so a transient push error never starves pulls!
+    if config.sync.pull_replica()
+        && let Err(err) = pull_replica(paths, &client, ephemeral, label.as_deref())
+        && first_err.is_none()
+    {
+        first_err = Some(err);
     }
 
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     Ok(())
 }
 

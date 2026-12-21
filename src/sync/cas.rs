@@ -33,7 +33,7 @@ use super::hub::{
 use super::push::{
     ExtractedSessionDelta, PushLock, PushOptions, PushReport, collect_local_corpus,
     compute_corpus_digest, extract_changed_session_records, load_push_state, next_or_reuse_op_id,
-    save_push_state, upload_and_record_files,
+    reconcile_remote_push_state, save_push_state, upload_and_record_files,
 };
 use super::store::DEFAULT_RANGE_CONCURRENCY;
 use super::vectors::{VectorShardRef, export_shard_for_records, vector_shard_key};
@@ -392,7 +392,6 @@ pub fn push_to_cloud(
     let identity = MachineIdentity::resolve(paths, options.ephemeral, options.label.as_deref())?;
     let mut state = load_push_state(paths);
     let target_key = format!("cloud:{}:{}", client.base_url(), identity.uuid);
-    let target_state = state.targets.entry(target_key.clone()).or_default();
 
     let mut report = PushReport {
         machine_id: identity.uuid.clone(),
@@ -403,18 +402,11 @@ pub fn push_to_cloud(
         ..Default::default()
     };
 
-    // Always verify remote `server_epoch` before trusting cached local fingerprints/digests:
-    // if the remote DO/workspace was replaced or recreated, invalidate cached push state.
-    let remote_epoch = client.health()?.server_epoch;
-    if let Some(ref ep) = remote_epoch
-        && target_state.server_epoch.as_deref() != Some(ep.as_str())
-    {
-        target_state.last_hub_corpus_digest = None;
-        target_state.pending_op = None;
-        target_state.hub_session_fingerprints.clear();
-        target_state.hub_session_pushed_ids.clear();
-        target_state.server_epoch = Some(ep.clone());
-    }
+    // Reconcile server_epoch, pending_op (ambiguous lost-ack completion), and publisher
+    // incarnation/revision BEFORE any idle short-circuit!
+    let (remote_state, _reset) =
+        reconcile_remote_push_state(paths, &mut state, &target_key, client, &identity.uuid)?;
+    let target_state = state.targets.entry(target_key.clone()).or_default();
 
     let (sessions_by_key, collected_files) = collect_local_corpus(
         paths,
@@ -432,12 +424,14 @@ pub fn push_to_cloud(
         &format!(
             "{}:{}:{meta_digest}",
             client.token_fingerprint(),
-            remote_epoch.as_deref().unwrap_or("")
+            target_state.server_epoch.as_deref().unwrap_or(""),
         ),
         &sessions_by_key,
         &collected_files,
     );
-    if target_state.last_hub_corpus_digest.as_deref() == Some(corpus_digest.as_str()) {
+    if remote_state.exists
+        && target_state.last_hub_corpus_digest.as_deref() == Some(corpus_digest.as_str())
+    {
         report.sessions_total = sessions_by_key.len();
         report.files_total = collected_files.len();
         report.files_reused = collected_files.len();
@@ -457,7 +451,13 @@ pub fn push_to_cloud(
     let extracted = if options.raw_only {
         ExtractedSessionDelta::default()
     } else {
-        extract_changed_session_records(paths, &sessions, target_state, &mut report)?
+        extract_changed_session_records(
+            paths,
+            &sessions,
+            target_state,
+            remote_state.exists,
+            &mut report,
+        )?
     };
     let raw_records_for_vectors = extracted.raw_records.clone();
     let records_for_segment = prepare_segment_records(&identity.uuid, extracted.raw_records);
@@ -486,7 +486,19 @@ pub fn push_to_cloud(
                 None
             };
 
-        let op_id = next_or_reuse_op_id(target_state, &corpus_digest);
+        let expected_incarnation = target_state.machine_incarnation.clone();
+        let expected_revision = expected_incarnation
+            .as_ref()
+            .map(|_| target_state.machine_revision);
+        let op_id = next_or_reuse_op_id(
+            target_state,
+            &corpus_digest,
+            if options.raw_only {
+                &[]
+            } else {
+                &extracted.new_fingerprints
+            },
+        );
         // Persist `pending_op` before sending so an interrupted retry reuses the exact op_id.
         save_push_state(paths, &state)?;
 
@@ -497,6 +509,8 @@ pub fn push_to_cloud(
             label: identity.label,
             group: options.group.clone(),
             ephemeral: options.ephemeral,
+            expected_incarnation,
+            expected_revision,
             sessions,
             session_records: extracted.session_records,
             metadata: (!local_meta.is_empty()).then_some(local_meta),
@@ -510,11 +524,17 @@ pub fn push_to_cloud(
         report.index_unchanged = resp.records_indexed == 0;
 
         let target_state = state.targets.entry(target_key).or_default();
-        if !options.raw_only && !options.skip_fingerprint_advance {
+        if !options.raw_only {
             for (k, fp, ids) in extracted.new_fingerprints {
                 target_state.hub_session_fingerprints.insert(k.clone(), fp);
                 target_state.hub_session_pushed_ids.insert(k, ids);
             }
+        }
+        if let Some(inc) = resp.incarnation {
+            target_state.machine_incarnation = Some(inc);
+        }
+        if resp.revision > 0 {
+            target_state.machine_revision = resp.revision;
         }
         target_state.pending_op = None;
         target_state.last_hub_corpus_digest = Some(corpus_digest);

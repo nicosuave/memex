@@ -1608,10 +1608,12 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
     let idemp_req = CloudPushRequest {
         op_id: Some("op_idempotent_regression_1".to_string()),
         memex_version: Some("0.41.0".to_string()),
-        machine_id: push_a1.machine_id.clone(),
-        label: "mac-cloud-a".to_string(),
+        machine_id: "machine_idemp_regression".to_string(),
+        label: "mac-cloud-idemp".to_string(),
         group: Some("workstations".to_string()),
-        ephemeral: false,
+        ephemeral: true,
+        expected_incarnation: None,
+        expected_revision: None,
         sessions: Vec::new(),
         session_records: Vec::new(),
         metadata: None,
@@ -1623,6 +1625,15 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
     let r1 = client.cloud_push(&idemp_req).unwrap();
     let r2 = client.cloud_push(&idemp_req).unwrap();
     assert_eq!(r1.records_indexed, r2.records_indexed);
+    assert_eq!(r1.incarnation, r2.incarnation);
+    assert_eq!(r1.revision, r2.revision);
+    // Clean up the synthetic idempotency machine so later assertions see only Machine A + Sandbox B.
+    client
+        .prune(&HubPruneRequest {
+            machine: Some("machine_idemp_regression".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
 
     // Append 1 new turn on Machine A, re-index locally, and push incrementally to `/v1/cloud/push`!
     {
@@ -2407,5 +2418,796 @@ console.log('OK');
     assert!(
         idle_after_empty.up_to_date && idle_after_empty.entries_applied == 0,
         "pruning last foreign machine must NOT cause infinite replay from seq 0"
+    );
+}
+
+fn simple_search_req(query: &str) -> memex::sync::hub::HubSearchRequest {
+    memex::sync::hub::HubSearchRequest {
+        query: query.to_string(),
+        machines: Vec::new(),
+        group: None,
+        project: None,
+        roles: Vec::new(),
+        tool: None,
+        session_id: None,
+        source: None,
+        since: None,
+        until: None,
+        limit: 10,
+    }
+}
+
+#[test]
+fn pass4_hardening_hub_replica_metadata_and_crash_recovery() {
+    use memex::config::Paths;
+    use memex::session_meta::SessionMetaStore;
+    use memex::sync::client::HubClient;
+    use memex::sync::hub::{HubPruneRequest, HubPushRequest};
+    use memex::sync::manifest::{ArchivedFile, ArchivedSession};
+    use memex::sync::meta::{export_session_meta, merge_session_meta};
+    use memex::sync::replica::pull_replica;
+    use memex::types::SourceKind;
+
+    // 1. P0.11 — Same-millisecond metadata add -> remove -> re-add (ZERO sleep!)
+    {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let paths_a = Paths::new(Some(dir_a.path().join("memex"))).unwrap();
+        let paths_b = Paths::new(Some(dir_b.path().join("memex"))).unwrap();
+        paths_a.ensure_dirs().unwrap();
+        paths_b.ensure_dirs().unwrap();
+
+        let store_a = SessionMetaStore::open(&paths_a.state).unwrap();
+        let sid = "meta-same-ms-1";
+        store_a
+            .add_tags(SourceKind::Claude, sid, &["rapid".to_string()])
+            .unwrap();
+        store_a
+            .remove_tags(SourceKind::Claude, sid, &["rapid".to_string()])
+            .unwrap();
+        let meta_removed = export_session_meta(&paths_a).unwrap();
+        merge_session_meta(&paths_b, &meta_removed).unwrap();
+
+        // Immediately re-add WITHOUT any sleep: monotonic clock MUST strictly beat tombstone!
+        store_a
+            .add_tags(SourceKind::Claude, sid, &["rapid".to_string()])
+            .unwrap();
+        let meta_readded = export_session_meta(&paths_a).unwrap();
+        merge_session_meta(&paths_b, &meta_readded).unwrap();
+
+        let exported_b = export_session_meta(&paths_b).unwrap();
+        let tags_b: Vec<String> = exported_b
+            .tags
+            .into_iter()
+            .filter(|t| t.session_id == sid)
+            .map(|t| t.tag)
+            .collect();
+        assert_eq!(
+            tags_b,
+            vec!["rapid".to_string()],
+            "same-ms tag re-add must strictly supersede prior tombstone on replica"
+        );
+    }
+
+    // 2. P0.1 + P0.2 + P0.3 + P0.4 + P0.5 + P0.6 + P0.7 + P0.8 on Rust Hub
+    let mut hub = TestHub::start(None);
+    let hub_url = hub.url.clone();
+    let admin_token = hub.admin_token.clone();
+    let client = HubClient::new(&hub_url, Some(admin_token.clone())).unwrap();
+
+    // P0.1: two machines: (id="alpha", label="workstation", group="g1") and (id="beta", label="alpha", group="g2")
+    for (mid, lbl, grp, sid, text) in [
+        (
+            "alpha",
+            "workstation",
+            "g1",
+            "1111aaaa-aaaa-bbbb-cccc-111111111111",
+            "alpha_prune_target",
+        ),
+        (
+            "beta",
+            "alpha",
+            "g2",
+            "2222bbbb-aaaa-bbbb-cccc-222222222222",
+            "beta_must_survive_prune",
+        ),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().join("memex");
+        let c = d.path().join("claude");
+        let x = d.path().join("codex");
+        write_claude_session(&c, "-Users-dev-p01", sid, "/Users/dev/p01", text, "ok");
+        run_ok(
+            memex_cmd(d.path(), &c, &x)
+                .env("MEMEX_SYNC_URL", &hub_url)
+                .env("MEMEX_SYNC_TOKEN", &admin_token)
+                .env("MEMEX_SYNC_MACHINE_ID", mid)
+                .env("MEMEX_SYNC_LABEL", lbl)
+                .args([
+                    "sync",
+                    "push",
+                    "--group",
+                    grp,
+                    "--root",
+                    r.to_str().unwrap(),
+                    "--json",
+                ]),
+        );
+    }
+
+    // Filtered prune with exact machine ID excluded by group MUST NOT fall through to `beta` (label="alpha")!
+    let excluded_prune = client
+        .prune(&HubPruneRequest {
+            op_id: Some("op_prune_excluded_1".to_string()),
+            machine: Some("alpha".to_string()),
+            group: Some("g2".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        excluded_prune.machines_deleted.is_empty(),
+        "exact machine_id excluded by --group must NOT fall through to another machine's label"
+    );
+
+    // Idempotent prune retry: same `op_id` deletes `alpha` once and replaying it MUST NOT delete `beta`!
+    let prune_req = HubPruneRequest {
+        op_id: Some("op_prune_idempotent_alpha".to_string()),
+        machine: Some("alpha".to_string()),
+        ..Default::default()
+    };
+    let pr1 = client.prune(&prune_req).unwrap();
+    assert_eq!(pr1.machines_deleted, vec!["alpha".to_string()]);
+    let pr2 = client.prune(&prune_req).unwrap();
+    assert_eq!(pr2.machines_deleted, vec!["alpha".to_string()]);
+    let remaining_machines = client.machines(None, true).unwrap();
+    assert!(
+        remaining_machines
+            .machines
+            .iter()
+            .any(|m| m.machine_id == "beta"),
+        "retrying prune with same op_id must NOT delete beta whose label matches alpha"
+    );
+
+    // P0.2: commit referencing a nonexistent blob SHA MUST be rejected (HTTP 409)!
+    let missing_blob_err = client.push(&HubPushRequest {
+        op_id: Some("op_missing_blob_1".to_string()),
+        machine_id: "ghost-machine".to_string(),
+        label: "ghost".to_string(),
+        group: None,
+        ephemeral: true,
+        expected_incarnation: None,
+        expected_revision: None,
+        sessions: vec![ArchivedSession {
+            source: "claude".to_string(),
+            session_id: "ghost-ses-1".to_string(),
+            title: None,
+            project: None,
+            cwd: None,
+            repo_project: None,
+            git_root: None,
+            git_common_dir: None,
+            conversation_kind: None,
+            parent_session_id: None,
+            started_at: 1,
+            last_at: 2,
+            message_count: 1,
+            files: vec![ArchivedFile {
+                origin_path: "/tmp/ghost.jsonl".to_string(),
+                rel_hint: None,
+                sha256: "a".repeat(64),
+                blob_key: format!("blobs/{}.zst", "a".repeat(64)),
+                raw_size: 10,
+                compressed_size: 10,
+                mtime_ms: 1,
+                compressed_origin: false,
+                chunks: Vec::new(),
+            }],
+        }],
+        session_records: Vec::new(),
+        metadata: None,
+        vector_shard: None,
+    });
+    assert!(
+        missing_blob_err.is_err(),
+        "Hub must reject push referencing missing blob SHA (409 Conflict)"
+    );
+
+    // P0.6 (`--no-index` record-derived fingerprint) + P0.7 (coherent replica crash replay)
+    // + P0.4/P0.5 (lost-ack pending_op + prune invalidation) + P0.8 (case-sensitive exclude_machine)
+    let pub_dir = tempfile::tempdir().unwrap();
+    let pub_root = pub_dir.path().join("memex");
+    let pub_claude = pub_dir.path().join("claude");
+    let pub_codex = pub_dir.path().join("codex");
+    let sid_p6 = "6666aaaa-1111-2222-3333-444444444444";
+    let file_p6 = write_claude_session(
+        &pub_claude,
+        "-Users-dev-p6",
+        sid_p6,
+        "/Users/dev/p6",
+        "turn_alpha_pass4_baseline",
+        "ok alpha",
+    );
+    let baseline_bytes = fs::read(&file_p6).unwrap();
+
+    // Use uppercase machine ID `SB_CASE_1` so lowercase replica `sb_case_1` tests P0.8 too!
+    run_ok(
+        memex_cmd(pub_dir.path(), &pub_claude, &pub_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &admin_token)
+            .env("MEMEX_SYNC_MACHINE_ID", "SB_CASE_1")
+            .env("MEMEX_SYNC_LABEL", "pub-case")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                pub_root.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+    let state_after_a = fs::read(pub_root.join("sync").join("push-state.json")).unwrap();
+
+    // Append turn B on disk WITHOUT indexing, run `sync push --no-index`:
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&file_p6).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("{sid_p6}-u2"),
+                "sessionId": sid_p6,
+                "cwd": "/Users/dev/p6",
+                "timestamp": "2026-04-12T10:12:00Z",
+                "message": { "role": "user", "content": "turn_beta_noindex_must_appear" }
+            })
+        )
+        .unwrap();
+    }
+    run_ok(
+        memex_cmd(pub_dir.path(), &pub_claude, &pub_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &admin_token)
+            .env("MEMEX_SYNC_MACHINE_ID", "SB_CASE_1")
+            .env("MEMEX_SYNC_LABEL", "pub-case")
+            .args([
+                "sync",
+                "push",
+                "--no-index",
+                "--root",
+                pub_root.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+    // Now index locally and run normal `sync push` -> turn B MUST be indexed on Hub!
+    run_ok(
+        memex_cmd(pub_dir.path(), &pub_claude, &pub_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &admin_token)
+            .env("MEMEX_SYNC_MACHINE_ID", "SB_CASE_1")
+            .env("MEMEX_SYNC_LABEL", "pub-case")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                pub_root.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+    let beta_hits = client
+        .search(&simple_search_req("turn_beta_noindex_must_appear"))
+        .unwrap();
+    assert_eq!(
+        beta_hits.hits.len(),
+        1,
+        "turn B appended before --no-index MUST be indexed on subsequent normal push (P0.6)"
+    );
+
+    // P0.8 + P0.7: lowercase replica `sb_case_1` pulls `SB_CASE_1`'s [full A, append B] in ONE page!
+    let rep_dir = tempfile::tempdir().unwrap();
+    let rep_root = rep_dir.path().join("memex");
+    let rep_paths = Paths::new(Some(rep_root.clone())).unwrap();
+    rep_paths.ensure_dirs().unwrap();
+    fs::write(rep_paths.root.join("machine_id"), "sb_case_1\n").unwrap();
+    let pull_first = pull_replica(&rep_paths, &client, false, Some("rep-case")).unwrap();
+    assert!(
+        pull_first.records_applied >= 3,
+        "lowercase replica sb_case_1 MUST receive records from uppercase SB_CASE_1 (P0.8)"
+    );
+
+    // Simulate crash BEFORE `replica-state.json` checkpoint save (reset last_seq & analytics_seq to 0)
+    // and replay the exact page containing [full replace A, incremental append B]!
+    let rep_state_path = rep_paths.root.join("sync").join("replica-state.json");
+    let mut rep_state_json: Value =
+        serde_json::from_slice(&fs::read(&rep_state_path).unwrap()).unwrap();
+    for (_, tgt) in rep_state_json["targets"].as_object_mut().unwrap() {
+        tgt["last_seq"] = serde_json::json!(0);
+        tgt["analytics_seq"] = serde_json::json!(0);
+    }
+    fs::write(
+        &rep_state_path,
+        serde_json::to_vec(&rep_state_json).unwrap(),
+    )
+    .unwrap();
+    pull_replica(&rep_paths, &client, false, Some("rep-case")).unwrap();
+
+    let rep_idx = memex::index::SearchIndex::open_or_create(&rep_paths.index).unwrap();
+    let rep_recs = rep_idx.records_by_session_id(sid_p6).unwrap();
+    assert_eq!(
+        rep_recs.len(),
+        3,
+        "replaying a page with [full A, incremental B] must preserve BOTH A and B (P0.7)"
+    );
+    assert!(
+        rep_recs
+            .iter()
+            .any(|r| r.text.contains("turn_beta_noindex_must_appear")),
+        "incremental append B must survive crashed-page replay!"
+    );
+    drop(rep_idx);
+
+    // P0.4: Simulate lost ack on A -> B, then revert local transcript back to A!
+    // Server has B (revision > 1), while client's push-state.json thinks it's still at A (revision 1).
+    // Client MUST detect remote revision drift via `GET /v1/push/state`, NOT skip as idle, and push A!
+    let saved_b_bytes = fs::read(&file_p6).unwrap();
+    fs::write(&file_p6, &baseline_bytes).unwrap();
+    fs::write(
+        pub_root.join("sync").join("push-state.json"),
+        &state_after_a,
+    )
+    .unwrap();
+    run_ok(
+        memex_cmd(pub_dir.path(), &pub_claude, &pub_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &admin_token)
+            .env("MEMEX_SYNC_MACHINE_ID", "SB_CASE_1")
+            .env("MEMEX_SYNC_LABEL", "pub-case")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                pub_root.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+    let beta_after_revert = client
+        .search(&simple_search_req("turn_beta_noindex_must_appear"))
+        .unwrap();
+    assert!(
+        beta_after_revert.hits.is_empty(),
+        "reconciling lost-ack A->B->A revert MUST push A and remove B from Hub (P0.4)"
+    );
+    // Restore B & push again so we have 3 records for P0.5 check.
+    fs::write(&file_p6, &saved_b_bytes).unwrap();
+    run_ok(
+        memex_cmd(pub_dir.path(), &pub_claude, &pub_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &admin_token)
+            .env("MEMEX_SYNC_MACHINE_ID", "SB_CASE_1")
+            .env("MEMEX_SYNC_LABEL", "pub-case")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                pub_root.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+
+    // P0.5: Prune `SB_CASE_1` on Hub, verify raw push with old incarnation fails (409),
+    // and verify `push_to_hub` detects prune via `GET /v1/push/state` and re-pushes full baseline!
+    let pre_prune_state = client.push_state("SB_CASE_1", None).unwrap();
+    assert!(pre_prune_state.exists);
+    let old_inc = pre_prune_state.incarnation.clone().unwrap();
+
+    client
+        .prune(&HubPruneRequest {
+            machine: Some("SB_CASE_1".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        client
+            .push(&HubPushRequest {
+                op_id: Some("op_stale_inc_1".to_string()),
+                machine_id: "SB_CASE_1".to_string(),
+                label: "pub-case".to_string(),
+                group: None,
+                ephemeral: false,
+                expected_incarnation: Some(old_inc),
+                expected_revision: Some(pre_prune_state.revision),
+                sessions: Vec::new(),
+                session_records: Vec::new(),
+                metadata: None,
+                vector_shard: None,
+            })
+            .is_err(),
+        "stale expected_incarnation after prune must be rejected with 409"
+    );
+
+    // Now run normal `sync push` on the unchanged publisher -> MUST detect remote prune via
+    // `GET /v1/push/state` and re-push all 3 records instead of skipping!
+    let repush_out: Value = serde_json::from_str(&run_ok(
+        memex_cmd(pub_dir.path(), &pub_claude, &pub_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &admin_token)
+            .env("MEMEX_SYNC_MACHINE_ID", "SB_CASE_1")
+            .env("MEMEX_SYNC_LABEL", "pub-case")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                pub_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(
+        repush_out["records_indexed"].as_u64(),
+        Some(3),
+        "publisher must detect remote prune and re-upload full baseline (P0.5)"
+    );
+
+    // P0.3: Hub SQLite-journal crash recovery on restart!
+    // Stop Hub, insert an unprojected `record_log` row directly into `hub.sqlite`, restart Hub
+    // -> startup `catch_up_projections_locked` MUST index it into Tantivy!
+    hub.stop();
+    {
+        let conn = rusqlite::Connection::open(hub.root.join("sync").join("hub").join("hub.sqlite"))
+            .unwrap();
+        let rec = memex::types::Record {
+            doc_id: 999_001,
+            ts: 1_700_000_000_000,
+            source: SourceKind::Claude,
+            session_id: "crash-recovery-ses-1".to_string(),
+            turn_id: 1,
+            role: "user".to_string(),
+            text: "hub_journal_crash_recovery_sentinel".to_string(),
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            links: Default::default(),
+            project: "recovery".to_string(),
+            source_path: "/tmp/crash-recovery.jsonl".to_string(),
+        };
+        let zst = zstd::encode_all(serde_json::to_vec(&vec![rec]).unwrap().as_slice(), 3).unwrap();
+        conn.execute(
+            "INSERT INTO record_log(machine_id, source, session_id, cwd, incremental, deleted, records_zst, created_ms)
+             VALUES('crash-mach', 'claude', 'crash-recovery-ses-1', '/tmp', 0, 0, ?1, 1700000000000)",
+            rusqlite::params![zst],
+        )
+        .unwrap();
+    }
+    hub.spawn();
+    let recovered = client
+        .search(&simple_search_req("hub_journal_crash_recovery_sentinel"))
+        .unwrap();
+    assert_eq!(
+        recovered.hits.len(),
+        1,
+        "Hub startup MUST recover unprojected SQLite record_log rows into Tantivy (P0.3)"
+    );
+}
+
+#[test]
+fn pass4_hardening_cloudflare_worker_adversarial_probes() {
+    use memex::config::Paths;
+    use memex::sync::cas::search_cloud;
+    use memex::sync::client::HubClient;
+    use memex::sync::hub::{CloudCompactCommitRequest, CloudPushRequest, HubPruneRequest};
+    use memex::sync::manifest::{ArchivedFile, ArchivedSession};
+
+    let cloud = TestCloudWorker::start();
+    let client = HubClient::new(&cloud.url, Some(cloud.admin_token.clone())).unwrap();
+
+    // 1. P0.1 on real TS Worker: exact ID vs label + idempotent prune retry + group filter precedence
+    for (mid, lbl, grp, sid, text) in [
+        (
+            "alpha",
+            "workstation",
+            "g1",
+            "aaaa4444-1111-2222-3333-444444444444",
+            "cf_alpha_needle",
+        ),
+        (
+            "beta",
+            "alpha",
+            "g2",
+            "bbbb4444-1111-2222-3333-444444444444",
+            "cf_beta_survivor_needle",
+        ),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().join("memex");
+        let c = d.path().join("claude");
+        let x = d.path().join("codex");
+        write_claude_session(&c, "-Users-dev-cfp4", sid, "/Users/dev/cfp4", text, "ok");
+        run_ok(
+            memex_cmd(d.path(), &c, &x)
+                .env("MEMEX_SYNC_URL", &cloud.url)
+                .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+                .env("MEMEX_SYNC_MACHINE_ID", mid)
+                .env("MEMEX_SYNC_LABEL", lbl)
+                .args([
+                    "sync",
+                    "push",
+                    "--group",
+                    grp,
+                    "--root",
+                    r.to_str().unwrap(),
+                    "--json",
+                ]),
+        );
+    }
+
+    // Group-excluded exact ID MUST NOT fall through to `beta` (label="alpha")!
+    let excluded = client
+        .prune(&HubPruneRequest {
+            op_id: Some("op_cf_prune_excl_1".to_string()),
+            machine: Some("alpha".to_string()),
+            group: Some("g2".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(excluded.machines_deleted.is_empty());
+
+    // Idempotent prune retry: same `op_id` deletes `alpha`, replay MUST NOT delete `beta`!
+    let prune_req = HubPruneRequest {
+        op_id: Some("op_cf_prune_retry_1".to_string()),
+        machine: Some("alpha".to_string()),
+        ..Default::default()
+    };
+    let pr1 = client.prune(&prune_req).unwrap();
+    assert_eq!(pr1.machines_deleted, vec!["alpha".to_string()]);
+    let pr2 = client.prune(&prune_req).unwrap();
+    assert_eq!(pr2.machines_deleted, vec!["alpha".to_string()]);
+    let machines = client.machines(None, true).unwrap();
+    assert!(
+        machines.machines.iter().any(|m| m.machine_id == "beta"),
+        "Cloudflare Worker prune retry with same op_id must NOT delete beta!"
+    );
+
+    // 2. P0.2 on real TS Worker: missing blob referenced in `/v1/cloud/push` -> HTTP 409!
+    assert!(
+        client
+            .cloud_push(&CloudPushRequest {
+                op_id: Some("op_cf_missing_blob".to_string()),
+                memex_version: Some("0.41.0".to_string()),
+                machine_id: "ghost-cf".to_string(),
+                label: "ghost".to_string(),
+                group: None,
+                ephemeral: true,
+                expected_incarnation: None,
+                expected_revision: None,
+                sessions: vec![ArchivedSession {
+                    source: "claude".to_string(),
+                    session_id: "ghost-cf-1".to_string(),
+                    title: None,
+                    project: None,
+                    cwd: None,
+                    repo_project: None,
+                    git_root: None,
+                    git_common_dir: None,
+                    conversation_kind: None,
+                    parent_session_id: None,
+                    started_at: 1,
+                    last_at: 2,
+                    message_count: 1,
+                    files: vec![ArchivedFile {
+                        origin_path: "/tmp/ghost.jsonl".to_string(),
+                        rel_hint: None,
+                        sha256: "b".repeat(64),
+                        blob_key: format!("blobs/{}.zst", "b".repeat(64)),
+                        raw_size: 10,
+                        compressed_size: 10,
+                        mtime_ms: 1,
+                        compressed_origin: false,
+                        chunks: Vec::new(),
+                    }],
+                }],
+                session_records: Vec::new(),
+                metadata: None,
+                schema_fingerprint: None,
+                segment: None,
+                rewritten_scopes: Vec::new(),
+                vector_shard: None,
+            })
+            .is_err(),
+        "Cloudflare Worker must reject push referencing missing R2 blob (409)"
+    );
+
+    // 3. 4.1 on real TS Worker: future `base_generation` -> 400; missing `schema_fingerprint` -> 400
+    let idx = client.cloud_index().unwrap();
+    assert!(
+        client
+            .cloud_compact_commit(&CloudCompactCommitRequest {
+                base_generation: Some(idx.generation + 100),
+                schema_fingerprint: Some(idx.schema_fingerprint.clone()),
+                peer_ids: idx.segments.iter().map(|s| s.segment_id.clone()).collect(),
+                merged_segment: None,
+                gc_grace_ms: Some(0),
+            })
+            .is_err(),
+        "future base_generation > current generation must be rejected (400)"
+    );
+    assert!(
+        client
+            .cloud_compact_commit(&CloudCompactCommitRequest {
+                base_generation: Some(idx.generation),
+                schema_fingerprint: None,
+                peer_ids: idx.segments.iter().map(|s| s.segment_id.clone()).collect(),
+                merged_segment: None,
+                gc_grace_ms: Some(0),
+            })
+            .is_err(),
+        "omitted schema_fingerprint on compact/commit must be rejected (400)"
+    );
+
+    // 4. P0.6 on real TS Worker: `--no-index` followed by normal push indexes turn B with zero duplicates!
+    let pub_dir = tempfile::tempdir().unwrap();
+    let pub_root = pub_dir.path().join("memex");
+    let pub_claude = pub_dir.path().join("claude");
+    let pub_codex = pub_dir.path().join("codex");
+    let sid_cf = "7777cccc-1111-2222-3333-444444444444";
+    let file_cf = write_claude_session(
+        &pub_claude,
+        "-Users-dev-cf6",
+        sid_cf,
+        "/Users/dev/cf6",
+        "cf_turn_alpha_base",
+        "ok",
+    );
+    run_ok(
+        memex_cmd(pub_dir.path(), &pub_claude, &pub_codex)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .env("MEMEX_SYNC_MACHINE_ID", "CF_PUB_6")
+            .env("MEMEX_SYNC_LABEL", "cf-pub-6")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                pub_root.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&file_cf).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("{sid_cf}-u2"),
+                "sessionId": sid_cf,
+                "cwd": "/Users/dev/cf6",
+                "timestamp": "2026-04-12T10:15:00Z",
+                "message": { "role": "user", "content": "cf_turn_beta_after_noindex" }
+            })
+        )
+        .unwrap();
+    }
+    run_ok(
+        memex_cmd(pub_dir.path(), &pub_claude, &pub_codex)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .env("MEMEX_SYNC_MACHINE_ID", "CF_PUB_6")
+            .env("MEMEX_SYNC_LABEL", "cf-pub-6")
+            .args([
+                "sync",
+                "push",
+                "--no-index",
+                "--root",
+                pub_root.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+    run_ok(
+        memex_cmd(pub_dir.path(), &pub_claude, &pub_codex)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .env("MEMEX_SYNC_MACHINE_ID", "CF_PUB_6")
+            .env("MEMEX_SYNC_LABEL", "cf-pub-6")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                pub_root.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+    let reader = tempfile::tempdir().unwrap();
+    let reader_paths = Paths::new(Some(reader.path().join("memex"))).unwrap();
+    let (hits_beta, _) = search_cloud(
+        &reader_paths,
+        &client,
+        &simple_search_req("cf_turn_beta_after_noindex"),
+    )
+    .unwrap();
+    assert_eq!(
+        hits_beta.hits.len(),
+        1,
+        "turn B must be searchable on Cloudflare after --no-index + normal push (P0.6)"
+    );
+    let (hits_alpha, _) = search_cloud(
+        &reader_paths,
+        &client,
+        &simple_search_req("cf_turn_alpha_base"),
+    )
+    .unwrap();
+    assert_eq!(
+        hits_alpha.hits.len(),
+        1,
+        "turn A must NOT be duplicated on Cloudflare after --no-index + normal push (P0.6)"
+    );
+
+    // 5. P0.8 on real TS Worker: case-sensitive `exclude_machine`!
+    let records_page = client.records(0, 64, Some("cf_pub_6")).unwrap();
+    assert!(
+        records_page
+            .entries
+            .iter()
+            .any(|e| e.machine_id == "CF_PUB_6"),
+        "excluding lowercase cf_pub_6 must NOT skip uppercase CF_PUB_6 (P0.8)"
+    );
+
+    // 6. P0.5 on real TS Worker: prune invalidates stale incarnation; client re-pushes full baseline!
+    let ps = client.push_state("CF_PUB_6", None).unwrap();
+    assert!(ps.exists);
+    let stale_inc = ps.incarnation.unwrap();
+    client
+        .prune(&HubPruneRequest {
+            machine: Some("CF_PUB_6".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        client
+            .cloud_push(&CloudPushRequest {
+                op_id: Some("op_cf_stale_inc".to_string()),
+                memex_version: Some("0.41.0".to_string()),
+                machine_id: "CF_PUB_6".to_string(),
+                label: "cf-pub-6".to_string(),
+                group: None,
+                ephemeral: false,
+                expected_incarnation: Some(stale_inc),
+                expected_revision: Some(ps.revision),
+                sessions: Vec::new(),
+                session_records: Vec::new(),
+                metadata: None,
+                schema_fingerprint: None,
+                segment: None,
+                rewritten_scopes: Vec::new(),
+                vector_shard: None,
+            })
+            .is_err(),
+        "Cloudflare Worker must reject stale incarnation after prune (409)"
+    );
+    // Unchanged publisher re-pushes cleanly after detecting remote prune via `/v1/push/state`!
+    run_ok(
+        memex_cmd(pub_dir.path(), &pub_claude, &pub_codex)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .env("MEMEX_SYNC_MACHINE_ID", "CF_PUB_6")
+            .env("MEMEX_SYNC_LABEL", "cf-pub-6")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                pub_root.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+    let (hits_after_repush, _) = search_cloud(
+        &reader_paths,
+        &client,
+        &simple_search_req("cf_turn_beta_after_noindex"),
+    )
+    .unwrap();
+    assert_eq!(
+        hits_after_repush.hits.len(),
+        1,
+        "publisher must re-upload full baseline to Cloudflare after remote prune (P0.5)"
     );
 }

@@ -140,19 +140,57 @@ pub(super) struct AppendFileState {
     pub(super) chunks: Vec<ArchivedChunk>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct PendingOpState {
+    pub(super) op_id: String,
+    pub(super) corpus_digest: String,
+    #[serde(default)]
+    pub(super) new_fingerprints: Vec<(String, String, Vec<String>)>,
+}
+
+fn deserialize_pending_op<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<PendingOpState>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        V2(PendingOpState),
+        Legacy(String, String),
+    }
+    let raw = Option::<Entry>::deserialize(deserializer)?;
+    Ok(raw.map(|e| match e {
+        Entry::V2(p) => p,
+        Entry::Legacy(corpus_digest, op_id) => PendingOpState {
+            op_id,
+            corpus_digest,
+            new_fingerprints: Vec::new(),
+        },
+    }))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct TargetPushState {
-    /// Remote server epoch (`HubHealth.server_epoch`).
+    /// Remote server epoch (`PushStateResponse.server_epoch`).
     /// When the remote changes epoch (wiped/recreated), local push state is automatically reset.
     #[serde(default)]
     pub(super) server_epoch: Option<String>,
+    /// Server-assigned incarnation ID for this publisher; changes whenever the machine is pruned
+    /// and recreated so stale/in-flight incremental pushes are rejected instead of corrupting state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) machine_incarnation: Option<String>,
+    /// Monotonic server-committed revision for this publisher's current incarnation.
+    #[serde(default)]
+    pub(super) machine_revision: u64,
     /// Cached whole-file & SQLite snapshot descriptors keyed by `origin_path`.
     #[serde(default, deserialize_with = "deserialize_raw_files")]
     pub(super) raw_files: HashMap<String, CachedRawFile>,
     /// Cached append-only chunk state for `.jsonl`/`.ndjson` transcripts.
     #[serde(default)]
     pub(super) append_files: HashMap<String, AppendFileState>,
-    /// Cached `("source:session_id" -> fingerprint)` last pushed to the remote target.
+    /// Cached `("source:session_id" -> record_fingerprint)` last pushed to the remote target.
     #[serde(default)]
     pub(super) hub_session_fingerprints: HashMap<String, String>,
     /// Cached `("source:session_id" -> content-aware pushed record revisions)` for incremental delta pushes.
@@ -162,11 +200,120 @@ pub(super) struct TargetPushState {
     /// 0 network writes and 0 writes to `push-state.json`.
     #[serde(default)]
     pub(super) last_hub_corpus_digest: Option<String>,
-    /// In-flight `(corpus_digest, unique_op_id)` persisted before the HTTP push so retries reuse
-    /// the exact `op_id`, while distinct state transitions (including `A -> B -> A`) always mint
-    /// a fresh `op_id`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) pending_op: Option<(String, String)>,
+    /// In-flight operation persisted BEFORE sending HTTP push so ambiguous completions (lost ack)
+    /// are reconciled via `GET /v1/push/state` before ANY idle shortcut or new transition!
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_pending_op"
+    )]
+    pub(super) pending_op: Option<PendingOpState>,
+}
+
+/// Reconcile local `TargetPushState` against authoritative remote `GET /v1/push/state` BEFORE
+/// checking idle digests or preparing deltas:
+/// - Resets cached state if `server_epoch` changed.
+/// - Reconciles any ambiguous `pending_op` (advancing local state if it actually committed!).
+/// - Detects remote machine prune / incarnation / revision mismatch and invalidates stale baselines!
+pub(super) fn reconcile_remote_push_state(
+    paths: &Paths,
+    state: &mut PushState,
+    target_key: &str,
+    client: &HubClient,
+    machine_id: &str,
+) -> Result<(super::hub::PushStateResponse, bool)> {
+    let pending_op_id = state
+        .targets
+        .get(target_key)
+        .and_then(|t| t.pending_op.as_ref())
+        .map(|p| p.op_id.clone());
+    let remote = client.push_state(machine_id, pending_op_id.as_deref())?;
+
+    let target = state.targets.entry(target_key.to_string()).or_default();
+    let mut state_dirty = false;
+    let mut had_baseline_reset = false;
+
+    // 1. Server epoch check (wiped/replaced server or DO).
+    if let Some(ref ep) = remote.server_epoch
+        && target.server_epoch.as_deref() != Some(ep.as_str())
+    {
+        target.last_hub_corpus_digest = None;
+        target.pending_op = None;
+        target.hub_session_fingerprints.clear();
+        target.hub_session_pushed_ids.clear();
+        target.machine_incarnation = None;
+        target.machine_revision = 0;
+        target.server_epoch = Some(ep.clone());
+        state_dirty = true;
+        had_baseline_reset = true;
+    }
+
+    // 2. Reconcile any ambiguous `pending_op` (lost acknowledgement) BEFORE idle short-circuit!
+    if let Some(pending) = target.pending_op.clone() {
+        if let Some(ref applied) = remote.op_applied {
+            target.last_hub_corpus_digest = Some(pending.corpus_digest);
+            for (k, fp, ids) in pending.new_fingerprints {
+                target.hub_session_fingerprints.insert(k.clone(), fp);
+                target.hub_session_pushed_ids.insert(k, ids);
+            }
+            if let Some(inc) = applied
+                .incarnation
+                .clone()
+                .or_else(|| remote.incarnation.clone())
+            {
+                target.machine_incarnation = Some(inc);
+            }
+            target.machine_revision = applied.revision.max(remote.revision);
+            target.pending_op = None;
+            state_dirty = true;
+        } else if !remote.exists {
+            target.pending_op = None;
+            state_dirty = true;
+        }
+    }
+
+    // 3. Detect remote prune or incarnation/revision drift!
+    if !remote.exists {
+        if target.machine_incarnation.is_some()
+            || target.last_hub_corpus_digest.is_some()
+            || !target.hub_session_fingerprints.is_empty()
+        {
+            target.last_hub_corpus_digest = None;
+            target.pending_op = None;
+            target.hub_session_fingerprints.clear();
+            target.hub_session_pushed_ids.clear();
+            target.machine_incarnation = None;
+            target.machine_revision = 0;
+            state_dirty = true;
+            had_baseline_reset = true;
+        }
+    } else {
+        let inc_mismatch = target.machine_incarnation.is_some()
+            && target.machine_incarnation != remote.incarnation;
+        let rev_mismatch =
+            target.machine_incarnation.is_some() && target.machine_revision != remote.revision;
+        if inc_mismatch || rev_mismatch {
+            target.last_hub_corpus_digest = None;
+            target.pending_op = None;
+            target.hub_session_fingerprints.clear();
+            target.hub_session_pushed_ids.clear();
+            had_baseline_reset = true;
+            state_dirty = true;
+        }
+        if target.machine_incarnation != remote.incarnation
+            || target.machine_revision != remote.revision
+        {
+            target.machine_incarnation = remote.incarnation.clone();
+            target.machine_revision = remote.revision;
+            state_dirty = true;
+        }
+    }
+
+    if state_dirty {
+        save_push_state(paths, state)?;
+    }
+
+    Ok((remote, had_baseline_reset))
 }
 
 /// Return the existing `op_id` if retrying an uncommitted push for `corpus_digest`, or mint
@@ -174,14 +321,22 @@ pub(super) struct TargetPushState {
 pub(super) fn next_or_reuse_op_id(
     target_state: &mut TargetPushState,
     corpus_digest: &str,
+    new_fingerprints: &[(String, String, Vec<String>)],
 ) -> String {
-    if let Some((ref pending_digest, ref pending_id)) = target_state.pending_op
-        && pending_digest == corpus_digest
+    if let Some(ref mut pending) = target_state.pending_op
+        && pending.corpus_digest == corpus_digest
     {
-        return pending_id.clone();
+        if pending.new_fingerprints.is_empty() && !new_fingerprints.is_empty() {
+            pending.new_fingerprints = new_fingerprints.to_vec();
+        }
+        return pending.op_id.clone();
     }
     let op_id = format!("op_{}", uuid::Uuid::now_v7().simple());
-    target_state.pending_op = Some((corpus_digest.to_string(), op_id.clone()));
+    target_state.pending_op = Some(PendingOpState {
+        op_id: op_id.clone(),
+        corpus_digest: corpus_digest.to_string(),
+        new_fingerprints: new_fingerprints.to_vec(),
+    });
     op_id
 }
 
@@ -597,7 +752,13 @@ pub(super) struct ExtractedSessionDelta {
 fn record_content_revision(rec: &Record) -> String {
     let cid = crate::retrieval::canonical_record_id(rec);
     let mut hasher = Sha256::new();
+    hasher.update(rec.ts.to_le_bytes());
+    hasher.update(rec.turn_id.to_le_bytes());
     hasher.update(rec.role.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rec.project.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rec.source_path.as_bytes());
     hasher.update(b"\0");
     hasher.update(rec.text.as_bytes());
     if let Some(t) = &rec.tool_name {
@@ -612,15 +773,27 @@ fn record_content_revision(rec: &Record) -> String {
         hasher.update(b"\0o:");
         hasher.update(o.as_bytes());
     }
+    if let Some(ev) = &rec.links.event_id {
+        hasher.update(b"\0e:");
+        hasher.update(ev.as_bytes());
+    }
+    if let Some(pt) = &rec.links.parent_tool_use_id {
+        hasher.update(b"\0p:");
+        hasher.update(pt.as_bytes());
+    }
     let hex = format!("{:x}", hasher.finalize());
     format!("{cid}:{}", &hex[..16])
 }
 
-/// Shared incremental record extraction across Hub, S3/R2 CAS, and Cloudflare DO+R2.
+/// Shared incremental record extraction across self-hosted Hub and Cloudflare DO+R2.
+/// Computes `record_fingerprint` strictly from the **actual extracted indexed records** (never
+/// from the raw archive file hash!), so `--no-index` or daemon lag can never poison server
+/// fingerprints with unindexed file bytes or suppress future indexed pushes!
 pub(super) fn extract_changed_session_records(
     paths: &Paths,
     sessions: &[ArchivedSession],
     target_state: &TargetPushState,
+    remote_machine_exists: bool,
     report: &mut PushReport,
 ) -> Result<ExtractedSessionDelta> {
     let mut out = ExtractedSessionDelta::default();
@@ -629,17 +802,6 @@ pub(super) fn extract_changed_session_records(
     }
     let index = SearchIndex::open_existing(&paths.index)?;
     for session in sessions {
-        let fp_input: String = session
-            .files
-            .iter()
-            .map(|f| format!("{}:{}", f.origin_path, f.sha256))
-            .collect::<Vec<_>>()
-            .join("|");
-        let fingerprint = super::sha256_hex(fp_input.as_bytes());
-        let fp_key = format!("{}:{}", session.source, session.session_id);
-        if target_state.hub_session_fingerprints.get(&fp_key) == Some(&fingerprint) {
-            continue;
-        }
         let mut records = index.records_by_session_id(&session.session_id)?;
         records.retain(|r| {
             r.source.storage_label() == session.source
@@ -648,31 +810,53 @@ pub(super) fn extract_changed_session_records(
         if records.is_empty() {
             continue;
         }
+        records.sort_by(|a, b| {
+            a.turn_id
+                .cmp(&b.turn_id)
+                .then_with(|| a.ts.cmp(&b.ts))
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
         let mut current_ids: Vec<String> = Vec::with_capacity(records.len());
         let mut current_set: HashSet<String> = HashSet::with_capacity(records.len());
-        for rec in &records {
-            let rev = record_content_revision(rec);
+        let mut deduped_records: Vec<Record> = Vec::with_capacity(records.len());
+        for rec in records {
+            let rev = record_content_revision(&rec);
             if current_set.insert(rev.clone()) {
                 current_ids.push(rev);
+                deduped_records.push(rec);
             }
         }
-        let (incremental, selected) = if let Some(prev_ids) =
-            target_state.hub_session_pushed_ids.get(&fp_key)
+        // Derive `record_fingerprint` purely from the ordered extracted record revisions!
+        let mut fp_hasher = Sha256::new();
+        for rev in &current_ids {
+            fp_hasher.update(rev.as_bytes());
+            fp_hasher.update(b"\n");
+        }
+        let fingerprint = format!("{:x}", fp_hasher.finalize());
+        let fp_key = format!("{}:{}", session.source, session.session_id);
+        if target_state.hub_session_fingerprints.get(&fp_key) == Some(&fingerprint) {
+            continue;
+        }
+
+        // Strict ordered-prefix check: only treat as incremental append if `current_ids` starts
+        // with the exact previously pushed revision sequence (reordering triggers full replace!).
+        let (incremental, selected) = if remote_machine_exists
+            && let Some(prev_ids) = target_state.hub_session_pushed_ids.get(&fp_key)
             && !prev_ids.is_empty()
-            && prev_ids.iter().all(|id| current_set.contains(id))
+            && current_ids.len() >= prev_ids.len()
+            && current_ids[..prev_ids.len()] == prev_ids[..]
         {
-            let prev_set: HashSet<&str> = prev_ids.iter().map(String::as_str).collect();
-            let delta: Vec<_> = records
-                .into_iter()
-                .filter(|r| !prev_set.contains(record_content_revision(r).as_str()))
-                .collect();
+            let delta = deduped_records.split_off(prev_ids.len());
             (true, delta)
         } else {
-            if target_state.hub_session_fingerprints.contains_key(&fp_key) {
+            // Emit rewrite tombstone whenever the remote already has prior data for this machine
+            // (including after local state reset/upgrade so old segments are cleanly superseded!).
+            if remote_machine_exists || target_state.hub_session_fingerprints.contains_key(&fp_key)
+            {
                 out.rewritten_scopes
                     .push((session.source.clone(), session.session_id.clone()));
             }
-            (false, records)
+            (false, deduped_records)
         };
         if !selected.is_empty() {
             if incremental {
@@ -683,6 +867,7 @@ pub(super) fn extract_changed_session_records(
                 source: session.source.clone(),
                 session_id: session.session_id.clone(),
                 fingerprint: fingerprint.clone(),
+                cwd: session.cwd.clone(),
                 incremental,
                 records: selected,
             });
@@ -704,7 +889,6 @@ pub fn push_to_hub(
     let identity = MachineIdentity::resolve(paths, options.ephemeral, options.label.as_deref())?;
     let mut state = load_push_state(paths);
     let target_key = format!("hub:{}:{}", client.base_url(), identity.uuid);
-    let target_state = state.targets.entry(target_key.clone()).or_default();
 
     let mut report = PushReport {
         machine_id: identity.uuid.clone(),
@@ -715,18 +899,11 @@ pub fn push_to_hub(
         ..Default::default()
     };
 
-    // Always verify remote `server_epoch` BEFORE short-circuiting on `last_hub_corpus_digest`:
-    // if the hub was wiped/recreated, cached local state is invalidated automatically.
-    let remote_epoch = client.health()?.server_epoch;
-    if let Some(ref ep) = remote_epoch
-        && target_state.server_epoch.as_deref() != Some(ep.as_str())
-    {
-        target_state.last_hub_corpus_digest = None;
-        target_state.pending_op = None;
-        target_state.hub_session_fingerprints.clear();
-        target_state.hub_session_pushed_ids.clear();
-        target_state.server_epoch = Some(ep.clone());
-    }
+    // Reconcile server_epoch, pending_op (ambiguous lost-ack completion), and publisher
+    // incarnation/revision BEFORE any idle short-circuit!
+    let (remote_state, _reset) =
+        reconcile_remote_push_state(paths, &mut state, &target_key, client, &identity.uuid)?;
+    let target_state = state.targets.entry(target_key.clone()).or_default();
 
     let (sessions_by_key, collected_files) = collect_local_corpus(
         paths,
@@ -744,12 +921,14 @@ pub fn push_to_hub(
         &format!(
             "{}:{}:{meta_digest}",
             client.token_fingerprint(),
-            target_state.server_epoch.as_deref().unwrap_or("")
+            target_state.server_epoch.as_deref().unwrap_or(""),
         ),
         &sessions_by_key,
         &collected_files,
     );
-    if target_state.last_hub_corpus_digest.as_deref() == Some(corpus_digest.as_str()) {
+    if remote_state.exists
+        && target_state.last_hub_corpus_digest.as_deref() == Some(corpus_digest.as_str())
+    {
         report.sessions_total = sessions_by_key.len();
         report.files_total = collected_files.len();
         report.files_reused = collected_files.len();
@@ -769,7 +948,13 @@ pub fn push_to_hub(
     let extracted = if options.raw_only {
         ExtractedSessionDelta::default()
     } else {
-        extract_changed_session_records(paths, &sessions, target_state, &mut report)?
+        extract_changed_session_records(
+            paths,
+            &sessions,
+            target_state,
+            remote_state.exists,
+            &mut report,
+        )?
     };
 
     if !options.dry_run {
@@ -789,8 +974,21 @@ pub fn push_to_hub(
                 None
             };
 
-        let op_id = next_or_reuse_op_id(target_state, &corpus_digest);
-        // Persist `pending_op` before sending so an interrupted retry reuses the exact op_id.
+        let expected_incarnation = target_state.machine_incarnation.clone();
+        let expected_revision = expected_incarnation
+            .as_ref()
+            .map(|_| target_state.machine_revision);
+        let op_id = next_or_reuse_op_id(
+            target_state,
+            &corpus_digest,
+            if options.raw_only {
+                &[]
+            } else {
+                &extracted.new_fingerprints
+            },
+        );
+        // Persist `pending_op` before sending so an interrupted retry reuses the exact op_id
+        // and ambiguous completion can be reconciled accurately via `GET /v1/push/state`!
         save_push_state(paths, &state)?;
 
         let resp = client.push(&HubPushRequest {
@@ -799,6 +997,8 @@ pub fn push_to_hub(
             label: identity.label,
             group: options.group.clone(),
             ephemeral: options.ephemeral,
+            expected_incarnation,
+            expected_revision,
             sessions,
             session_records: extracted.session_records,
             metadata: (!local_meta.is_empty()).then_some(local_meta),
@@ -808,11 +1008,17 @@ pub fn push_to_hub(
         report.index_published = resp.records_indexed > 0;
         report.index_unchanged = resp.records_indexed == 0 && resp.sessions_unchanged > 0;
         let target_state = state.targets.entry(target_key).or_default();
-        if !options.raw_only && !options.skip_fingerprint_advance {
+        if !options.raw_only {
             for (k, fp, ids) in extracted.new_fingerprints {
                 target_state.hub_session_fingerprints.insert(k.clone(), fp);
                 target_state.hub_session_pushed_ids.insert(k, ids);
             }
+        }
+        if let Some(inc) = resp.incarnation {
+            target_state.machine_incarnation = Some(inc);
+        }
+        if resp.revision > 0 {
+            target_state.machine_revision = resp.revision;
         }
         target_state.pending_op = None;
         target_state.last_hub_corpus_digest = Some(corpus_digest);
@@ -1048,7 +1254,12 @@ pub(super) fn collect_local_corpus(
 
         let origin_str = disk_path.to_string_lossy().into_owned();
         let cached_append = target_state.append_files.get(&origin_str).cloned();
-        let cached_raw = target_state.raw_files.get(&origin_str).cloned();
+        // Never pin a legacy 4-tuple SQLite entry whose exact backup `raw_size` is unverified!
+        let cached_raw = target_state
+            .raw_files
+            .get(&origin_str)
+            .filter(|c| !(is_sqlite && c.legacy_raw_size_unverified))
+            .cloned();
         let is_actively_streaming =
             settle_ms > 0 && mtime_ms > 0 && now_ms.saturating_sub(mtime_ms) < settle_ms;
 

@@ -283,10 +283,14 @@ pub fn authenticate_token(conn: &Connection, raw_token: &str) -> Result<Option<T
     }
 
     let now = super::now_ms();
-    let _ = conn.execute(
-        "UPDATE tokens SET last_used_ms = ?1 WHERE id = ?2",
-        params![now, id],
-    );
+    // Throttle `last_used_ms` persistence to once per minute so read-only polling (`GET /v1/push/state`,
+    // `GET /v1/records`, `GET /v1/search`) performs zero SQLite WAL writes on idle hubs.
+    if last_used_ms.is_none_or(|prev| now.saturating_sub(prev) >= 60_000) {
+        let _ = conn.execute(
+            "UPDATE tokens SET last_used_ms = ?1 WHERE id = ?2",
+            params![now, id],
+        );
+    }
 
     Ok(Some(TokenRecord {
         id,

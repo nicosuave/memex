@@ -1167,6 +1167,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
             let url = resolve_hub_url(args.url.as_deref(), &config)?;
             let token = resolve_token(args.token, &config);
             let req = HubPruneRequest {
+                op_id: Some(uuid::Uuid::now_v7().to_string()),
                 machine: args.machine,
                 group: args.group,
                 older_than_days: args.older_than_days,

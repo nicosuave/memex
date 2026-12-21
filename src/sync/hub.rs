@@ -78,6 +78,10 @@ pub struct CloudPushRequest {
     pub group: Option<String>,
     #[serde(default)]
     pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_incarnation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
     pub sessions: Vec<ArchivedSession>,
     #[serde(default)]
     pub session_records: Vec<HubSessionRecords>,
@@ -91,6 +95,20 @@ pub struct CloudPushRequest {
     pub rewritten_scopes: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vector_shard: Option<VectorShardRef>,
+}
+
+/// Authoritative publisher state returned by `GET /v1/push/state`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PushStateResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_epoch: Option<String>,
+    pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_applied: Option<HubPushResponse>,
 }
 
 /// Request payload for `POST /v1/cloud/compact/commit`.
@@ -134,8 +152,12 @@ pub struct HubPushRequest {
     pub group: Option<String>,
     #[serde(default)]
     pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_incarnation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
     pub sessions: Vec<ArchivedSession>,
-    /// Parsed records keyed by `(source, session_id)` for sessions whose fingerprint changed.
+    /// Parsed records keyed by `(source, session_id)` for sessions whose record revision changed.
     #[serde(default)]
     pub session_records: Vec<HubSessionRecords>,
     /// Optional SQLite metadata bundle (`session-metadata.sqlite` tags/project overrides,
@@ -160,6 +182,8 @@ pub struct HubSessionRecords {
     pub source: String,
     pub session_id: String,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     /// When `true`, `records` contains only newly appended turns since the last push; the hub
     /// appends them to Tantivy + Analytics + `record_log` without deleting prior docs.
     #[serde(default)]
@@ -170,6 +194,10 @@ pub struct HubSessionRecords {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubPushResponse {
     pub machine_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
     pub sessions_total: usize,
     pub sessions_indexed: usize,
     pub records_indexed: usize,
@@ -354,6 +382,8 @@ pub struct HubSessionMatch {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HubPruneRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
     #[serde(default)]
     pub machine: Option<String>,
     #[serde(default)]
@@ -402,6 +432,8 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
             label TEXT NOT NULL,
             group_name TEXT,
             ephemeral INTEGER NOT NULL DEFAULT 0,
+            incarnation TEXT NOT NULL DEFAULT '',
+            revision INTEGER NOT NULL DEFAULT 0,
             updated_ms INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS sessions (
@@ -479,8 +511,13 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
         );
         CREATE TABLE IF NOT EXISTS applied_ops (
             op_id TEXT PRIMARY KEY,
+            machine_id TEXT,
             response_json TEXT NOT NULL,
             created_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS blob_reservations (
+            sha256 TEXT PRIMARY KEY,
+            expires_ms INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS vector_shards (
             shard_sha TEXT PRIMARY KEY,
@@ -493,6 +530,15 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
     )?;
     // Additive migrations for pre-existing hub.sqlite databases.
     let _ = conn.execute(
+        "ALTER TABLE machines ADD COLUMN incarnation TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE machines ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute("ALTER TABLE applied_ops ADD COLUMN machine_id TEXT", []);
+    let _ = conn.execute(
         "ALTER TABLE record_log ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
         [],
     );
@@ -504,10 +550,31 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
         "ALTER TABLE session_tags ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    // Backfill incarnations on legacy machines rows.
+    let legacy_ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT machine_id FROM machines WHERE incarnation = ''")?;
+        stmt.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for mid in legacy_ids {
+        let inc = format!("inc_{}", uuid::Uuid::new_v4().simple());
+        conn.execute(
+            "UPDATE machines SET incarnation = ?1, revision = MAX(revision, 1) WHERE machine_id = ?2",
+            params![inc, mid],
+        )?;
+    }
     let epoch = format!("ep_{}", uuid::Uuid::new_v4().simple());
     conn.execute(
         "INSERT OR IGNORE INTO hub_meta(key, value) VALUES ('server_epoch', ?1)",
         params![epoch],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO hub_meta(key, value) VALUES ('tantivy_applied_seq', '0')",
+        [],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO hub_meta(key, value) VALUES ('analytics_applied_seq', '0')",
+        [],
     )?;
     Ok(())
 }
@@ -516,6 +583,9 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
 #[derive(Clone)]
 pub struct Hub {
     inner: Arc<HubInner>,
+    /// Held outside `HubInner` so dropping all `Hub` handles closes the channel and exits
+    /// the background writer thread cleanly without an `Arc` reference cycle.
+    push_tx: std::sync::mpsc::SyncSender<PushJob>,
 }
 
 struct PushJob {
@@ -530,9 +600,1008 @@ struct HubInner {
     index_dir: PathBuf,
     db: Mutex<Connection>,
     write_lock: Mutex<()>,
-    push_tx: std::sync::mpsc::SyncSender<PushJob>,
     auth_enabled: bool,
     mirror: Option<RemoteStore>,
+}
+
+/// Deterministic non-zero `doc_id` derived from `(record_log.seq, record_idx)` so replaying
+/// uncommitted journal entries into Tantivy is strictly idempotent across crashes.
+fn hub_record_doc_id(seq: i64, idx: usize) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"memex-hub-doc:");
+    hasher.update(seq.to_le_bytes());
+    hasher.update(b":");
+    hasher.update((idx as u64).to_le_bytes());
+    let digest = hasher.finalize();
+    let raw = u64::from_le_bytes(digest[..8].try_into().expect("8 bytes"));
+    (raw & ((1u64 << 63) - 1)).max(1)
+}
+
+impl HubInner {
+    fn blob_path(&self, sha256: &str) -> Result<PathBuf> {
+        validate_sha256(sha256)?;
+        Ok(self
+            .blobs_dir
+            .join(&sha256[..2])
+            .join(format!("{sha256}.zst")))
+    }
+
+    fn collect_live_shas(conn: &Connection) -> Result<HashSet<String>, ApiError> {
+        let mut stmt = conn
+            .prepare("SELECT files_json FROM sessions")
+            .map_err(|e| ApiError::internal(e.into()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| ApiError::internal(e.into()))?;
+        let mut set = HashSet::new();
+        for row in rows {
+            let json = row.map_err(|e| ApiError::internal(e.into()))?;
+            let files: Vec<ArchivedFile> = serde_json::from_str(&json).map_err(|e| {
+                ApiError::internal(anyhow!(
+                    "corrupt sessions.files_json; aborting GC fail-closed: {e}"
+                ))
+            })?;
+            for file in &files {
+                for sha in file.referenced_shas() {
+                    set.insert(sha.to_string());
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    fn collect_reserved_shas(conn: &Connection, now: i64) -> Result<HashSet<String>, ApiError> {
+        let _ = conn.execute(
+            "DELETE FROM blob_reservations WHERE expires_ms <= ?1",
+            params![now],
+        );
+        let mut stmt = conn
+            .prepare("SELECT sha256 FROM blob_reservations WHERE expires_ms > ?1")
+            .map_err(|e| ApiError::internal(e.into()))?;
+        let rows = stmt
+            .query_map(params![now], |row| row.get::<_, String>(0))
+            .map_err(|e| ApiError::internal(e.into()))?;
+        let mut set = HashSet::new();
+        for row in rows {
+            set.insert(row.map_err(|e| ApiError::internal(e.into()))?);
+        }
+        Ok(set)
+    }
+
+    /// Replay any committed `record_log` entries not yet reflected in Tantivy and/or Analytics.
+    /// SQLite `record_log` is the single authoritative commit journal; Tantivy and Analytics
+    /// maintain independent durable checkpoints (`tantivy_applied_seq`, `analytics_applied_seq`)
+    /// so crashes at ANY boundary recover cleanly on startup or retry!
+    /// Caller MUST hold `self.write_lock`.
+    fn catch_up_projections_locked(&self) -> Result<bool, ApiError> {
+        let mut tantivy_seq: i64 = {
+            let conn = self.db.lock().expect("hub db");
+            conn.query_row(
+                "SELECT value FROM hub_meta WHERE key = 'tantivy_applied_seq'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| ApiError::internal(e.into()))?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+        };
+        let mut analytics_seq: i64 = {
+            let conn = self.db.lock().expect("hub db");
+            conn.query_row(
+                "SELECT value FROM hub_meta WHERE key = 'analytics_applied_seq'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| ApiError::internal(e.into()))?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+        };
+
+        let mut published_any_tantivy = false;
+        loop {
+            let min_seq = tantivy_seq.min(analytics_seq);
+            struct LogRow {
+                seq: i64,
+                machine_id: String,
+                source: String,
+                session_id: String,
+                cwd: Option<String>,
+                incremental: bool,
+                deleted: bool,
+                records_zst: Vec<u8>,
+            }
+            let batch: Vec<LogRow> = {
+                let conn = self.db.lock().expect("hub db");
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT seq, machine_id, source, session_id, cwd, incremental, deleted, records_zst
+                         FROM record_log WHERE seq > ?1 ORDER BY seq ASC LIMIT 128",
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                let rows = stmt
+                    .query_map(params![min_seq], |row| {
+                        Ok(LogRow {
+                            seq: row.get(0)?,
+                            machine_id: row.get(1)?,
+                            source: row.get(2)?,
+                            session_id: row.get(3)?,
+                            cwd: row.get(4)?,
+                            incremental: row.get::<_, i64>(5)? != 0,
+                            deleted: row.get::<_, i64>(6)? != 0,
+                            records_zst: row.get(7)?,
+                        })
+                    })
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| ApiError::internal(e.into()))?);
+                }
+                out
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let batch_max_seq = batch.last().expect("non-empty").seq;
+
+            let mut max_delete_by_machine: HashMap<String, i64> = HashMap::new();
+            for row in &batch {
+                if row.deleted {
+                    max_delete_by_machine
+                        .entry(row.machine_id.clone())
+                        .and_modify(|s| *s = (*s).max(row.seq))
+                        .or_insert(row.seq);
+                }
+            }
+
+            // 1. Catch up Tantivy projection.
+            if batch_max_seq > tantivy_seq {
+                let index = SearchIndex::open_or_create_for_continuous_ingest(&self.index_dir)
+                    .map_err(ApiError::internal)?;
+                let mut writer = index.writer().map_err(ApiError::internal)?;
+                let mut replaced_scopes: HashSet<(String, String, String)> = HashSet::new();
+
+                for row in &batch {
+                    if row.seq <= tantivy_seq {
+                        continue;
+                    }
+                    if row.deleted {
+                        let prefix = format!("{HUB_PATH_PREFIX}{}/", row.machine_id);
+                        let mut paths_to_del = HashSet::new();
+                        index
+                            .for_each_record(|rec| {
+                                if rec.source_path.starts_with(&prefix) {
+                                    paths_to_del.insert(rec.source_path);
+                                }
+                                Ok(())
+                            })
+                            .map_err(ApiError::internal)?;
+                        for sp in paths_to_del {
+                            index.delete_by_source_path(&mut writer, &sp);
+                        }
+                        continue;
+                    }
+                    if max_delete_by_machine
+                        .get(&row.machine_id)
+                        .is_some_and(|&del_seq| row.seq < del_seq)
+                    {
+                        continue;
+                    }
+                    let json = zstd::decode_all(row.records_zst.as_slice())
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    let records: Vec<Record> =
+                        serde_json::from_slice(&json).map_err(|e| ApiError::internal(e.into()))?;
+                    let scope_key = (
+                        row.machine_id.clone(),
+                        row.source.clone(),
+                        row.session_id.clone(),
+                    );
+                    if !row.incremental {
+                        let existing_paths: HashSet<String> = records
+                            .iter()
+                            .map(|r| encode_hub_path(&row.machine_id, &r.source_path))
+                            .collect();
+                        for path in &existing_paths {
+                            let scope = crate::state::SessionScope {
+                                session_id: row.session_id.clone(),
+                                source_path: path.clone(),
+                            };
+                            index
+                                .delete_by_source_scope(&mut writer, &scope)
+                                .map_err(ApiError::internal)?;
+                        }
+                        replaced_scopes.insert(scope_key.clone());
+                    }
+                    let was_replaced_here = replaced_scopes.contains(&scope_key);
+                    for (rec_idx, mut rec) in records.into_iter().enumerate() {
+                        let doc_id = hub_record_doc_id(row.seq, rec_idx);
+                        if row.incremental
+                            && !was_replaced_here
+                            && index
+                                .get_by_doc_id(doc_id)
+                                .map_err(ApiError::internal)?
+                                .is_some()
+                        {
+                            continue;
+                        }
+                        rec.doc_id = doc_id;
+                        rec.source_path = encode_hub_path(&row.machine_id, &rec.source_path);
+                        index
+                            .add_record_owned(&mut writer, rec)
+                            .map_err(ApiError::internal)?;
+                    }
+                }
+                writer.commit().map_err(|e| ApiError::internal(e.into()))?;
+                index.publish_generation().map_err(ApiError::internal)?;
+                published_any_tantivy = true;
+
+                let conn = self.db.lock().expect("hub db");
+                conn.execute(
+                    "INSERT INTO hub_meta(key, value) VALUES ('tantivy_applied_seq', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![batch_max_seq.to_string()],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+                tantivy_seq = batch_max_seq;
+            }
+
+            // 2. Catch up Analytics projection independently.
+            if batch_max_seq > analytics_seq {
+                let mut analytics = AnalyticsWriter::open(analytics_path(&self.hub_paths.state))
+                    .map_err(ApiError::internal)?;
+                for row in &batch {
+                    if row.seq <= analytics_seq {
+                        continue;
+                    }
+                    if row.deleted {
+                        let prefix = format!("{HUB_PATH_PREFIX}{}/", row.machine_id);
+                        analytics
+                            .delete_source_path_prefix(&prefix)
+                            .map_err(ApiError::internal)?;
+                        continue;
+                    }
+                    if max_delete_by_machine
+                        .get(&row.machine_id)
+                        .is_some_and(|&del_seq| row.seq < del_seq)
+                    {
+                        continue;
+                    }
+                    let Some(source_kind) = SourceKind::from_label(&row.source) else {
+                        continue;
+                    };
+                    let json = zstd::decode_all(row.records_zst.as_slice())
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    let records: Vec<Record> =
+                        serde_json::from_slice(&json).map_err(|e| ApiError::internal(e.into()))?;
+                    let existing_paths: HashSet<String> = records
+                        .iter()
+                        .map(|r| encode_hub_path(&row.machine_id, &r.source_path))
+                        .collect();
+                    for path in &existing_paths {
+                        if !row.incremental {
+                            let scope = crate::state::SessionScope {
+                                session_id: row.session_id.clone(),
+                                source_path: path.clone(),
+                            };
+                            analytics
+                                .delete_session_for_source(source_kind, &scope)
+                                .map_err(ApiError::internal)?;
+                        }
+                        if let Some(cwd_str) = &row.cwd {
+                            analytics.set_session_cwd(source_kind, path, &row.session_id, cwd_str);
+                        }
+                    }
+                    for (rec_idx, mut rec) in records.into_iter().enumerate() {
+                        rec.doc_id = hub_record_doc_id(row.seq, rec_idx);
+                        rec.source_path = encode_hub_path(&row.machine_id, &rec.source_path);
+                        analytics.record(&rec).map_err(ApiError::internal)?;
+                    }
+                }
+                analytics.flush().map_err(ApiError::internal)?;
+                let store = AnalyticsStore::open(analytics_path(&self.hub_paths.state))
+                    .map_err(ApiError::internal)?;
+                store.mark_complete().map_err(ApiError::internal)?;
+
+                let conn = self.db.lock().expect("hub db");
+                conn.execute(
+                    "INSERT INTO hub_meta(key, value) VALUES ('analytics_applied_seq', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![batch_max_seq.to_string()],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+                analytics_seq = batch_max_seq;
+            }
+        }
+        Ok(published_any_tantivy)
+    }
+
+    fn process_push_batch(&self, batch: Vec<PushJob>) {
+        let _write_guard = self.write_lock.lock().expect("hub write lock");
+
+        struct PendingLogEntry {
+            machine_id: String,
+            source: String,
+            session_id: String,
+            cwd: Option<String>,
+            incremental: bool,
+            records_zst: Vec<u8>,
+        }
+
+        struct SessionDbWrite {
+            session: ArchivedSession,
+            raw_bytes: u64,
+            files_json: String,
+            new_fp: Option<String>,
+        }
+
+        struct PreparedPush {
+            op_id: Option<String>,
+            machine_id: String,
+            label: String,
+            group: Option<String>,
+            ephemeral: bool,
+            incarnation: String,
+            revision: u64,
+            sessions: Vec<ArchivedSession>,
+            session_writes: Vec<SessionDbWrite>,
+            metadata: Option<MetadataSyncPayload>,
+            vector_shard: Option<VectorShardRef>,
+            log_entries: Vec<PendingLogEntry>,
+            indexed_records: usize,
+            indexed_sessions: usize,
+            unchanged: usize,
+            replies: Vec<tokio::sync::oneshot::Sender<Result<HubPushResponse, ApiError>>>,
+        }
+
+        let now = super::now_ms();
+        let mut prepared: Vec<PreparedPush> = Vec::with_capacity(batch.len());
+        let mut batch_op_ids: HashMap<String, usize> = HashMap::new();
+        let mut superseded_shas: HashSet<String> = HashSet::new();
+        // Track updated incarnations/revisions within this coalesced batch for same machine_id.
+        let mut pending_machine_state: HashMap<String, (String, u64)> = HashMap::new();
+
+        for job in batch {
+            let HubPushRequest {
+                op_id,
+                machine_id,
+                label,
+                group,
+                ephemeral,
+                expected_incarnation,
+                expected_revision,
+                sessions,
+                session_records,
+                metadata,
+                vector_shard,
+            } = job.req;
+
+            let normalized_op_id = op_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref oid) = normalized_op_id {
+                if let Some(&existing_idx) = batch_op_ids.get(oid) {
+                    prepared[existing_idx].replies.push(job.reply);
+                    continue;
+                }
+                let cached: Option<String> = {
+                    let conn = self.db.lock().expect("hub db");
+                    conn.query_row(
+                        "SELECT response_json FROM applied_ops WHERE op_id = ?1",
+                        params![oid],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .unwrap_or(None)
+                };
+                if let Some(json) = cached
+                    && let Ok(resp) = serde_json::from_str::<HubPushResponse>(&json)
+                {
+                    // Guarantee projections are caught up to the journal before returning cached success!
+                    match self.catch_up_projections_locked() {
+                        Ok(_) => {
+                            let _ = job.reply.send(Ok(resp));
+                        }
+                        Err(err) => {
+                            let _ = job.reply.send(Err(err));
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // 1. Validate EVERY referenced blob SHA actually exists on disk before committing!
+            let blob_check_res: Result<(), ApiError> = (|| {
+                for session in &sessions {
+                    for file in &session.files {
+                        for sha in file.referenced_shas() {
+                            let path = self.blob_path(sha).map_err(ApiError::bad_request)?;
+                            if !path.is_file() {
+                                return Err(ApiError::conflict(format!(
+                                    "referenced blob {sha} is missing from storage; re-upload and retry"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = blob_check_res {
+                let _ = job.reply.send(Err(err));
+                continue;
+            }
+
+            // 2. Validate publisher incarnation/revision and prepare session writes + record_log.
+            let plan_res: Result<PreparedPush, ApiError> = (|| {
+                let conn = self.db.lock().expect("hub db");
+
+                let current_machine: Option<(String, u64)> =
+                    if let Some(m) = pending_machine_state.get(&machine_id) {
+                        Some(m.clone())
+                    } else {
+                        conn.query_row(
+                            "SELECT incarnation, revision FROM machines WHERE machine_id = ?1",
+                            params![machine_id],
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, i64>(1)?.max(0) as u64,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .map_err(|e| ApiError::internal(e.into()))?
+                    };
+
+                let exp_inc = expected_incarnation
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (next_incarnation, next_revision) = match current_machine {
+                    None => {
+                        if let Some(ei) = exp_inc {
+                            return Err(ApiError::conflict(format!(
+                                "machine {machine_id} no longer exists (expected incarnation {ei}); re-sync full baseline"
+                            )));
+                        }
+                        if session_records.iter().any(|b| b.incremental) {
+                            return Err(ApiError::conflict(format!(
+                                "cannot accept incremental session_records for unknown/pruned machine {machine_id}; send full baseline"
+                            )));
+                        }
+                        (format!("inc_{}", uuid::Uuid::new_v4().simple()), 1u64)
+                    }
+                    Some((cur_inc, cur_rev)) => {
+                        if let Some(ei) = exp_inc
+                            && cur_inc != ei
+                        {
+                            return Err(ApiError::conflict(format!(
+                                "machine {machine_id} incarnation mismatch (expected {ei}, remote {cur_inc})"
+                            )));
+                        }
+                        if let Some(er) = expected_revision
+                            && cur_rev != er
+                        {
+                            return Err(ApiError::conflict(format!(
+                                "machine {machine_id} revision mismatch (expected {er}, remote {cur_rev})"
+                            )));
+                        }
+                        let inc = if cur_inc.is_empty() {
+                            format!("inc_{}", uuid::Uuid::new_v4().simple())
+                        } else {
+                            cur_inc
+                        };
+                        (inc, cur_rev.saturating_add(1))
+                    }
+                };
+
+                let mut records_by_session: HashMap<(String, String), HubSessionRecords> =
+                    session_records
+                        .into_iter()
+                        .map(|b| ((b.source.clone(), b.session_id.clone()), b))
+                        .collect();
+                let mut unchanged = 0usize;
+                let mut session_writes = Vec::new();
+                let mut log_entries = Vec::new();
+                let mut indexed_records = 0usize;
+                let mut indexed_sessions = 0usize;
+
+                struct ExistingSessionRow {
+                    record_fingerprint: Option<String>,
+                    files_json: String,
+                    last_at: i64,
+                    message_count: i64,
+                    title: Option<String>,
+                    project: Option<String>,
+                }
+                for session in &sessions {
+                    let existing_row: Option<ExistingSessionRow> = conn
+                        .query_row(
+                            "SELECT record_fingerprint, files_json, last_at, message_count, title, project FROM sessions
+                             WHERE machine_id = ?1 AND source = ?2 AND session_id = ?3",
+                            params![machine_id, session.source, session.session_id],
+                            |row| {
+                                Ok(ExistingSessionRow {
+                                    record_fingerprint: row.get(0)?,
+                                    files_json: row.get(1)?,
+                                    last_at: row.get(2)?,
+                                    message_count: row.get(3)?,
+                                    title: row.get(4)?,
+                                    project: row.get(5)?,
+                                })
+                            },
+                        )
+                        .optional()
+                        .map_err(|e| ApiError::internal(e.into()))?;
+
+                    let existing_fp = existing_row
+                        .as_ref()
+                        .and_then(|r| r.record_fingerprint.clone());
+                    let raw_bytes: u64 = session.files.iter().map(|f| f.raw_size).sum();
+                    let files_json = serde_json::to_string(&session.files)
+                        .map_err(|e| ApiError::internal(e.into()))?;
+
+                    if let Some(old) = &existing_row
+                        && old.files_json != files_json
+                        && let Ok(old_files) =
+                            serde_json::from_str::<Vec<ArchivedFile>>(&old.files_json)
+                    {
+                        let new_shas: HashSet<&str> = session
+                            .files
+                            .iter()
+                            .flat_map(ArchivedFile::referenced_shas)
+                            .collect();
+                        for old_file in &old_files {
+                            for old_sha in old_file.referenced_shas() {
+                                if !new_shas.contains(old_sha) {
+                                    superseded_shas.insert(old_sha.to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    let key = (session.source.clone(), session.session_id.clone());
+                    let new_fp = if let Some(rec_batch) = records_by_session.remove(&key) {
+                        if existing_fp.as_deref() == Some(rec_batch.fingerprint.as_str()) {
+                            unchanged += 1;
+                            existing_fp
+                        } else {
+                            let fp = rec_batch.fingerprint.clone();
+                            let incremental = rec_batch.incremental && existing_fp.is_some();
+                            let mut seen_ids = HashSet::with_capacity(rec_batch.records.len());
+                            let mut deduped = Vec::with_capacity(rec_batch.records.len());
+                            for rec in rec_batch.records {
+                                let cid = crate::retrieval::canonical_record_id(&rec);
+                                if seen_ids.insert(cid) {
+                                    deduped.push(rec);
+                                }
+                            }
+                            if !deduped.is_empty() {
+                                indexed_records += deduped.len();
+                                indexed_sessions += 1;
+                                let raw_json = serde_json::to_vec(&deduped)
+                                    .map_err(|e| ApiError::internal(e.into()))?;
+                                let zst = zstd::encode_all(raw_json.as_slice(), 3)
+                                    .map_err(|e| ApiError::internal(e.into()))?;
+                                log_entries.push(PendingLogEntry {
+                                    machine_id: machine_id.clone(),
+                                    source: session.source.clone(),
+                                    session_id: session.session_id.clone(),
+                                    cwd: rec_batch.cwd.or_else(|| session.cwd.clone()),
+                                    incremental,
+                                    records_zst: zst,
+                                });
+                            }
+                            Some(fp)
+                        }
+                    } else {
+                        unchanged += 1;
+                        existing_fp
+                    };
+
+                    if let Some(old) = &existing_row
+                        && old.record_fingerprint == new_fp
+                        && old.files_json == files_json
+                        && old.last_at == session.last_at as i64
+                        && old.message_count == session.message_count as i64
+                        && old.title == session.title
+                        && old.project == session.project
+                    {
+                        continue;
+                    }
+
+                    session_writes.push(SessionDbWrite {
+                        session: session.clone(),
+                        raw_bytes,
+                        files_json,
+                        new_fp,
+                    });
+                }
+
+                Ok(PreparedPush {
+                    op_id: normalized_op_id.clone(),
+                    machine_id: machine_id.clone(),
+                    label,
+                    group,
+                    ephemeral,
+                    incarnation: next_incarnation,
+                    revision: next_revision,
+                    sessions,
+                    session_writes,
+                    metadata,
+                    vector_shard,
+                    log_entries,
+                    indexed_records,
+                    indexed_sessions,
+                    unchanged,
+                    replies: Vec::new(),
+                })
+            })();
+
+            match plan_res {
+                Ok(mut prep) => {
+                    prep.replies.push(job.reply);
+                    pending_machine_state.insert(
+                        prep.machine_id.clone(),
+                        (prep.incarnation.clone(), prep.revision),
+                    );
+                    if let Some(ref oid) = prep.op_id {
+                        batch_op_ids.insert(oid.clone(), prepared.len());
+                    }
+                    prepared.push(prep);
+                }
+                Err(err) => {
+                    let _ = job.reply.send(Err(err));
+                }
+            }
+        }
+
+        if prepared.is_empty() {
+            return;
+        }
+
+        // 3. Commit ONE authoritative SQLite transaction (catalog + record_log + applied_ops).
+        let db_commit_res: Result<(), ApiError> = (|| {
+            let mut conn = self.db.lock().expect("hub db");
+            let tx = conn
+                .transaction()
+                .map_err(|e| ApiError::internal(e.into()))?;
+            for item in &prepared {
+                tx.execute(
+                    "INSERT INTO machines (machine_id, label, group_name, ephemeral, incarnation, revision, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(machine_id) DO UPDATE SET
+                       label = excluded.label,
+                       group_name = excluded.group_name,
+                       ephemeral = excluded.ephemeral,
+                       incarnation = excluded.incarnation,
+                       revision = excluded.revision,
+                       updated_ms = excluded.updated_ms",
+                    params![
+                        item.machine_id,
+                        item.label,
+                        item.group,
+                        i64::from(item.ephemeral),
+                        item.incarnation,
+                        item.revision as i64,
+                        now
+                    ],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+
+                for sw in &item.session_writes {
+                    tx.execute(
+                        "INSERT INTO sessions (
+                            machine_id, source, session_id, title, project, cwd,
+                            conversation_kind, parent_session_id, started_at, last_at,
+                            message_count, raw_bytes, files_json, record_fingerprint
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                         ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
+                            title = excluded.title,
+                            project = excluded.project,
+                            cwd = excluded.cwd,
+                            conversation_kind = excluded.conversation_kind,
+                            parent_session_id = excluded.parent_session_id,
+                            started_at = excluded.started_at,
+                            last_at = excluded.last_at,
+                            message_count = excluded.message_count,
+                            raw_bytes = excluded.raw_bytes,
+                            files_json = excluded.files_json,
+                            record_fingerprint = excluded.record_fingerprint",
+                        params![
+                            item.machine_id,
+                            sw.session.source,
+                            sw.session.session_id,
+                            sw.session.title,
+                            sw.session.project,
+                            sw.session.cwd,
+                            sw.session.conversation_kind,
+                            sw.session.parent_session_id,
+                            sw.session.started_at as i64,
+                            sw.session.last_at as i64,
+                            sw.session.message_count as i64,
+                            sw.raw_bytes as i64,
+                            sw.files_json,
+                            sw.new_fp,
+                        ],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                }
+
+                if let Some(meta) = &item.metadata {
+                    for p in &meta.session_meta.projects {
+                        tx.execute(
+                            "INSERT INTO session_projects(source, session_id, project, updated_at, deleted)
+                             VALUES(?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT(source, session_id) DO UPDATE SET
+                                project = excluded.project,
+                                updated_at = excluded.updated_at,
+                                deleted = excluded.deleted
+                             WHERE excluded.updated_at > session_projects.updated_at
+                                OR (excluded.updated_at = session_projects.updated_at
+                                    AND (excluded.deleted > session_projects.deleted
+                                         OR (excluded.deleted = session_projects.deleted
+                                             AND excluded.project > session_projects.project)))",
+                            params![
+                                p.source,
+                                p.session_id,
+                                p.project,
+                                p.updated_at,
+                                i64::from(p.deleted)
+                            ],
+                        )
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    }
+                    for t in &meta.session_meta.tags {
+                        tx.execute(
+                            "INSERT INTO session_tags(source, session_id, tag, created_at, deleted)
+                             VALUES(?1, ?2, ?3, ?4, ?5)
+                             ON CONFLICT(source, session_id, tag) DO UPDATE SET
+                                created_at = excluded.created_at,
+                                deleted = excluded.deleted
+                             WHERE excluded.created_at > session_tags.created_at
+                                OR (excluded.created_at = session_tags.created_at
+                                    AND excluded.deleted > session_tags.deleted)",
+                            params![
+                                t.source,
+                                t.session_id,
+                                t.tag,
+                                t.created_at,
+                                i64::from(t.deleted)
+                            ],
+                        )
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    }
+                    for u in &meta.usage_rollups {
+                        tx.execute(
+                            "INSERT INTO usage_rollups(
+                                machine_id, source, session_id, model, provider,
+                                first_ts_ms, last_ts_ms, event_count,
+                                raw_input, uncached_input, cache_read, cache_write,
+                                output, reasoning, cost_usd
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                             ON CONFLICT(machine_id, source, session_id, model, provider) DO UPDATE SET
+                                first_ts_ms = excluded.first_ts_ms,
+                                last_ts_ms = excluded.last_ts_ms,
+                                event_count = excluded.event_count,
+                                raw_input = excluded.raw_input,
+                                uncached_input = excluded.uncached_input,
+                                cache_read = excluded.cache_read,
+                                cache_write = excluded.cache_write,
+                                output = excluded.output,
+                                reasoning = excluded.reasoning,
+                                cost_usd = excluded.cost_usd",
+                            params![
+                                item.machine_id,
+                                u.source,
+                                u.session_id,
+                                u.model,
+                                u.provider,
+                                u.first_ts_ms,
+                                u.last_ts_ms,
+                                u.event_count,
+                                u.raw_input,
+                                u.uncached_input,
+                                u.cache_read,
+                                u.cache_write,
+                                u.output,
+                                u.reasoning,
+                                u.cost_usd,
+                            ],
+                        )
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    }
+                    if let Some(mem) = &meta.memory_snapshot {
+                        tx.execute(
+                            "INSERT INTO artifacts(machine_id, kind, sha256, updated_ms, json)
+                             VALUES(?1, 'memory', ?2, ?3, ?4)
+                             ON CONFLICT(machine_id, kind) DO UPDATE SET
+                                sha256 = excluded.sha256,
+                                updated_ms = excluded.updated_ms,
+                                json = excluded.json",
+                            params![item.machine_id, mem.sha256, mem.updated_ms, mem.json],
+                        )
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    }
+                    if let Some(dream) = &meta.dream_snapshot {
+                        tx.execute(
+                            "INSERT INTO artifacts(machine_id, kind, sha256, updated_ms, json)
+                             VALUES(?1, 'dream', ?2, ?3, ?4)
+                             ON CONFLICT(machine_id, kind) DO UPDATE SET
+                                sha256 = excluded.sha256,
+                                updated_ms = excluded.updated_ms,
+                                json = excluded.json",
+                            params![item.machine_id, dream.sha256, dream.updated_ms, dream.json],
+                        )
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    }
+                }
+
+                if let Some(vs) = &item.vector_shard {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO vector_shards
+                         (shard_sha, model, dimensions, r2_key, vector_count, created_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            vs.shard_sha,
+                            vs.model,
+                            vs.dimensions as i64,
+                            vs.r2_key,
+                            vs.vector_count as i64,
+                            if vs.created_ms > 0 {
+                                vs.created_ms
+                            } else {
+                                now
+                            },
+                        ],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                }
+
+                for entry in &item.log_entries {
+                    tx.execute(
+                        "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_zst, created_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+                        params![
+                            entry.machine_id,
+                            entry.source,
+                            entry.session_id,
+                            entry.cwd,
+                            i64::from(entry.incremental),
+                            entry.records_zst,
+                            now
+                        ],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                }
+
+                if let Some(ref oid) = item.op_id {
+                    let resp_obj = HubPushResponse {
+                        machine_id: item.machine_id.clone(),
+                        incarnation: Some(item.incarnation.clone()),
+                        revision: item.revision,
+                        sessions_total: item.sessions.len(),
+                        sessions_indexed: item.indexed_sessions,
+                        records_indexed: item.indexed_records,
+                        sessions_unchanged: item.unchanged,
+                    };
+                    let resp_json = serde_json::to_string(&resp_obj)
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO applied_ops(op_id, machine_id, response_json, created_ms)
+                         VALUES(?1, ?2, ?3, ?4)",
+                        params![oid, item.machine_id, resp_json, now],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                }
+            }
+            tx.commit().map_err(|e| ApiError::internal(e.into()))?;
+            Ok(())
+        })();
+
+        // 4. Drive Tantivy & Analytics projections from the committed SQLite journal!
+        let proj_res = match db_commit_res {
+            Ok(()) => self.catch_up_projections_locked(),
+            Err(err) => Err(err),
+        };
+
+        let mut needs_post_commit_maintenance = false;
+        for item in prepared {
+            match &proj_res {
+                Err(err) => {
+                    for reply in item.replies {
+                        let _ = reply.send(Err(ApiError {
+                            status: err.status,
+                            message: err.message.clone(),
+                        }));
+                    }
+                    continue;
+                }
+                Ok(published) => {
+                    if *published {
+                        needs_post_commit_maintenance = true;
+                    }
+                }
+            }
+            if let Some(meta) = &item.metadata
+                && !meta.session_meta.is_empty()
+            {
+                let _ = merge_session_meta(&self.hub_paths, &meta.session_meta);
+            }
+            if let Some(mirror) = &self.mirror {
+                let mirror_manifest = super::manifest::MachineManifest {
+                    format: super::manifest::MANIFEST_FORMAT,
+                    encoding: super::manifest::ENCODING_ZSTD.to_string(),
+                    machine_id: item.machine_id.clone(),
+                    label: item.label.clone(),
+                    group: item.group.clone(),
+                    ephemeral: item.ephemeral,
+                    updated_ms: now,
+                    sessions: item.sessions.clone(),
+                };
+                if let Ok(json) = serde_json::to_vec(&mirror_manifest) {
+                    let _ = mirror.put(&super::manifest::manifest_key(&item.machine_id), json);
+                }
+            }
+            let resp = HubPushResponse {
+                machine_id: item.machine_id,
+                incarnation: Some(item.incarnation),
+                revision: item.revision,
+                sessions_total: item.sessions.len(),
+                sessions_indexed: item.indexed_sessions,
+                records_indexed: item.indexed_records,
+                sessions_unchanged: item.unchanged,
+            };
+            for reply in item.replies {
+                let _ = reply.send(Ok(resp.clone()));
+            }
+        }
+
+        // Reclaim any superseded blobs/chunks that are neither live, reserved, nor younger than
+        // ORPHAN_UPLOAD_GRACE_MS (aborting fail-closed if session metadata cannot be parsed!).
+        if !superseded_shas.is_empty() {
+            let check_now = super::now_ms();
+            let live_and_reserved: Option<(HashSet<String>, HashSet<String>)> = {
+                let conn = self.db.lock().expect("hub db");
+                Self::collect_live_shas(&conn).ok().and_then(|live| {
+                    Self::collect_reserved_shas(&conn, check_now)
+                        .ok()
+                        .map(|r| (live, r))
+                })
+            };
+            if let Some((still_live, reserved)) = live_and_reserved {
+                for sha in superseded_shas {
+                    if !still_live.contains(&sha)
+                        && !reserved.contains(&sha)
+                        && let Ok(path) = self.blob_path(&sha)
+                        && let Ok(meta) = fs::metadata(&path)
+                        && let Ok(modified) = meta.modified()
+                        && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+                        && check_now.saturating_sub(dur.as_millis() as i64)
+                            >= ORPHAN_UPLOAD_GRACE_MS
+                    {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+        }
+
+        // Non-blocking tiered compaction AFTER HTTP replies are sent.
+        if needs_post_commit_maintenance
+            && let Ok(live) = SearchIndex::open_existing(&self.index_dir)
+            && live.needs_compaction().unwrap_or(false)
+            && let Ok(compact) = SearchIndex::open_or_create_for_continuous_ingest(&self.index_dir)
+            && compact
+                .compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)
+                .unwrap_or(0)
+                > 0
+        {
+            let _ = compact.publish_generation();
+        }
+    }
 }
 
 impl Hub {
@@ -545,12 +1614,8 @@ impl Hub {
         let vectors_dir = dir.join("vectors");
         fs::create_dir_all(&vectors_dir)?;
         let conn = open_hub_db(paths)?;
-        // Ensure unified index & analytics store exist on startup so readers/RPCs succeed immediately.
         let _ = SearchIndex::open_or_create(&hub_paths.index)?;
-        let analytics = AnalyticsStore::open(analytics_path(&hub_paths.state))?;
-        analytics.mark_complete()?;
 
-        let (push_tx, push_rx) = std::sync::mpsc::sync_channel::<PushJob>(256);
         let inner = Arc::new(HubInner {
             index_dir: hub_paths.index.clone(),
             hub_paths,
@@ -558,16 +1623,21 @@ impl Hub {
             vectors_dir,
             db: Mutex::new(conn),
             write_lock: Mutex::new(()),
-            push_tx,
             auth_enabled,
             mirror,
         });
 
-        // Dedicated batched commit worker: coalesces concurrent sandbox pushes into ONE
-        // Tantivy commit + generation publish + AnalyticsWriter flush instead of N serial commits.
-        let worker_hub = Self {
-            inner: Arc::clone(&inner),
-        };
+        // Recover any committed SQLite journal entries that crashed before Tantivy/Analytics
+        // finished publishing!
+        {
+            let _guard = inner.write_lock.lock().expect("hub write lock");
+            inner
+                .catch_up_projections_locked()
+                .map_err(|e| anyhow!("hub startup projection recovery failed: {}", e.message))?;
+        }
+
+        let (push_tx, push_rx) = std::sync::mpsc::sync_channel::<PushJob>(256);
+        let worker_inner = Arc::clone(&inner);
         std::thread::Builder::new()
             .name("memex-hub-writer".to_string())
             .spawn(move || {
@@ -579,12 +1649,30 @@ impl Hub {
                             Err(_) => break,
                         }
                     }
-                    worker_hub.process_push_batch(batch);
+                    worker_inner.process_push_batch(batch);
                 }
             })
             .context("spawn hub commit worker")?;
 
-        Ok(Self { inner })
+        Ok(Self { inner, push_tx })
+    }
+
+    fn acquire_serve_lock(&self) -> Result<fs::File> {
+        let lock_path = self.inner.hub_paths.root.join("serve.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("open {}", lock_path.display()))?;
+        file.try_lock().with_context(|| {
+            format!(
+                "another `memex sync serve` instance is already holding {}",
+                lock_path.display()
+            )
+        })?;
+        Ok(file)
     }
 
     /// Ensure at least one active token exists when auth is enabled, returning a newly
@@ -663,7 +1751,11 @@ impl Hub {
             tmp.as_file()
                 .sync_all()
                 .map_err(|e| ApiError::internal(e.into()))?;
-            let _ = tmp.persist_noclobber(&path);
+            if let Err(err) = tmp.persist_noclobber(&path)
+                && err.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(ApiError::internal(err.error.into()));
+            }
         }
         Ok(())
     }
@@ -674,9 +1766,23 @@ impl Hub {
             .map_err(ApiError::bad_request)?;
         match fs::read(&path) {
             Ok(bytes) => Ok(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(ApiError::not_found(
-                format!("vector shard {sha256} not found"),
-            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Legacy Hub layout fallback (`<hub_dir>/r2/vectors/<sha>.zst`) for existing hubs.
+                let legacy = self
+                    .inner
+                    .hub_paths
+                    .root
+                    .join("r2")
+                    .join("vectors")
+                    .join(format!("{sha256}.zst"));
+                match fs::read(&legacy) {
+                    Ok(bytes) => Ok(bytes),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ApiError::not_found(
+                        format!("vector shard {sha256} not found"),
+                    )),
+                    Err(e) => Err(ApiError::internal(e.into())),
+                }
+            }
             Err(error) => Err(ApiError::internal(error.into())),
         }
     }
@@ -709,7 +1815,22 @@ impl Hub {
     }
 
     fn register_vector_shard(&self, shard: &VectorShardRef) -> Result<(), ApiError> {
-        validate_sha256(&shard.shard_sha).map_err(ApiError::bad_request)?;
+        let path = self
+            .vector_shard_path(&shard.shard_sha)
+            .map_err(ApiError::bad_request)?;
+        let legacy = self
+            .inner
+            .hub_paths
+            .root
+            .join("r2")
+            .join("vectors")
+            .join(format!("{}.zst", shard.shard_sha));
+        if !path.is_file() && !legacy.is_file() {
+            return Err(ApiError::conflict(format!(
+                "vector shard {} is not uploaded; PUT /v1/vectors/shards/{} first",
+                shard.shard_sha, shard.shard_sha
+            )));
+        }
         let conn = self.inner.db.lock().expect("hub db");
         conn.execute(
             "INSERT OR REPLACE INTO vector_shards
@@ -732,23 +1853,82 @@ impl Hub {
         Ok(())
     }
 
-    fn next_doc_id(&self, conn: &Connection, count: u64) -> Result<u64> {
-        let current: u64 = conn
+    fn push_state(
+        &self,
+        machine_id: &str,
+        op_id: Option<&str>,
+    ) -> Result<PushStateResponse, ApiError> {
+        crate::machine_identity::validate_machine_id(machine_id).map_err(ApiError::bad_request)?;
+        let conn = self.inner.db.lock().expect("hub db");
+        let server_epoch: Option<String> = conn
             .query_row(
-                "SELECT value FROM hub_meta WHERE key = 'next_doc_id'",
+                "SELECT value FROM hub_meta WHERE key = 'server_epoch'",
                 [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| ApiError::internal(e.into()))?;
+        let machine: Option<(String, u64)> = conn
+            .query_row(
+                "SELECT incarnation, revision FROM machines WHERE machine_id = ?1",
+                params![machine_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| ApiError::internal(e.into()))?;
+        let op_applied = if let Some(oid) = op_id.map(str::trim).filter(|s| !s.is_empty()) {
+            conn.query_row(
+                "SELECT response_json FROM applied_ops WHERE op_id = ?1",
+                params![oid],
                 |row| row.get::<_, String>(0),
             )
-            .optional()?
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1);
-        let next = current.saturating_add(count);
-        conn.execute(
-            "INSERT INTO hub_meta (key, value) VALUES ('next_doc_id', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![next.to_string()],
-        )?;
-        Ok(current)
+            .optional()
+            .map_err(|e| ApiError::internal(e.into()))?
+            .and_then(|json| serde_json::from_str::<HubPushResponse>(&json).ok())
+        } else {
+            None
+        };
+        Ok(PushStateResponse {
+            server_epoch,
+            exists: machine.is_some(),
+            incarnation: machine.as_ref().map(|(inc, _)| inc.clone()),
+            revision: machine.map(|(_, rev)| rev).unwrap_or(0),
+            op_applied,
+        })
+    }
+
+    fn reserve_blobs(&self, shas: &[String]) -> Result<(), ApiError> {
+        if shas.is_empty() {
+            return Ok(());
+        }
+        let now = super::now_ms();
+        let expires = now.saturating_add(ORPHAN_UPLOAD_GRACE_MS);
+        let mut conn = self.inner.db.lock().expect("hub db");
+        let tx = conn
+            .transaction()
+            .map_err(|e| ApiError::internal(e.into()))?;
+        tx.execute(
+            "DELETE FROM blob_reservations WHERE expires_ms <= ?1",
+            params![now],
+        )
+        .map_err(|e| ApiError::internal(e.into()))?;
+        for sha in shas {
+            if validate_sha256(sha).is_ok() {
+                tx.execute(
+                    "INSERT INTO blob_reservations (sha256, expires_ms) VALUES (?1, ?2)
+                     ON CONFLICT(sha256) DO UPDATE SET expires_ms = MAX(blob_reservations.expires_ms, excluded.expires_ms)",
+                    params![sha, expires],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            }
+        }
+        tx.commit().map_err(|e| ApiError::internal(e.into()))?;
+        Ok(())
     }
 
     fn auth(&self, headers: &HeaderMap) -> Result<Option<TokenRecord>, ApiError> {
@@ -768,6 +1948,12 @@ impl Hub {
     }
 
     fn check_blobs(&self, sha256s: &[String]) -> Result<Vec<String>, ApiError> {
+        for sha in sha256s {
+            validate_sha256(sha).map_err(ApiError::bad_request)?;
+        }
+        // Reserve checked SHAs BEFORE checking disk so GC cannot sweep a reused blob between
+        // check_blobs and commit!
+        self.reserve_blobs(sha256s)?;
         let mut missing = Vec::new();
         for sha in sha256s {
             let path = self.blob_path(sha).map_err(ApiError::bad_request)?;
@@ -789,6 +1975,7 @@ impl Hub {
                 "blob sha256 mismatch: URL says {sha256}, content hashed to {actual}"
             )));
         }
+        self.reserve_blobs(&[sha256.to_string()])?;
         if !path.is_file() {
             let parent = path.parent().expect("blob parent");
             fs::create_dir_all(parent).map_err(|e| ApiError::internal(e.into()))?;
@@ -799,7 +1986,11 @@ impl Hub {
             tmp.as_file()
                 .sync_all()
                 .map_err(|e| ApiError::internal(e.into()))?;
-            let _ = tmp.persist_noclobber(&path);
+            if let Err(err) = tmp.persist_noclobber(&path)
+                && err.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(ApiError::internal(err.error.into()));
+            }
         }
         if let Some(mirror) = &self.inner.mirror {
             let key = format!("hub-blobs/{sha256}.zst");
@@ -823,705 +2014,11 @@ impl Hub {
         crate::machine_identity::validate_machine_id(&req.machine_id)
             .map_err(ApiError::bad_request)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.inner
-            .push_tx
+        self.push_tx
             .send(PushJob { req, reply: tx })
             .map_err(|_| ApiError::internal(anyhow!("hub commit worker stopped")))?;
         rx.await
             .map_err(|_| ApiError::internal(anyhow!("hub commit worker dropped reply")))?
-    }
-
-    /// Process a coalesced batch of concurrent pushes in ONE Tantivy commit + generation publish
-    /// + AnalyticsWriter flush so burst sandbox exits do not serialize N separate commits.
-    fn process_push_batch(&self, batch: Vec<PushJob>) {
-        let _write_guard = self.inner.write_lock.lock().expect("hub write lock");
-
-        struct IndexItem {
-            source: String,
-            session_id: String,
-            cwd: Option<String>,
-            incremental: bool,
-            records: Vec<Record>,
-        }
-
-        struct SessionDbWrite {
-            session: ArchivedSession,
-            raw_bytes: u64,
-            files_json: String,
-            new_fp: Option<String>,
-        }
-        struct PreparedPush {
-            op_id: Option<String>,
-            machine_id: String,
-            label: String,
-            group: Option<String>,
-            ephemeral: bool,
-            sessions: Vec<ArchivedSession>,
-            session_writes: Vec<SessionDbWrite>,
-            metadata: Option<MetadataSyncPayload>,
-            vector_shard: Option<VectorShardRef>,
-            to_index: Vec<IndexItem>,
-            unchanged: usize,
-            replies: Vec<tokio::sync::oneshot::Sender<Result<HubPushResponse, ApiError>>>,
-        }
-
-        let now = super::now_ms();
-        let mut prepared: Vec<PreparedPush> = Vec::with_capacity(batch.len());
-        let mut batch_op_ids: HashMap<String, usize> = HashMap::new();
-        let mut superseded_shas: HashSet<String> = HashSet::new();
-
-        for job in batch {
-            let HubPushRequest {
-                op_id,
-                machine_id,
-                label,
-                group,
-                ephemeral,
-                sessions,
-                session_records,
-                metadata,
-                vector_shard,
-            } = job.req;
-
-            // Idempotent op_id check: deduplicate both against committed `applied_ops` AND
-            // against earlier jobs with the same `op_id` in this coalesced batch!
-            let normalized_op_id = op_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            if let Some(ref oid) = normalized_op_id {
-                if let Some(&existing_idx) = batch_op_ids.get(oid) {
-                    prepared[existing_idx].replies.push(job.reply);
-                    continue;
-                }
-                let cached: Option<String> = {
-                    let conn = self.inner.db.lock().expect("hub db");
-                    conn.query_row(
-                        "SELECT response_json FROM applied_ops WHERE op_id = ?1",
-                        params![oid],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .unwrap_or(None)
-                };
-                if let Some(json) = cached
-                    && let Ok(resp) = serde_json::from_str::<HubPushResponse>(&json)
-                {
-                    let _ = job.reply.send(Ok(resp));
-                    continue;
-                }
-            }
-
-            let mut records_by_session: HashMap<(String, String), HubSessionRecords> =
-                session_records
-                    .into_iter()
-                    .map(|b| ((b.source.clone(), b.session_id.clone()), b))
-                    .collect();
-            let mut to_index = Vec::new();
-            let mut unchanged = 0usize;
-            let mut session_writes = Vec::new();
-
-            // Read existing fingerprints ONLY — do NOT commit to SQLite until Tantivy + Analytics succeed!
-            let plan_res: Result<(), ApiError> = (|| {
-                let conn = self.inner.db.lock().expect("hub db");
-                struct ExistingSessionRow {
-                    record_fingerprint: Option<String>,
-                    files_json: String,
-                    last_at: i64,
-                    message_count: i64,
-                    title: Option<String>,
-                    project: Option<String>,
-                }
-                for session in &sessions {
-                    let existing_row: Option<ExistingSessionRow> = conn
-                        .query_row(
-                            "SELECT record_fingerprint, files_json, last_at, message_count, title, project FROM sessions
-                             WHERE machine_id = ?1 AND source = ?2 AND session_id = ?3",
-                            params![machine_id, session.source, session.session_id],
-                            |row| {
-                                Ok(ExistingSessionRow {
-                                    record_fingerprint: row.get(0)?,
-                                    files_json: row.get(1)?,
-                                    last_at: row.get(2)?,
-                                    message_count: row.get(3)?,
-                                    title: row.get(4)?,
-                                    project: row.get(5)?,
-                                })
-                            },
-                        )
-                        .optional()
-                        .map_err(|e| ApiError::internal(e.into()))?;
-
-                    let existing_fp = existing_row
-                        .as_ref()
-                        .and_then(|r| r.record_fingerprint.clone());
-                    let raw_bytes: u64 = session.files.iter().map(|f| f.raw_size).sum();
-                    let files_json = serde_json::to_string(&session.files)
-                        .map_err(|e| ApiError::internal(e.into()))?;
-
-                    if let Some(old) = &existing_row
-                        && old.files_json != files_json
-                        && let Ok(old_files) =
-                            serde_json::from_str::<Vec<ArchivedFile>>(&old.files_json)
-                    {
-                        let new_shas: HashSet<&str> = session
-                            .files
-                            .iter()
-                            .flat_map(ArchivedFile::referenced_shas)
-                            .collect();
-                        for old_file in &old_files {
-                            for old_sha in old_file.referenced_shas() {
-                                if !new_shas.contains(old_sha) {
-                                    superseded_shas.insert(old_sha.to_string());
-                                }
-                            }
-                        }
-                    }
-
-                    let key = (session.source.clone(), session.session_id.clone());
-                    let new_fp = if let Some(rec_batch) = records_by_session.remove(&key) {
-                        if existing_fp.as_deref() == Some(rec_batch.fingerprint.as_str()) {
-                            unchanged += 1;
-                            existing_fp
-                        } else {
-                            let fp = rec_batch.fingerprint.clone();
-                            let incremental = rec_batch.incremental && existing_fp.is_some();
-                            to_index.push(IndexItem {
-                                source: session.source.clone(),
-                                session_id: session.session_id.clone(),
-                                cwd: session.cwd.clone(),
-                                incremental,
-                                records: rec_batch.records,
-                            });
-                            Some(fp)
-                        }
-                    } else {
-                        unchanged += 1;
-                        existing_fp
-                    };
-
-                    if let Some(old) = &existing_row
-                        && old.record_fingerprint == new_fp
-                        && old.files_json == files_json
-                        && old.last_at == session.last_at as i64
-                        && old.message_count == session.message_count as i64
-                        && old.title == session.title
-                        && old.project == session.project
-                    {
-                        continue;
-                    }
-
-                    session_writes.push(SessionDbWrite {
-                        session: session.clone(),
-                        raw_bytes,
-                        files_json,
-                        new_fp,
-                    });
-                }
-                Ok(())
-            })();
-
-            match plan_res {
-                Ok(()) => {
-                    if let Some(ref oid) = normalized_op_id {
-                        batch_op_ids.insert(oid.clone(), prepared.len());
-                    }
-                    prepared.push(PreparedPush {
-                        op_id: normalized_op_id,
-                        machine_id,
-                        label,
-                        group,
-                        ephemeral,
-                        sessions,
-                        session_writes,
-                        metadata,
-                        vector_shard,
-                        to_index,
-                        unchanged,
-                        replies: vec![job.reply],
-                    });
-                }
-                Err(err) => {
-                    let _ = job.reply.send(Err(err));
-                }
-            }
-        }
-
-        let total_records: u64 = prepared
-            .iter()
-            .flat_map(|p| p.to_index.iter())
-            .map(|item| item.records.len() as u64)
-            .sum();
-
-        let mut indexed_counts: Vec<usize> = vec![0; prepared.len()];
-        let mut indexed_sessions_counts: Vec<usize> = vec![0; prepared.len()];
-        struct PendingLogEntry {
-            machine_id: String,
-            source: String,
-            session_id: String,
-            cwd: Option<String>,
-            incremental: bool,
-            records_zst: Vec<u8>,
-        }
-        let mut log_entries: Vec<PendingLogEntry> = Vec::new();
-        // Stage Tantivy `writer.commit()` BEFORE the SQLite transaction, but defer
-        // `index.publish_generation()` and `analytics.flush()` until AFTER SQLite commits so a
-        // SQLite failure never exposes uncommitted search/analytics state to readers!
-        let mut staged_publish: Option<(SearchIndex, AnalyticsWriter)> = None;
-        let index_res: Result<(), ApiError> = if total_records > 0 {
-            (|| {
-                let mut next_doc_id = {
-                    let conn = self.inner.db.lock().expect("hub db");
-                    self.next_doc_id(&conn, total_records)
-                        .map_err(ApiError::internal)?
-                };
-                let index =
-                    SearchIndex::open_or_create_for_continuous_ingest(&self.inner.index_dir)
-                        .map_err(ApiError::internal)?;
-                let mut writer = index.writer().map_err(ApiError::internal)?;
-                let mut analytics =
-                    AnalyticsWriter::open(analytics_path(&self.inner.hub_paths.state))
-                        .map_err(ApiError::internal)?;
-
-                for (p_idx, item) in prepared.iter_mut().enumerate() {
-                    for IndexItem {
-                        source: source_label,
-                        session_id,
-                        cwd,
-                        incremental,
-                        records,
-                    } in item.to_index.drain(..)
-                    {
-                        let Some(source_kind) = SourceKind::from_label(&source_label) else {
-                            continue;
-                        };
-                        let existing_paths: HashSet<String> = records
-                            .iter()
-                            .map(|r| encode_hub_path(&item.machine_id, &r.source_path))
-                            .collect();
-                        for path in &existing_paths {
-                            if !incremental {
-                                let scope = crate::state::SessionScope {
-                                    session_id: session_id.clone(),
-                                    source_path: path.clone(),
-                                };
-                                index
-                                    .delete_by_source_scope(&mut writer, &scope)
-                                    .map_err(ApiError::internal)?;
-                                analytics
-                                    .delete_session_for_source(source_kind, &scope)
-                                    .map_err(ApiError::internal)?;
-                            }
-                            if let Some(cwd_str) = &cwd {
-                                analytics.set_session_cwd(source_kind, path, &session_id, cwd_str);
-                            }
-                        }
-
-                        let mut seen_ids = HashSet::with_capacity(records.len());
-                        let mut deduped_for_log = Vec::with_capacity(records.len());
-                        for mut record in records {
-                            let cid = crate::retrieval::canonical_record_id(&record);
-                            if !seen_ids.insert(cid) {
-                                continue;
-                            }
-                            deduped_for_log.push(record.clone());
-                            record.doc_id = next_doc_id;
-                            next_doc_id += 1;
-                            record.source_path =
-                                encode_hub_path(&item.machine_id, &record.source_path);
-                            analytics.record(&record).map_err(ApiError::internal)?;
-                            index
-                                .add_record_owned(&mut writer, record)
-                                .map_err(ApiError::internal)?;
-                            indexed_counts[p_idx] += 1;
-                        }
-                        if !deduped_for_log.is_empty() {
-                            indexed_sessions_counts[p_idx] += 1;
-                            let raw_json = serde_json::to_vec(&deduped_for_log)
-                                .map_err(|e| ApiError::internal(e.into()))?;
-                            let zst = zstd::encode_all(raw_json.as_slice(), 3)
-                                .map_err(|e| ApiError::internal(e.into()))?;
-                            log_entries.push(PendingLogEntry {
-                                machine_id: item.machine_id.clone(),
-                                source: source_label,
-                                session_id,
-                                cwd,
-                                incremental,
-                                records_zst: zst,
-                            });
-                        }
-                    }
-                }
-                writer.commit().map_err(|e| ApiError::internal(e.into()))?;
-                staged_publish = Some((index, analytics));
-                Ok(())
-            })()
-        } else {
-            Ok(())
-        };
-
-        // Atomically commit catalog, fingerprints, metadata, record_log, and applied_ops in ONE
-        // SQLite transaction ONLY AFTER Tantivy + Analytics succeeded!
-        let db_commit_res: Result<(), ApiError> = if index_res.is_ok() && !prepared.is_empty() {
-            (|| {
-                let mut conn = self.inner.db.lock().expect("hub db");
-                let tx = conn
-                    .transaction()
-                    .map_err(|e| ApiError::internal(e.into()))?;
-                for (p_idx, item) in prepared.iter().enumerate() {
-                    tx.execute(
-                        "INSERT INTO machines (machine_id, label, group_name, ephemeral, updated_ms)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT(machine_id) DO UPDATE SET
-                           label = excluded.label,
-                           group_name = excluded.group_name,
-                           ephemeral = excluded.ephemeral,
-                           updated_ms = excluded.updated_ms",
-                        params![
-                            item.machine_id,
-                            item.label,
-                            item.group,
-                            i64::from(item.ephemeral),
-                            now
-                        ],
-                    )
-                    .map_err(|e| ApiError::internal(e.into()))?;
-
-                    for sw in &item.session_writes {
-                        tx.execute(
-                            "INSERT INTO sessions (
-                                machine_id, source, session_id, title, project, cwd,
-                                conversation_kind, parent_session_id, started_at, last_at,
-                                message_count, raw_bytes, files_json, record_fingerprint
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                             ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
-                                title = excluded.title,
-                                project = excluded.project,
-                                cwd = excluded.cwd,
-                                conversation_kind = excluded.conversation_kind,
-                                parent_session_id = excluded.parent_session_id,
-                                started_at = excluded.started_at,
-                                last_at = excluded.last_at,
-                                message_count = excluded.message_count,
-                                raw_bytes = excluded.raw_bytes,
-                                files_json = excluded.files_json,
-                                record_fingerprint = excluded.record_fingerprint",
-                            params![
-                                item.machine_id,
-                                sw.session.source,
-                                sw.session.session_id,
-                                sw.session.title,
-                                sw.session.project,
-                                sw.session.cwd,
-                                sw.session.conversation_kind,
-                                sw.session.parent_session_id,
-                                sw.session.started_at as i64,
-                                sw.session.last_at as i64,
-                                sw.session.message_count as i64,
-                                sw.raw_bytes as i64,
-                                sw.files_json,
-                                sw.new_fp,
-                            ],
-                        )
-                        .map_err(|e| ApiError::internal(e.into()))?;
-                    }
-
-                    if let Some(meta) = &item.metadata {
-                        for p in &meta.session_meta.projects {
-                            tx.execute(
-                                "INSERT INTO session_projects(source, session_id, project, updated_at, deleted)
-                                 VALUES(?1, ?2, ?3, ?4, ?5)
-                                 ON CONFLICT(source, session_id) DO UPDATE SET
-                                    project = excluded.project,
-                                    updated_at = excluded.updated_at,
-                                    deleted = excluded.deleted
-                                 WHERE excluded.updated_at > session_projects.updated_at
-                                    OR (excluded.updated_at = session_projects.updated_at
-                                        AND (excluded.deleted > session_projects.deleted
-                                             OR (excluded.deleted = session_projects.deleted
-                                                 AND excluded.project > session_projects.project)))",
-                                params![
-                                    p.source,
-                                    p.session_id,
-                                    p.project,
-                                    p.updated_at,
-                                    i64::from(p.deleted)
-                                ],
-                            )
-                            .map_err(|e| ApiError::internal(e.into()))?;
-                        }
-                        for t in &meta.session_meta.tags {
-                            tx.execute(
-                                "INSERT INTO session_tags(source, session_id, tag, created_at, deleted)
-                                 VALUES(?1, ?2, ?3, ?4, ?5)
-                                 ON CONFLICT(source, session_id, tag) DO UPDATE SET
-                                    created_at = excluded.created_at,
-                                    deleted = excluded.deleted
-                                 WHERE excluded.created_at > session_tags.created_at
-                                    OR (excluded.created_at = session_tags.created_at
-                                        AND excluded.deleted > session_tags.deleted)",
-                                params![
-                                    t.source,
-                                    t.session_id,
-                                    t.tag,
-                                    t.created_at,
-                                    i64::from(t.deleted)
-                                ],
-                            )
-                            .map_err(|e| ApiError::internal(e.into()))?;
-                        }
-                        for u in &meta.usage_rollups {
-                            tx.execute(
-                                "INSERT INTO usage_rollups(
-                                    machine_id, source, session_id, model, provider,
-                                    first_ts_ms, last_ts_ms, event_count,
-                                    raw_input, uncached_input, cache_read, cache_write,
-                                    output, reasoning, cost_usd
-                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-                                 ON CONFLICT(machine_id, source, session_id, model, provider) DO UPDATE SET
-                                    first_ts_ms = excluded.first_ts_ms,
-                                    last_ts_ms = excluded.last_ts_ms,
-                                    event_count = excluded.event_count,
-                                    raw_input = excluded.raw_input,
-                                    uncached_input = excluded.uncached_input,
-                                    cache_read = excluded.cache_read,
-                                    cache_write = excluded.cache_write,
-                                    output = excluded.output,
-                                    reasoning = excluded.reasoning,
-                                    cost_usd = excluded.cost_usd",
-                                params![
-                                    item.machine_id,
-                                    u.source,
-                                    u.session_id,
-                                    u.model,
-                                    u.provider,
-                                    u.first_ts_ms,
-                                    u.last_ts_ms,
-                                    u.event_count,
-                                    u.raw_input,
-                                    u.uncached_input,
-                                    u.cache_read,
-                                    u.cache_write,
-                                    u.output,
-                                    u.reasoning,
-                                    u.cost_usd,
-                                ],
-                            )
-                            .map_err(|e| ApiError::internal(e.into()))?;
-                        }
-                        if let Some(mem) = &meta.memory_snapshot {
-                            tx.execute(
-                                "INSERT INTO artifacts(machine_id, kind, sha256, updated_ms, json)
-                                 VALUES(?1, 'memory', ?2, ?3, ?4)
-                                 ON CONFLICT(machine_id, kind) DO UPDATE SET
-                                    sha256 = excluded.sha256,
-                                    updated_ms = excluded.updated_ms,
-                                    json = excluded.json",
-                                params![item.machine_id, mem.sha256, mem.updated_ms, mem.json],
-                            )
-                            .map_err(|e| ApiError::internal(e.into()))?;
-                        }
-                        if let Some(dream) = &meta.dream_snapshot {
-                            tx.execute(
-                                "INSERT INTO artifacts(machine_id, kind, sha256, updated_ms, json)
-                                 VALUES(?1, 'dream', ?2, ?3, ?4)
-                                 ON CONFLICT(machine_id, kind) DO UPDATE SET
-                                    sha256 = excluded.sha256,
-                                    updated_ms = excluded.updated_ms,
-                                    json = excluded.json",
-                                params![
-                                    item.machine_id,
-                                    dream.sha256,
-                                    dream.updated_ms,
-                                    dream.json
-                                ],
-                            )
-                            .map_err(|e| ApiError::internal(e.into()))?;
-                        }
-                    }
-
-                    if let Some(vs) = &item.vector_shard {
-                        tx.execute(
-                            "INSERT OR REPLACE INTO vector_shards
-                             (shard_sha, model, dimensions, r2_key, vector_count, created_ms)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            params![
-                                vs.shard_sha,
-                                vs.model,
-                                vs.dimensions as i64,
-                                vs.r2_key,
-                                vs.vector_count as i64,
-                                if vs.created_ms > 0 {
-                                    vs.created_ms
-                                } else {
-                                    now
-                                },
-                            ],
-                        )
-                        .map_err(|e| ApiError::internal(e.into()))?;
-                    }
-
-                    if let Some(ref oid) = item.op_id {
-                        let resp_obj = HubPushResponse {
-                            machine_id: item.machine_id.clone(),
-                            sessions_total: item.sessions.len(),
-                            sessions_indexed: indexed_sessions_counts[p_idx],
-                            records_indexed: indexed_counts[p_idx],
-                            sessions_unchanged: item.unchanged,
-                        };
-                        let resp_json = serde_json::to_string(&resp_obj)
-                            .map_err(|e| ApiError::internal(e.into()))?;
-                        tx.execute(
-                            "INSERT OR REPLACE INTO applied_ops(op_id, response_json, created_ms)
-                             VALUES(?1, ?2, ?3)",
-                            params![oid, resp_json, now],
-                        )
-                        .map_err(|e| ApiError::internal(e.into()))?;
-                    }
-                }
-                for entry in log_entries {
-                    tx.execute(
-                        "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_zst, created_ms)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
-                        params![
-                            entry.machine_id,
-                            entry.source,
-                            entry.session_id,
-                            entry.cwd,
-                            i64::from(entry.incremental),
-                            entry.records_zst,
-                            now
-                        ],
-                    )
-                    .map_err(|e| ApiError::internal(e.into()))?;
-                }
-                tx.commit().map_err(|e| ApiError::internal(e.into()))?;
-                Ok(())
-            })()
-        } else {
-            Ok(())
-        };
-
-        let publish_res: Result<(), ApiError> = if index_res.is_ok() && db_commit_res.is_ok() {
-            if let Some((index, mut analytics)) = staged_publish.take() {
-                (|| {
-                    index.publish_generation().map_err(ApiError::internal)?;
-                    analytics.flush().map_err(ApiError::internal)?;
-                    let store = AnalyticsStore::open(analytics_path(&self.inner.hub_paths.state))
-                        .map_err(ApiError::internal)?;
-                    store.mark_complete().map_err(ApiError::internal)?;
-                    Ok(())
-                })()
-            } else {
-                Ok(())
-            }
-        } else {
-            Ok(())
-        };
-
-        let final_res = index_res.and(db_commit_res).and(publish_res);
-
-        // Reply to all waiting push clients BEFORE running blob reclamation or tiered segment
-        // compaction so sandbox HTTP pushes never block on background maintenance!
-        let mut needs_post_commit_maintenance = false;
-        for (p_idx, item) in prepared.into_iter().enumerate() {
-            if let Err(err) = &final_res {
-                for reply in item.replies {
-                    let _ = reply.send(Err(ApiError {
-                        status: err.status,
-                        message: err.message.clone(),
-                    }));
-                }
-                continue;
-            }
-            if let Some(meta) = &item.metadata
-                && !meta.session_meta.is_empty()
-            {
-                let _ = merge_session_meta(&self.inner.hub_paths, &meta.session_meta);
-            }
-            if indexed_counts[p_idx] > 0 {
-                needs_post_commit_maintenance = true;
-            }
-            if let Some(mirror) = &self.inner.mirror {
-                let mirror_manifest = super::manifest::MachineManifest {
-                    format: super::manifest::MANIFEST_FORMAT,
-                    encoding: super::manifest::ENCODING_ZSTD.to_string(),
-                    machine_id: item.machine_id.clone(),
-                    label: item.label.clone(),
-                    group: item.group.clone(),
-                    ephemeral: item.ephemeral,
-                    updated_ms: now,
-                    sessions: item.sessions.clone(),
-                };
-                if let Ok(json) = serde_json::to_vec(&mirror_manifest) {
-                    let _ = mirror.put(&super::manifest::manifest_key(&item.machine_id), json);
-                }
-            }
-            let resp = HubPushResponse {
-                machine_id: item.machine_id,
-                sessions_total: item.sessions.len(),
-                sessions_indexed: indexed_sessions_counts[p_idx],
-                records_indexed: indexed_counts[p_idx],
-                sessions_unchanged: item.unchanged,
-            };
-            for reply in item.replies {
-                let _ = reply.send(Ok(resp.clone()));
-            }
-        }
-
-        // Reclaim any superseded blobs/chunks that no remaining session references, respecting
-        // ORPHAN_UPLOAD_GRACE_MS so concurrent in-flight uploads sharing a blob SHA are never
-        // deleted before their push commits!
-        if !superseded_shas.is_empty() {
-            let check_now = super::now_ms();
-            let still_live: HashSet<String> = {
-                let conn = self.inner.db.lock().expect("hub db");
-                let mut set = HashSet::new();
-                if let Ok(mut stmt) = conn.prepare("SELECT files_json FROM sessions")
-                    && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
-                {
-                    for json in rows.flatten() {
-                        if let Ok(files) = serde_json::from_str::<Vec<ArchivedFile>>(&json) {
-                            for file in &files {
-                                for sha in file.referenced_shas() {
-                                    if superseded_shas.contains(sha) {
-                                        set.insert(sha.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                set
-            };
-            for sha in superseded_shas {
-                if !still_live.contains(&sha)
-                    && let Ok(path) = self.blob_path(&sha)
-                    && let Ok(meta) = fs::metadata(&path)
-                    && let Ok(modified) = meta.modified()
-                    && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
-                    && check_now.saturating_sub(dur.as_millis() as i64) >= ORPHAN_UPLOAD_GRACE_MS
-                {
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
-
-        // Non-blocking tiered compaction: runs AFTER HTTP replies are sent, folding only
-        // small factor-of-2 size peers once > 8 accumulate and never touching the 3 largest.
-        if needs_post_commit_maintenance
-            && let Ok(live) = SearchIndex::open_existing(&self.inner.index_dir)
-            && live.needs_compaction().unwrap_or(false)
-            && let Ok(compact) =
-                SearchIndex::open_or_create_for_continuous_ingest(&self.inner.index_dir)
-            && compact
-                .compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)
-                .unwrap_or(0)
-                > 0
-        {
-            let _ = compact.publish_generation();
-        }
     }
 
     fn handle_rpc(&self, body: &[u8]) -> Result<Vec<u8>, ApiError> {
@@ -1923,6 +2420,33 @@ impl Hub {
         }
 
         let _write_guard = self.inner.write_lock.lock().expect("hub write lock");
+        let op_id = req
+            .op_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(ref oid) = op_id
+            && !req.dry_run
+        {
+            let cached: Option<String> = {
+                let conn = self.inner.db.lock().expect("hub db");
+                conn.query_row(
+                    "SELECT response_json FROM applied_ops WHERE op_id = ?1",
+                    params![oid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| ApiError::internal(e.into()))?
+            };
+            if let Some(json) = cached
+                && let Ok(report) = serde_json::from_str::<PruneReport>(&json)
+            {
+                self.inner.catch_up_projections_locked()?;
+                return Ok(report);
+            }
+        }
+
         let mut report = PruneReport {
             dry_run: req.dry_run,
             ..Default::default()
@@ -1935,28 +2459,12 @@ impl Hub {
             } else {
                 ORPHAN_UPLOAD_GRACE_MS
             };
-            let collect_live = |conn: &Connection| -> Result<HashSet<String>, ApiError> {
-                let mut stmt = conn
-                    .prepare("SELECT files_json FROM sessions")
-                    .map_err(|e| ApiError::internal(e.into()))?;
-                let rows = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(|e| ApiError::internal(e.into()))?;
-                let mut set = HashSet::new();
-                for row in rows {
-                    let json = row.map_err(|e| ApiError::internal(e.into()))?;
-                    let files: Vec<ArchivedFile> = serde_json::from_str(&json).unwrap_or_default();
-                    for file in &files {
-                        for sha in file.referenced_shas() {
-                            set.insert(sha.to_string());
-                        }
-                    }
-                }
-                Ok(set)
-            };
-            let live_shas = {
+            let (live_shas, reserved_shas) = {
                 let conn = self.inner.db.lock().expect("hub db");
-                collect_live(&conn)?
+                (
+                    HubInner::collect_live_shas(&conn)?,
+                    HubInner::collect_reserved_shas(&conn, now)?,
+                )
             };
             let mut candidates: Vec<(String, PathBuf)> = Vec::new();
             if self.inner.blobs_dir.is_dir() {
@@ -1973,7 +2481,8 @@ impl Hub {
                     let Some(sha) = name.strip_suffix(".zst") else {
                         continue;
                     };
-                    if live_shas.contains(sha) {
+                    if live_shas.contains(sha) || (!req.force_sweep && reserved_shas.contains(sha))
+                    {
                         continue;
                     }
                     if grace_ms > 0
@@ -1988,19 +2497,38 @@ impl Hub {
                 }
             }
             if !candidates.is_empty() {
-                // Re-check liveness under DB lock right before unlinking so concurrent uploads
-                // committed between scan and delete are never removed.
+                // Re-check liveness + reservations under DB lock right before unlinking!
+                let check_now = super::now_ms();
                 let conn = self.inner.db.lock().expect("hub db");
-                let confirmed_live = collect_live(&conn)?;
+                let confirmed_live = HubInner::collect_live_shas(&conn)?;
+                let confirmed_reserved = HubInner::collect_reserved_shas(&conn, check_now)?;
                 for (sha, path) in candidates {
-                    if confirmed_live.contains(&sha) {
+                    if confirmed_live.contains(&sha)
+                        || (!req.force_sweep && confirmed_reserved.contains(&sha))
+                    {
                         continue;
                     }
                     if !req.dry_run {
-                        let _ = fs::remove_file(&path);
+                        if fs::remove_file(&path).is_ok() {
+                            report.objects_deleted += 1;
+                        }
+                    } else {
+                        report.objects_deleted += 1;
                     }
-                    report.objects_deleted += 1;
                 }
+            }
+            if let Some(ref oid) = op_id
+                && !req.dry_run
+            {
+                let conn = self.inner.db.lock().expect("hub db");
+                let resp_json =
+                    serde_json::to_string(&report).map_err(|e| ApiError::internal(e.into()))?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO applied_ops(op_id, machine_id, response_json, created_ms)
+                     VALUES(?1, NULL, ?2, ?3)",
+                    params![oid, resp_json, super::now_ms()],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
             }
             return Ok(report);
         }
@@ -2020,9 +2548,33 @@ impl Hub {
             .older_than_days
             .map(|days| now.saturating_sub((days as i64).saturating_mul(86_400_000)));
 
+        struct MachineCandidate {
+            id: String,
+            label: String,
+            group: Option<String>,
+            ephemeral: bool,
+            updated_ms: i64,
+        }
+        let passes_filters = |m: &MachineCandidate| -> bool {
+            if req.ephemeral_only && !m.ephemeral {
+                return false;
+            }
+            if let Some(g) = &req.group
+                && m.group.as_deref() != Some(g.as_str())
+            {
+                return false;
+            }
+            if let Some(cutoff) = cutoff_ms
+                && m.updated_ms > cutoff
+            {
+                return false;
+            }
+            true
+        };
+
         struct PruneVictim {
             machine_id: String,
-            scopes: Vec<(SourceKind, String, String)>,
+            session_count: usize,
         }
         let victims: Vec<PruneVictim> = {
             let conn = self.inner.db.lock().expect("hub db");
@@ -2031,122 +2583,81 @@ impl Hub {
                     "SELECT machine_id, label, group_name, ephemeral, updated_ms FROM machines",
                 )
                 .map_err(|e| ApiError::internal(e.into()))?;
-            let mrows = stmt
+            let mrows: Vec<MachineCandidate> = stmt
                 .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, i64>(3)? != 0,
-                        row.get::<_, i64>(4)?,
-                    ))
+                    Ok(MachineCandidate {
+                        id: row.get(0)?,
+                        label: row.get(1)?,
+                        group: row.get(2)?,
+                        ephemeral: row.get::<_, i64>(3)? != 0,
+                        updated_ms: row.get(4)?,
+                    })
                 })
+                .map_err(|e| ApiError::internal(e.into()))?
+                .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|e| ApiError::internal(e.into()))?;
 
-            let mut selected_ids = Vec::new();
-            let mut exact_machine_ids = Vec::new();
-            for row in mrows {
-                let (id, label, group, ephemeral, updated_ms) =
-                    row.map_err(|e| ApiError::internal(e.into()))?;
-                if req.ephemeral_only && !ephemeral {
-                    continue;
-                }
-                if let Some(g) = &req.group
-                    && group.as_deref() != Some(g.as_str())
-                {
-                    continue;
-                }
-                if let Some(cutoff) = cutoff_ms
-                    && updated_ms > cutoff
-                {
-                    continue;
-                }
-                if let Some(m) = &req.machine {
-                    if id == *m {
-                        exact_machine_ids.push(id);
-                        continue;
+            // Resolve exact case-sensitive `machine_id` GLOBALLY before applying group/age/ephemeral
+            // filters so an excluded exact machine_id never falls through to a label match!
+            let selected_ids: Vec<String> = if let Some(m) = &req.machine {
+                if let Some(exact) = mrows.iter().find(|row| row.id == *m) {
+                    if passes_filters(exact) {
+                        vec![exact.id.clone()]
+                    } else {
+                        Vec::new()
                     }
-                    if !id.eq_ignore_ascii_case(m) && !label.eq_ignore_ascii_case(m) {
-                        continue;
+                } else {
+                    let matched: Vec<String> = mrows
+                        .iter()
+                        .filter(|row| {
+                            passes_filters(row)
+                                && (row.id.eq_ignore_ascii_case(m)
+                                    || row.label.eq_ignore_ascii_case(m))
+                        })
+                        .map(|row| row.id.clone())
+                        .collect();
+                    if matched.len() > 1 {
+                        return Err(ApiError::bad_request(anyhow!(
+                            "ambiguous machine selector {m:?} matched {} machines ({}); specify an exact machine_id",
+                            matched.len(),
+                            matched.join(", ")
+                        )));
                     }
+                    matched
                 }
-                selected_ids.push(id);
-            }
-            if !exact_machine_ids.is_empty() {
-                selected_ids = exact_machine_ids;
-            } else if let Some(m) = &req.machine
-                && selected_ids.len() > 1
-            {
-                return Err(ApiError::bad_request(anyhow!(
-                    "ambiguous machine selector {m:?} matched {} machines ({}); specify an exact machine_id",
-                    selected_ids.len(),
-                    selected_ids.join(", ")
-                )));
-            }
+            } else {
+                mrows
+                    .iter()
+                    .filter(|row| passes_filters(row))
+                    .map(|row| row.id.clone())
+                    .collect()
+            };
 
             let mut out = Vec::new();
             for id in selected_ids {
-                let mut sstmt = conn
-                    .prepare(
-                        "SELECT source, session_id, files_json FROM sessions WHERE machine_id = ?1",
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sessions WHERE machine_id = ?1",
+                        params![id],
+                        |r| r.get(0),
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
-                let srows = sstmt
-                    .query_map(params![id], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    })
-                    .map_err(|e| ApiError::internal(e.into()))?;
-                let mut scopes = Vec::new();
-                for srow in srows {
-                    let (src, sid, files_json) = srow.map_err(|e| ApiError::internal(e.into()))?;
-                    if let Some(sk) = SourceKind::from_label(&src) {
-                        let files: Vec<ArchivedFile> =
-                            serde_json::from_str(&files_json).unwrap_or_default();
-                        for file in files {
-                            scopes.push((sk, sid.clone(), encode_hub_path(&id, &file.origin_path)));
-                        }
-                    }
-                }
                 out.push(PruneVictim {
                     machine_id: id,
-                    scopes,
+                    session_count: count.max(0) as usize,
                 });
             }
             out
         };
 
-        if victims.is_empty() {
-            return Ok(report);
+        for victim in &victims {
+            report.objects_deleted += victim.session_count;
+            report.machines_deleted.push(victim.machine_id.clone());
         }
 
         if !req.dry_run {
-            let index = SearchIndex::open_or_create_for_ingest(&self.inner.index_dir)
-                .map_err(ApiError::internal)?;
-            let mut writer = index.writer().map_err(ApiError::internal)?;
-            let mut analytics = AnalyticsWriter::open(analytics_path(&self.inner.hub_paths.state))
-                .map_err(ApiError::internal)?;
-            for victim in &victims {
-                for (sk, sid, hub_path) in &victim.scopes {
-                    let scope = crate::state::SessionScope {
-                        session_id: sid.clone(),
-                        source_path: hub_path.clone(),
-                    };
-                    index
-                        .delete_by_source_scope(&mut writer, &scope)
-                        .map_err(ApiError::internal)?;
-                    analytics
-                        .delete_session_for_source(*sk, &scope)
-                        .map_err(ApiError::internal)?;
-                }
-            }
-            writer.commit().map_err(|e| ApiError::internal(e.into()))?;
-
-            // Commit catalog deletions + explicit record_log deletion tombstones atomically
-            // BEFORE publishing the Tantivy generation and flushing Analytics!
+            // Commit authoritative SQLite deletions + record_log deletion tombstones + idempotent
+            // prune receipt in ONE transaction, then drive Tantivy + Analytics from the journal!
             let empty_zst =
                 zstd::encode_all(&b"[]"[..], 3).map_err(|e| ApiError::internal(e.into()))?;
             {
@@ -2159,6 +2670,11 @@ impl Hub {
                         "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_zst, created_ms)
                          VALUES (?1, '', '', NULL, 0, 1, ?2, ?3)",
                         params![victim.machine_id, empty_zst, now],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                    tx.execute(
+                        "DELETE FROM applied_ops WHERE machine_id = ?1",
+                        params![victim.machine_id],
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
                     tx.execute(
@@ -2182,15 +2698,21 @@ impl Hub {
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
                 }
+                if let Some(ref oid) = op_id {
+                    let resp_json =
+                        serde_json::to_string(&report).map_err(|e| ApiError::internal(e.into()))?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO applied_ops(op_id, machine_id, response_json, created_ms)
+                         VALUES(?1, NULL, ?2, ?3)",
+                        params![oid, resp_json, now],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                }
                 tx.commit().map_err(|e| ApiError::internal(e.into()))?;
             }
-            index.publish_generation().map_err(ApiError::internal)?;
-            analytics.flush().map_err(ApiError::internal)?;
-        }
-
-        for victim in victims {
-            report.objects_deleted += victim.scopes.len();
-            report.machines_deleted.push(victim.machine_id);
+            if !victims.is_empty() {
+                self.inner.catch_up_projections_locked()?;
+            }
         }
 
         Ok(report)
@@ -2250,10 +2772,11 @@ impl Hub {
         let mut total_bytes = 0usize;
         let mut entries = Vec::with_capacity(capped_rows.len());
         for (seq, machine_id, source, session_id, cwd, incremental, deleted, zst) in capped_rows {
+            // Exact case-sensitive comparison so distinct machines `sb_1` and `SB_1` never mask each other!
             if query
                 .exclude_machine
                 .as_deref()
-                .is_some_and(|ex| ex.eq_ignore_ascii_case(machine_id))
+                .is_some_and(|ex| ex == machine_id)
             {
                 next_seq = next_seq.max(*seq);
                 continue;
@@ -2444,6 +2967,7 @@ impl Hub {
 pub fn build_router(hub: Hub) -> Router {
     Router::new()
         .route("/v1/health", get(api_health))
+        .route("/v1/push/state", get(api_push_state))
         .route("/v1/blobs/check", post(api_check_blobs))
         .route("/v1/blobs/{sha256}", put(api_put_blob).get(api_get_blob))
         .route("/v1/vectors", get(api_list_vectors))
@@ -2469,6 +2993,7 @@ pub fn build_router(hub: Hub) -> Router {
 pub struct RunningHub {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    _serve_lock: fs::File,
 }
 
 impl Drop for RunningHub {
@@ -2485,6 +3010,7 @@ impl Drop for RunningHub {
 /// Spawn the hub HTTP server in a background thread (used by `memex daemon` when
 /// `[sync] serve_listen` is configured).
 pub fn spawn_background(hub: Hub, listen: SocketAddr) -> Result<RunningHub> {
+    let serve_lock = hub.acquire_serve_lock()?;
     let std_listener = std::net::TcpListener::bind(listen)
         .with_context(|| format!("bind sync hub on {listen}"))?;
     std_listener.set_nonblocking(true)?;
@@ -2508,11 +3034,13 @@ pub fn spawn_background(hub: Hub, listen: SocketAddr) -> Result<RunningHub> {
     Ok(RunningHub {
         shutdown: Some(tx),
         handle: Some(handle),
+        _serve_lock: serve_lock,
     })
 }
 
 /// Bind and serve the Memex Sync Hub until Ctrl-C / SIGTERM.
 pub fn serve_blocking(hub: Hub, listen: SocketAddr) -> Result<()> {
+    let _serve_lock = hub.acquire_serve_lock()?;
     super::store::block_on(async move {
         let listener = tokio::net::TcpListener::bind(listen)
             .await
@@ -2562,6 +3090,13 @@ impl ApiError {
         }
     }
 
+    fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: msg.into(),
+        }
+    }
+
     fn internal(error: anyhow::Error) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -2582,6 +3117,24 @@ impl IntoResponse for ApiError {
 
 async fn api_health(State(hub): State<Hub>) -> Result<Json<HubHealth>, ApiError> {
     Ok(Json(hub.health()?))
+}
+
+#[derive(Debug, Deserialize)]
+struct PushStateQuery {
+    machine_id: String,
+    #[serde(default)]
+    op_id: Option<String>,
+}
+
+async fn api_push_state(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Query(query): Query<PushStateQuery>,
+) -> Result<Json<PushStateResponse>, ApiError> {
+    let _ = hub.auth(&headers)?;
+    Ok(Json(
+        hub.push_state(&query.machine_id, query.op_id.as_deref())?,
+    ))
 }
 
 async fn api_check_blobs(

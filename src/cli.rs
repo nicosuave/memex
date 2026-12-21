@@ -518,7 +518,7 @@ OUTPUT FIELDS (--fields):
         /// Machine to search (repeatable). Defaults to multi_machine.default or all configured machines.
         #[arg(long, value_name = "ID", help_heading = "Scope")]
         machine: Vec<String>,
-        /// Query the configured remote sync hub (`http://`) or object store (`s3://`, `file://`)
+        /// Query the configured remote sync backend (`http://` or `https://`)
         #[arg(long, help_heading = "Scope")]
         remote: bool,
         /// Restrict `--remote` search to one fleet group (e.g. `sandboxes`)

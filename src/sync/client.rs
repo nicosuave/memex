@@ -6,7 +6,7 @@ use super::hub::{
     BlobCheckRequest, BlobCheckResponse, CloudCompactCommitRequest, CloudCompactCommitResponse,
     CloudPushRequest, HubHealth, HubMetadataResponse, HubPruneRequest, HubPushRequest,
     HubPushResponse, HubRecordLogResponse, HubSearchRequest, HubSessionMatch, MachinesReport,
-    PruneReport, RemoteSearchReport, RemoteSessionEntry,
+    PruneReport, PushStateResponse, RemoteSearchReport, RemoteSessionEntry,
 };
 use super::vectors::VectorShardRef;
 use anyhow::{Context, Result, anyhow, bail};
@@ -73,6 +73,17 @@ impl HubClient {
 
     pub fn health(&self) -> Result<HubHealth> {
         self.get_json("/v1/health")
+    }
+
+    /// Fetch authoritative remote publisher incarnation, revision, server_epoch, and optional
+    /// idempotent receipt for a pending `op_id` in one read-only GET.
+    pub fn push_state(&self, machine_id: &str, op_id: Option<&str>) -> Result<PushStateResponse> {
+        let mut q = vec![("machine_id", machine_id)];
+        if let Some(oid) = op_id {
+            q.push(("op_id", oid));
+        }
+        let url = self.endpoint_url("/v1/push/state", &q)?;
+        self.get_json_url(&url)
     }
 
     pub fn metadata(&self) -> Result<HubMetadataResponse> {
@@ -306,23 +317,31 @@ impl HubClient {
                 Ok(r) => {
                     let status = r.status().as_u16();
                     if status == 206 || status == 200 {
-                        if status == 206
-                            && let Some(cr) = r
+                        if status == 206 {
+                            let cr = r
                                 .headers()
                                 .get("content-range")
                                 .and_then(|v| v.to_str().ok())
-                            && !cr.starts_with(&expected_prefix)
-                        {
-                            bail!(
-                                "ranged GET /v1/r2/{trimmed} returned unexpected Content-Range {cr:?}, expected prefix {expected_prefix:?}"
-                            );
+                                .unwrap_or("");
+                            if !cr.starts_with(&expected_prefix) {
+                                bail!(
+                                    "ranged GET /v1/r2/{trimmed} returned unexpected or missing Content-Range {cr:?}, expected prefix {expected_prefix:?}"
+                                );
+                            }
                         }
                         let mut bytes = Vec::with_capacity(expected);
                         r.into_body()
                             .as_reader()
                             .take(MAX_RESPONSE_BYTES)
                             .read_to_end(&mut bytes)?;
-                        if status == 200 && bytes.len() >= range.end as usize {
+                        if status == 200 {
+                            if bytes.len() < range.end as usize {
+                                bail!(
+                                    "unranged fallback GET /v1/r2/{trimmed} returned {} bytes, shorter than requested end {}",
+                                    bytes.len(),
+                                    range.end
+                                );
+                            }
                             return Ok(Bytes::copy_from_slice(
                                 &bytes[range.start as usize..range.end as usize],
                             ));
@@ -548,7 +567,34 @@ impl HubClient {
     }
 
     pub fn prune(&self, req: &HubPruneRequest) -> Result<PruneReport> {
-        self.post_json("/v1/prune", req)
+        let mut with_op = req.clone();
+        if !with_op.dry_run && with_op.op_id.is_none() {
+            with_op.op_id = Some(format!("prune_{}", uuid::Uuid::now_v7().simple()));
+        }
+        // Only allow automatic retries when a concrete idempotent `op_id` is attached;
+        // dry-run or callers explicitly clearing `op_id` never blindly retry destructive ops.
+        if with_op.op_id.is_some() {
+            self.post_json("/v1/prune", &with_op)
+        } else {
+            self.post_json_once("/v1/prune", &with_op)
+        }
+    }
+
+    fn post_json_once<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
+        let url = self.endpoint_url(path, &[])?;
+        let mut req = self.agent.post(&url);
+        if let Some(token) = &self.token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let r = req
+            .send_json(body)
+            .map_err(|err| anyhow!("hub POST {path}: {err}"))?;
+        let status = r.status().as_u16();
+        if (200..300).contains(&status) {
+            return parse_json_body(r);
+        }
+        let msg = read_error_body(r);
+        bail!("hub POST {path} failed (HTTP {status}): {msg}")
     }
 
     /// Execute a native Memex federation RPC request (`RpcRequest` JSON) against the hub's

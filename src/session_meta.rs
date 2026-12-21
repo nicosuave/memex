@@ -157,130 +157,202 @@ impl SessionMetaStore {
     }
 
     pub fn set_project(&self, source: SourceKind, session_id: &str, project: &str) -> Result<()> {
-        let now = now_ms();
-        self.conn.execute(
+        let src = source.storage_label();
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let prev_live: i64 = tx
+            .query_row(
+                "SELECT updated_at FROM session_projects
+                 WHERE machine = ?1 AND source = ?2 AND session_id = ?3",
+                params![LOCAL_MACHINE_ID, src, session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let prev_tomb: i64 = tx
+            .query_row(
+                "SELECT deleted_at FROM session_meta_tombstones
+                 WHERE machine = ?1 AND kind = 'project' AND source = ?2 AND session_id = ?3 AND tag = ''",
+                params![LOCAL_MACHINE_ID, src, session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        // Monotonic logical timestamp: always strictly greater than any prior live/tombstone
+        // version for this key, even within the same wall-clock millisecond!
+        let ts = now_ms()
+            .max(prev_live.saturating_add(1))
+            .max(prev_tomb.saturating_add(1));
+        tx.execute(
             "DELETE FROM session_meta_tombstones
              WHERE machine = ?1 AND kind = 'project' AND source = ?2 AND session_id = ?3 AND tag = ''",
-            params![LOCAL_MACHINE_ID, source.storage_label(), session_id],
+            params![LOCAL_MACHINE_ID, src, session_id],
         )?;
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO session_projects(machine, source, session_id, project, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(machine, source, session_id) DO UPDATE SET
                  project = excluded.project, updated_at = excluded.updated_at",
-            params![
-                LOCAL_MACHINE_ID,
-                source.storage_label(),
-                session_id,
-                project,
-                now
-            ],
+            params![LOCAL_MACHINE_ID, src, session_id, project, ts],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Returns whether an override existed. Records a deletion tombstone so remote sync
-    /// propagates the cleared project across machines instead of resurrecting it.
+    /// Returns whether an override existed. Atomically deletes the live row and records a
+    /// monotonic deletion tombstone so remote sync propagates the cleared project across machines.
     pub fn clear_project(&self, source: SourceKind, session_id: &str) -> Result<bool> {
-        let deleted = self.conn.execute(
+        let src = source.storage_label();
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let prev_live: Option<i64> = tx
+            .query_row(
+                "SELECT updated_at FROM session_projects
+                 WHERE machine = ?1 AND source = ?2 AND session_id = ?3",
+                params![LOCAL_MACHINE_ID, src, session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let deleted = tx.execute(
             "DELETE FROM session_projects WHERE machine = ?1 AND source = ?2 AND session_id = ?3",
-            params![LOCAL_MACHINE_ID, source.storage_label(), session_id],
+            params![LOCAL_MACHINE_ID, src, session_id],
         )? > 0;
         if deleted {
-            self.conn.execute(
+            let prev_tomb: i64 = tx
+                .query_row(
+                    "SELECT deleted_at FROM session_meta_tombstones
+                     WHERE machine = ?1 AND kind = 'project' AND source = ?2 AND session_id = ?3 AND tag = ''",
+                    params![LOCAL_MACHINE_ID, src, session_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let ts = now_ms()
+                .max(prev_live.unwrap_or(0).saturating_add(1))
+                .max(prev_tomb.saturating_add(1));
+            tx.execute(
                 "INSERT INTO session_meta_tombstones(machine, kind, source, session_id, tag, deleted_at)
                  VALUES(?1, 'project', ?2, ?3, '', ?4)
                  ON CONFLICT(machine, kind, source, session_id, tag) DO UPDATE SET
                      deleted_at = MAX(session_meta_tombstones.deleted_at, excluded.deleted_at)",
-                params![
-                    LOCAL_MACHINE_ID,
-                    source.storage_label(),
-                    session_id,
-                    now_ms()
-                ],
+                params![LOCAL_MACHINE_ID, src, session_id, ts],
             )?;
         }
+        tx.commit()?;
         Ok(deleted)
     }
 
-    /// Returns the tags that were not already present.
+    /// Returns the tags that were not already present. Runs atomically with monotonic logical
+    /// timestamps so same-millisecond re-adds strictly supersede prior tombstones.
     pub fn add_tags(
         &self,
         source: SourceKind,
         session_id: &str,
         tags: &[String],
     ) -> Result<Vec<String>> {
-        let now = now_ms();
+        let src = source.storage_label();
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let mut added = Vec::new();
         for tag in tags {
-            let existed: bool = self
-                .conn
+            let prev_live: Option<i64> = tx
                 .query_row(
-                    "SELECT 1 FROM session_tags
+                    "SELECT created_at FROM session_tags
                      WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND tag = ?4",
-                    params![LOCAL_MACHINE_ID, source.storage_label(), session_id, tag],
-                    |_| Ok(()),
+                    params![LOCAL_MACHINE_ID, src, session_id, tag],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let prev_tomb: i64 = tx
+                .query_row(
+                    "SELECT deleted_at FROM session_meta_tombstones
+                     WHERE machine = ?1 AND kind = 'tag' AND source = ?2 AND session_id = ?3 AND tag = ?4",
+                    params![LOCAL_MACHINE_ID, src, session_id, tag],
+                    |r| r.get(0),
                 )
                 .optional()?
-                .is_some();
-            self.conn.execute(
+                .unwrap_or(0);
+            let ts = now_ms()
+                .max(prev_live.unwrap_or(0).saturating_add(1))
+                .max(prev_tomb.saturating_add(1));
+            tx.execute(
                 "DELETE FROM session_meta_tombstones
                  WHERE machine = ?1 AND kind = 'tag' AND source = ?2 AND session_id = ?3 AND tag = ?4",
-                params![LOCAL_MACHINE_ID, source.storage_label(), session_id, tag],
+                params![LOCAL_MACHINE_ID, src, session_id, tag],
             )?;
-            self.conn.execute(
+            tx.execute(
                 "INSERT INTO session_tags(machine, source, session_id, tag, created_at)
                  VALUES(?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(machine, source, session_id, tag) DO UPDATE SET
                      created_at = MAX(session_tags.created_at, excluded.created_at)",
-                params![
-                    LOCAL_MACHINE_ID,
-                    source.storage_label(),
-                    session_id,
-                    tag,
-                    now
-                ],
+                params![LOCAL_MACHINE_ID, src, session_id, tag, ts],
             )?;
-            if !existed {
+            if prev_live.is_none() {
                 added.push(tag.clone());
             }
         }
+        tx.commit()?;
         Ok(added)
     }
 
-    /// Returns the tags that were present and removed. Records deletion tombstones so remote
-    /// sync propagates tag removal across machines instead of resurrecting deleted tags.
+    /// Returns the tags that were present and removed. Atomically deletes live rows and records
+    /// monotonic deletion tombstones so remote sync propagates tag removal across machines.
     pub fn remove_tags(
         &self,
         source: SourceKind,
         session_id: &str,
         tags: &[String],
     ) -> Result<Vec<String>> {
-        let now = now_ms();
+        let src = source.storage_label();
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let mut removed = Vec::new();
         for tag in tags {
-            let deleted = self.conn.execute(
+            let prev_live: Option<i64> = tx
+                .query_row(
+                    "SELECT created_at FROM session_tags
+                     WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND tag = ?4",
+                    params![LOCAL_MACHINE_ID, src, session_id, tag],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let deleted = tx.execute(
                 "DELETE FROM session_tags
                  WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND tag = ?4",
-                params![LOCAL_MACHINE_ID, source.storage_label(), session_id, tag],
-            )?;
-            if deleted > 0 {
-                self.conn.execute(
+                params![LOCAL_MACHINE_ID, src, session_id, tag],
+            )? > 0;
+            if deleted {
+                let prev_tomb: i64 = tx
+                    .query_row(
+                        "SELECT deleted_at FROM session_meta_tombstones
+                         WHERE machine = ?1 AND kind = 'tag' AND source = ?2 AND session_id = ?3 AND tag = ?4",
+                        params![LOCAL_MACHINE_ID, src, session_id, tag],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                let ts = now_ms()
+                    .max(prev_live.unwrap_or(0).saturating_add(1))
+                    .max(prev_tomb.saturating_add(1));
+                tx.execute(
                     "INSERT INTO session_meta_tombstones(machine, kind, source, session_id, tag, deleted_at)
                      VALUES(?1, 'tag', ?2, ?3, ?4, ?5)
                      ON CONFLICT(machine, kind, source, session_id, tag) DO UPDATE SET
                          deleted_at = MAX(session_meta_tombstones.deleted_at, excluded.deleted_at)",
-                    params![
-                        LOCAL_MACHINE_ID,
-                        source.storage_label(),
-                        session_id,
-                        tag,
-                        now
-                    ],
+                    params![LOCAL_MACHINE_ID, src, session_id, tag, ts],
                 )?;
                 removed.push(tag.clone());
             }
         }
+        tx.commit()?;
         Ok(removed)
     }
 

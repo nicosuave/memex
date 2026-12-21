@@ -1,5 +1,5 @@
 """
-Modal scale-to-zero burst compute worker for Memex Sync (pairs with Cloudflare DO + R2 or S3 CAS).
+Modal scale-to-zero burst compute worker for Memex Sync (pairs with Cloudflare DO + R2).
 
 Concurrency & durability guarantees:
 1. All mutations to the persistent replica `modal.Volume("memex-worker-state")` run inside ONE
@@ -96,11 +96,15 @@ def _verify_webhook_auth(authorization: str | None) -> None:
 
 def _sync_url_for_tenant(tenant: str | None) -> str | None:
     base = os.environ.get("MEMEX_SYNC_URL", "").strip()
-    if not base or not tenant or tenant == "default":
+    if not base:
         return None
+    safe = _sanitize_tenant(tenant)
     parsed = urlparse(base)
     qs = dict(parse_qsl(parsed.query))
-    qs["tenant"] = tenant
+    if safe == "default":
+        qs.pop("tenant", None)
+    else:
+        qs["tenant"] = safe
     return urlunparse(parsed._replace(query=urlencode(qs)))
 
 

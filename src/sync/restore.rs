@@ -13,7 +13,7 @@ use crate::config::{Paths, UserConfig};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
@@ -260,52 +260,103 @@ pub(super) fn pull_matched_with(
         );
     }
 
-    // Preflight the entire bundle BEFORE writing any file so a divergent file never leaves a
-    // partially mutated or half-forked session bundle on disk!
+    // Phase 1: Fetch all payloads and resolve destination roots BEFORE acquiring any filesystem
+    // locks so network latency never holds local pull locks.
+    struct FetchedFile {
+        base_root: PathBuf,
+        target: PathBuf,
+        raw: Vec<u8>,
+        compressed_origin: bool,
+    }
+    let mut fetched = Vec::with_capacity(session.files.len());
+    for file in &session.files {
+        let raw = fetch_raw_with(fetch_blob, file)?;
+        let (base_root, target) = resolve_harness_destination(config, session, file)?;
+        fetched.push(FetchedFile {
+            base_root,
+            target,
+            raw,
+            compressed_origin: file.compressed_origin,
+        });
+    }
+
+    // Phase 2: Acquire stable, sorted sibling lock files (`<base_root>/.memex-pull.lock`) BEFORE
+    // reading any existing local file and hold them until all atomic writes complete! Unlike
+    // locking the target file itself (whose inode gets detached on atomic rename), a stable
+    // sibling lock strictly serializes concurrent `memex sync pull` invocations on the same
+    // harness store.
+    let mut _pull_locks = Vec::new();
+    if !options.dry_run {
+        let mut lock_roots: Vec<PathBuf> = fetched
+            .iter()
+            .map(|f| f.base_root.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        lock_roots.sort();
+        for root in lock_roots {
+            fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+            let lock_path = root.join(".memex-pull.lock");
+            let lock_file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .with_context(|| format!("open pull lock {}", lock_path.display()))?;
+            lock_file
+                .lock()
+                .with_context(|| format!("acquire pull lock {}", lock_path.display()))?;
+            _pull_locks.push(lock_file);
+        }
+    }
+
+    // Preflight the entire bundle under the held sibling locks BEFORE writing any file so a
+    // divergent file or duplicate destination never leaves a partially mutated bundle on disk!
     struct PlannedFile {
+        base_root: PathBuf,
         target: PathBuf,
         raw: Vec<u8>,
         compressed_origin: bool,
         existing_stamp: Option<(u64, std::time::SystemTime)>,
-        needs_fork: bool,
+        expected_prefix: Option<Vec<u8>>,
         kind: PullAction,
     }
 
-    let mut planned = Vec::with_capacity(session.files.len());
+    let mut planned = Vec::with_capacity(fetched.len());
     let mut any_needs_fork = false;
-    for file in &session.files {
-        let raw = fetch_raw_with(fetch_blob, file)?;
-        let target = resolve_harness_destination(config, session, file)?;
-        let (existing_stamp, needs_fork, kind) = if target.exists() {
-            let meta = fs::metadata(&target)
-                .with_context(|| format!("stat existing local file {}", target.display()))?;
+    for item in fetched {
+        let (existing_stamp, expected_prefix, kind) = if item.target.exists() {
+            let meta = fs::metadata(&item.target)
+                .with_context(|| format!("stat existing local file {}", item.target.display()))?;
             let stamp = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
-            let local = fs::read(&target)
-                .with_context(|| format!("read existing local file {}", target.display()))?;
-            if local == raw {
-                (Some(stamp), false, PullAction::UpToDate)
-            } else if raw.starts_with(&local) {
-                (Some(stamp), false, PullAction::Appended)
+            let local = fs::read(&item.target)
+                .with_context(|| format!("read existing local file {}", item.target.display()))?;
+            if local == item.raw {
+                (Some(stamp), None, PullAction::UpToDate)
+            } else if item.raw.starts_with(&local) {
+                (Some(stamp), Some(local), PullAction::Appended)
             } else if options.fork {
                 any_needs_fork = true;
-                (Some(stamp), true, PullAction::Forked)
+                (Some(stamp), None, PullAction::Forked)
             } else if options.force {
-                (Some(stamp), false, PullAction::Overwritten)
+                (Some(stamp), Some(local), PullAction::Overwritten)
             } else {
                 bail!(
                     "local file {} differs from remote copy (not a fast-forward); pass --fork to create an independent forked session or --force to replace it",
-                    target.display()
+                    item.target.display()
                 );
             }
         } else {
-            (None, false, PullAction::Created)
+            (None, None, PullAction::Created)
         };
         planned.push(PlannedFile {
-            target,
-            raw,
-            compressed_origin: file.compressed_origin,
+            base_root: item.base_root,
+            target: item.target,
+            raw: item.raw,
+            compressed_origin: item.compressed_origin,
             existing_stamp,
-            needs_fork,
+            expected_prefix,
             kind,
         });
     }
@@ -313,7 +364,7 @@ pub(super) fn pull_matched_with(
     let forked_session_id = any_needs_fork.then(|| uuid::Uuid::now_v7().to_string());
 
     // Precompute ALL final destinations and rewritten payloads BEFORE writing any file on disk,
-    // and fail closed if any forked destination already exists or collides!
+    // and fail closed if ANY destination (forked or non-forked) collides!
     struct WritePlan {
         target: PathBuf,
         bytes: Vec<u8>,
@@ -324,9 +375,9 @@ pub(super) fn pull_matched_with(
     let mut write_plans = Vec::with_capacity(planned.len());
     let mut seen_targets = std::collections::HashSet::with_capacity(planned.len());
     for item in planned {
-        let _ = item.needs_fork;
         if let Some(ref new_id) = forked_session_id {
-            let target = forked_destination(&item.target, &session.session_id, new_id);
+            let target =
+                forked_destination(&item.base_root, &item.target, &session.session_id, new_id);
             if target.exists() {
                 bail!(
                     "refusing to overwrite existing forked destination {}",
@@ -351,16 +402,43 @@ pub(super) fn pull_matched_with(
                 existing_stamp: None,
             });
         } else {
-            let expected_prefix = (item.kind == PullAction::Appended)
-                .then(|| fs::read(&item.target).ok())
-                .flatten();
+            if !seen_targets.insert(item.target.clone()) {
+                bail!("duplicate destination path {}", item.target.display());
+            }
             write_plans.push(WritePlan {
                 target: item.target,
                 bytes: item.raw,
                 action: item.kind,
-                expected_prefix,
+                expected_prefix: item.expected_prefix,
                 existing_stamp: item.existing_stamp,
             });
+        }
+    }
+
+    // Re-verify all existing targets right before writing (catching live non-cooperative harness
+    // writers BEFORE mutating any file in a multi-file bundle!).
+    if !options.dry_run {
+        for plan in &write_plans {
+            if matches!(plan.action, PullAction::Appended | PullAction::Overwritten) {
+                let meta = fs::metadata(&plan.target)
+                    .with_context(|| format!("re-stat {} before write", plan.target.display()))?;
+                let now_stamp = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+                let current_bytes = fs::read(&plan.target)
+                    .with_context(|| format!("re-read {} before write", plan.target.display()))?;
+                let stamp_changed = plan.existing_stamp.is_some_and(|orig| orig != now_stamp);
+                let content_changed = plan
+                    .expected_prefix
+                    .as_deref()
+                    .is_some_and(|orig| orig != current_bytes.as_slice());
+                let prefix_broken =
+                    plan.action == PullAction::Appended && !plan.bytes.starts_with(&current_bytes);
+                if stamp_changed || content_changed || prefix_broken {
+                    bail!(
+                        "local file {} was modified concurrently while pulling; retry or pass --fork",
+                        plan.target.display()
+                    );
+                }
+            }
         }
     }
 
@@ -379,40 +457,7 @@ pub(super) fn pull_matched_with(
                     write_new_atomic(&plan.target, &plan.bytes)?;
                 }
             }
-            PullAction::Appended => {
-                if !options.dry_run {
-                    // Hold an exclusive OS advisory lock on the existing file while verifying
-                    // its contents are still a strict prefix of the incoming file and replacing!
-                    let mut existing = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&plan.target)
-                        .with_context(|| {
-                            format!("open {} for locked append", plan.target.display())
-                        })?;
-                    existing.lock().with_context(|| {
-                        format!("lock {} for fast-forward append", plan.target.display())
-                    })?;
-                    let meta = existing.metadata()?;
-                    let now_stamp = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
-                    let mut current_bytes = Vec::with_capacity(meta.len() as usize);
-                    existing.read_to_end(&mut current_bytes)?;
-                    let stamp_changed = plan.existing_stamp.is_some_and(|orig| orig != now_stamp);
-                    let prefix_changed = plan
-                        .expected_prefix
-                        .as_deref()
-                        .is_some_and(|orig| orig != current_bytes.as_slice());
-                    if stamp_changed || prefix_changed || !plan.bytes.starts_with(&current_bytes) {
-                        bail!(
-                            "local file {} was modified concurrently while pulling; retry or pass --fork",
-                            plan.target.display()
-                        );
-                    }
-                    write_replace_atomic(&plan.target, &plan.bytes)?;
-                    drop(existing);
-                }
-            }
-            PullAction::Overwritten => {
+            PullAction::Appended | PullAction::Overwritten => {
                 if !options.dry_run {
                     write_replace_atomic(&plan.target, &plan.bytes)?;
                 }
@@ -497,29 +542,31 @@ fn rewrite_forked_jsonl(
     }
 }
 
-fn forked_destination(original: &Path, old_id: &str, new_id: &str) -> PathBuf {
-    // Rewrite EVERY path component containing `old_id` (both parent directory segments such as
-    // Claude `<project>/<old_id>/subagents/agent-1.jsonl` AND the file name itself) so forked
-    // subagents never collide with the original session's directory!
-    let mut rebuilt = PathBuf::new();
-    let mut replaced_any = false;
-    for comp in original.components() {
-        match comp {
-            Component::Normal(part) => {
-                if let Some(s) = part.to_str()
-                    && s.contains(old_id)
-                {
-                    rebuilt.push(s.replace(old_id, new_id));
-                    replaced_any = true;
-                } else {
-                    rebuilt.push(part);
+fn forked_destination(base_root: &Path, original: &Path, old_id: &str, new_id: &str) -> PathBuf {
+    // Only rewrite components INSIDE `base_root` (so unrelated ancestor directories like
+    // `/Users/<old_id>/...` are NEVER mutated!), while still rewriting Claude subagent parent
+    // directories like `<project>/<old_id>/subagents/agent-1.jsonl`!
+    if let Ok(rel) = original.strip_prefix(base_root) {
+        let mut rebuilt = base_root.to_path_buf();
+        let mut replaced_any = false;
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(part) => {
+                    if let Some(s) = part.to_str()
+                        && s.contains(old_id)
+                    {
+                        rebuilt.push(s.replace(old_id, new_id));
+                        replaced_any = true;
+                    } else {
+                        rebuilt.push(part);
+                    }
                 }
+                other => rebuilt.push(other.as_os_str()),
             }
-            other => rebuilt.push(other.as_os_str()),
         }
-    }
-    if replaced_any {
-        return rebuilt;
+        if replaced_any {
+            return rebuilt;
+        }
     }
     let file_name = original
         .file_name()
@@ -539,7 +586,7 @@ fn resolve_harness_destination(
     config: &UserConfig,
     session: &ArchivedSession,
     file: &ArchivedFile,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, PathBuf)> {
     match session.source.as_str() {
         "claude" => {
             let projects_root = config
@@ -549,7 +596,7 @@ fn resolve_harness_destination(
                 .unwrap_or_else(crate::config::default_claude_source);
             if let Some(rel) = &file.rel_hint {
                 let sanitized = sanitize_relative(Path::new(rel))?;
-                return Ok(projects_root.join(sanitized));
+                return Ok((projects_root.clone(), projects_root.join(sanitized)));
             }
             let project_dir = session
                 .cwd
@@ -560,7 +607,10 @@ fn resolve_harness_destination(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| anyhow!("invalid claude file name {}", file.origin_path))?;
-            Ok(projects_root.join(project_dir).join(file_name))
+            Ok((
+                projects_root.clone(),
+                projects_root.join(project_dir).join(file_name),
+            ))
         }
         "codex" => {
             let codex_home = crate::sources::codex::homes()
@@ -569,13 +619,16 @@ fn resolve_harness_destination(
                 .unwrap_or_else(|| crate::sources::common::home().join(".codex"));
             if let Some(rel) = &file.rel_hint {
                 let sanitized = sanitize_relative(Path::new(rel))?;
-                return Ok(codex_home.join(sanitized));
+                return Ok((codex_home.clone(), codex_home.join(sanitized)));
             }
             let file_name = Path::new(&file.origin_path)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| anyhow!("invalid codex file name {}", file.origin_path))?;
-            Ok(codex_home.join("sessions").join("pulled").join(file_name))
+            Ok((
+                codex_home.clone(),
+                codex_home.join("sessions").join("pulled").join(file_name),
+            ))
         }
         other => bail!("unsupported pull source {other}"),
     }
@@ -635,11 +688,13 @@ mod tests {
 
     #[test]
     fn forked_destination_rewrites_claude_subagent_parent_directory() {
-        let orig = Path::new("/home/u/.claude/projects/-proj/old-sid/subagents/agent-1.jsonl");
-        let forked = forked_destination(orig, "old-sid", "new-sid");
+        let base = Path::new("/home/old-sid/.claude/projects");
+        let orig =
+            Path::new("/home/old-sid/.claude/projects/-proj/old-sid/subagents/agent-1.jsonl");
+        let forked = forked_destination(base, orig, "old-sid", "new-sid");
         assert_eq!(
             forked,
-            Path::new("/home/u/.claude/projects/-proj/new-sid/subagents/agent-1.jsonl")
+            Path::new("/home/old-sid/.claude/projects/-proj/new-sid/subagents/agent-1.jsonl")
         );
     }
 }

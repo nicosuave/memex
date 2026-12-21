@@ -148,19 +148,21 @@ impl MetadataSyncPayload {
     }
 }
 
-/// Export all user-owned `session-metadata.sqlite` project overrides and tags.
+/// Export all user-owned `session-metadata.sqlite` project overrides, tags, and tombstones
+/// from ONE consistent read transaction snapshot.
 pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
     let db_path = session_meta_path(&paths.state);
     if !db_path.exists() {
         return Ok(SessionMetaBundle::default());
     }
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    let tx = conn.transaction()?;
 
     let mut projects = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
+    if let Ok(mut stmt) = tx.prepare(
         "SELECT source, session_id, project, updated_at
          FROM session_projects
          WHERE machine = ?1
@@ -181,7 +183,7 @@ pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
     }
 
     let mut tags = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
+    if let Ok(mut stmt) = tx.prepare(
         "SELECT source, session_id, tag, created_at
          FROM session_tags
          WHERE machine = ?1
@@ -202,7 +204,7 @@ pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
     }
 
     // Export persisted deletion tombstones (`clear_project` / `remove_tags`) so deletions sync!
-    if let Ok(mut stmt) = conn.prepare(
+    if let Ok(mut stmt) = tx.prepare(
         "SELECT kind, source, session_id, tag, deleted_at
          FROM session_meta_tombstones
          WHERE machine = ?1
@@ -239,6 +241,7 @@ pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
         }
     }
 
+    tx.commit()?;
     Ok(SessionMetaBundle { projects, tags })
 }
 
