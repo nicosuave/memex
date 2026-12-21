@@ -7,6 +7,10 @@
 //! workstations can additionally pull `GET /v1/records?since=<seq>` for offline search.
 
 use super::manifest::{ArchivedFile, ArchivedSession};
+use super::meta::{
+    MetadataSyncPayload, SessionMetaBundle, SyncedArtifact, SyncedProjectOverride,
+    SyncedSessionTag, UsageRollupRow, merge_session_meta,
+};
 use super::store::RemoteStore;
 use super::tokens::{
     CreatedToken, TokenRecord, TokenRole, authenticate_token, count_active_tokens, create_token,
@@ -70,6 +74,18 @@ pub struct HubPushRequest {
     /// Parsed records keyed by `(source, session_id)` for sessions whose fingerprint changed.
     #[serde(default)]
     pub session_records: Vec<HubSessionRecords>,
+    /// Optional SQLite metadata bundle (`session-metadata.sqlite` tags/project overrides,
+    /// `usage-cache.sqlite3` rollups, memory snapshots, and dream generations).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<MetadataSyncPayload>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HubMetadataResponse {
+    pub session_meta: SessionMetaBundle,
+    pub usage_rollups: Vec<UsageRollupRow>,
+    pub memories: Vec<(String, SyncedArtifact)>,
+    pub dreams: Vec<(String, SyncedArtifact)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,7 +360,47 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
             records_zst BLOB NOT NULL,
             created_ms INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_record_log_machine ON record_log(machine_id);",
+        CREATE INDEX IF NOT EXISTS idx_record_log_machine ON record_log(machine_id);
+        CREATE TABLE IF NOT EXISTS session_projects (
+            source TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            project TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (source, session_id)
+        );
+        CREATE TABLE IF NOT EXISTS session_tags (
+            source TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            tag TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (source, session_id, tag)
+        );
+        CREATE TABLE IF NOT EXISTS usage_rollups (
+            machine_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            first_ts_ms INTEGER NOT NULL,
+            last_ts_ms INTEGER NOT NULL,
+            event_count INTEGER NOT NULL,
+            raw_input INTEGER NOT NULL,
+            uncached_input INTEGER NOT NULL,
+            cache_read INTEGER NOT NULL,
+            cache_write INTEGER NOT NULL,
+            output INTEGER NOT NULL,
+            reasoning INTEGER NOT NULL,
+            cost_usd REAL NOT NULL,
+            PRIMARY KEY (machine_id, source, session_id, model, provider)
+        );
+        CREATE TABLE IF NOT EXISTS artifacts (
+            machine_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            json TEXT NOT NULL,
+            PRIMARY KEY (machine_id, kind)
+        );",
     )?;
     Ok(())
 }
@@ -600,6 +656,7 @@ impl Hub {
                 ephemeral,
                 sessions,
                 session_records,
+                metadata,
             } = job.req;
 
             let mut records_by_session: HashMap<(String, String), HubSessionRecords> =
@@ -754,8 +811,103 @@ impl Hub {
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
                 }
+
+                if let Some(meta) = &metadata {
+                    for p in &meta.session_meta.projects {
+                        conn.execute(
+                            "INSERT INTO session_projects(source, session_id, project, updated_at)
+                             VALUES(?1, ?2, ?3, ?4)
+                             ON CONFLICT(source, session_id) DO UPDATE SET
+                                project = excluded.project,
+                                updated_at = excluded.updated_at
+                             WHERE excluded.updated_at > session_projects.updated_at",
+                            params![p.source, p.session_id, p.project, p.updated_at],
+                        )
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    }
+                    for t in &meta.session_meta.tags {
+                        conn.execute(
+                            "INSERT OR IGNORE INTO session_tags(source, session_id, tag, created_at)
+                             VALUES(?1, ?2, ?3, ?4)",
+                            params![t.source, t.session_id, t.tag, t.created_at],
+                        )
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    }
+                    for u in &meta.usage_rollups {
+                        conn.execute(
+                            "INSERT INTO usage_rollups(
+                                machine_id, source, session_id, model, provider,
+                                first_ts_ms, last_ts_ms, event_count,
+                                raw_input, uncached_input, cache_read, cache_write,
+                                output, reasoning, cost_usd
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                             ON CONFLICT(machine_id, source, session_id, model, provider) DO UPDATE SET
+                                first_ts_ms = excluded.first_ts_ms,
+                                last_ts_ms = excluded.last_ts_ms,
+                                event_count = excluded.event_count,
+                                raw_input = excluded.raw_input,
+                                uncached_input = excluded.uncached_input,
+                                cache_read = excluded.cache_read,
+                                cache_write = excluded.cache_write,
+                                output = excluded.output,
+                                reasoning = excluded.reasoning,
+                                cost_usd = excluded.cost_usd",
+                            params![
+                                machine_id,
+                                u.source,
+                                u.session_id,
+                                u.model,
+                                u.provider,
+                                u.first_ts_ms,
+                                u.last_ts_ms,
+                                u.event_count,
+                                u.raw_input,
+                                u.uncached_input,
+                                u.cache_read,
+                                u.cache_write,
+                                u.output,
+                                u.reasoning,
+                                u.cost_usd,
+                            ],
+                        )
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    }
+                    if let Some(mem) = &meta.memory_snapshot {
+                        conn.execute(
+                            "INSERT INTO artifacts(machine_id, kind, sha256, updated_ms, json)
+                             VALUES(?1, 'memory', ?2, ?3, ?4)
+                             ON CONFLICT(machine_id, kind) DO UPDATE SET
+                                sha256 = excluded.sha256,
+                                updated_ms = excluded.updated_ms,
+                                json = excluded.json",
+                            params![machine_id, mem.sha256, mem.updated_ms, mem.json],
+                        )
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    }
+                    if let Some(dream) = &meta.dream_snapshot {
+                        conn.execute(
+                            "INSERT INTO artifacts(machine_id, kind, sha256, updated_ms, json)
+                             VALUES(?1, 'dream', ?2, ?3, ?4)
+                             ON CONFLICT(machine_id, kind) DO UPDATE SET
+                                sha256 = excluded.sha256,
+                                updated_ms = excluded.updated_ms,
+                                json = excluded.json",
+                            params![machine_id, dream.sha256, dream.updated_ms, dream.json],
+                        )
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    }
+                }
                 Ok(())
             })();
+
+            // Also merge user project overrides & tags into the hub's own `session-metadata.sqlite`
+            // so federated `memex sessions --tag` / project grouping queries see them immediately!
+            if db_res.is_ok()
+                && let Some(meta) = &metadata
+                && !meta.session_meta.is_empty()
+            {
+                let _ = merge_session_meta(&self.inner.hub_paths, &meta.session_meta);
+            }
 
             match db_res {
                 Ok(()) => prepared.push(PreparedPush {
@@ -1335,6 +1487,9 @@ impl Hub {
                         session_id: row.get(4)?,
                         title: row.get(5)?,
                         project: row.get(6)?,
+                        repo_project: None,
+                        git_root: None,
+                        git_common_dir: None,
                         cwd: row.get(7)?,
                         conversation_kind: row.get(8)?,
                         parent_session_id: row.get(9)?,
@@ -1634,6 +1789,118 @@ impl Hub {
         })
     }
 
+    fn handle_metadata(&self) -> Result<HubMetadataResponse, ApiError> {
+        let conn = self.inner.db.lock().expect("hub db");
+        let mut projects = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT source, session_id, project, updated_at FROM session_projects ORDER BY source, session_id")
+                .map_err(|e| ApiError::internal(e.into()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(SyncedProjectOverride {
+                        source: row.get(0)?,
+                        session_id: row.get(1)?,
+                        project: row.get(2)?,
+                        updated_at: row.get(3)?,
+                    })
+                })
+                .map_err(|e| ApiError::internal(e.into()))?;
+            for r in rows {
+                projects.push(r.map_err(|e| ApiError::internal(e.into()))?);
+            }
+        }
+        let mut tags = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT source, session_id, tag, created_at FROM session_tags ORDER BY source, session_id, tag")
+                .map_err(|e| ApiError::internal(e.into()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(SyncedSessionTag {
+                        source: row.get(0)?,
+                        session_id: row.get(1)?,
+                        tag: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                })
+                .map_err(|e| ApiError::internal(e.into()))?;
+            for r in rows {
+                tags.push(r.map_err(|e| ApiError::internal(e.into()))?);
+            }
+        }
+        let mut usage_rollups = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT source, session_id, model, provider,
+                            first_ts_ms, last_ts_ms, event_count,
+                            raw_input, uncached_input, cache_read, cache_write,
+                            output, reasoning, cost_usd
+                     FROM usage_rollups
+                     ORDER BY last_ts_ms DESC",
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(UsageRollupRow {
+                        source: row.get(0)?,
+                        session_id: row.get(1)?,
+                        model: row.get(2)?,
+                        provider: row.get(3)?,
+                        first_ts_ms: row.get(4)?,
+                        last_ts_ms: row.get(5)?,
+                        event_count: row.get(6)?,
+                        raw_input: row.get(7)?,
+                        uncached_input: row.get(8)?,
+                        cache_read: row.get(9)?,
+                        cache_write: row.get(10)?,
+                        output: row.get(11)?,
+                        reasoning: row.get(12)?,
+                        cost_usd: row.get(13)?,
+                    })
+                })
+                .map_err(|e| ApiError::internal(e.into()))?;
+            for r in rows {
+                usage_rollups.push(r.map_err(|e| ApiError::internal(e.into()))?);
+            }
+        }
+        let mut memories = Vec::new();
+        let mut dreams = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT machine_id, kind, sha256, updated_ms, json FROM artifacts ORDER BY updated_ms DESC")
+                .map_err(|e| ApiError::internal(e.into()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        SyncedArtifact {
+                            sha256: row.get(2)?,
+                            updated_ms: row.get(3)?,
+                            json: row.get(4)?,
+                        },
+                    ))
+                })
+                .map_err(|e| ApiError::internal(e.into()))?;
+            for r in rows {
+                let (mid, kind, art) = r.map_err(|e| ApiError::internal(e.into()))?;
+                if kind == "memory" {
+                    memories.push((mid, art));
+                } else if kind == "dream" {
+                    dreams.push((mid, art));
+                }
+            }
+        }
+        Ok(HubMetadataResponse {
+            session_meta: SessionMetaBundle { projects, tags },
+            usage_rollups,
+            memories,
+            dreams,
+        })
+    }
+
     fn health(&self) -> Result<HubHealth, ApiError> {
         let conn = self.inner.db.lock().expect("hub db");
         let machines: i64 = conn
@@ -1665,6 +1932,7 @@ pub fn build_router(hub: Hub) -> Router {
         .route("/v1/blobs/{sha256}", put(api_put_blob).get(api_get_blob))
         .route("/v1/push", post(api_push))
         .route("/v1/records", get(api_records))
+        .route("/v1/metadata", get(api_metadata))
         .route("/v1/rpc", post(api_rpc))
         .route("/v1/search", post(api_search))
         .route("/v1/sessions", get(api_sessions))
@@ -1863,6 +2131,14 @@ async fn api_push(
     }
     let resp = hub.enqueue_push(req).await?;
     Ok(Json(resp))
+}
+
+async fn api_metadata(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+) -> Result<Json<HubMetadataResponse>, ApiError> {
+    let _ = hub.auth(&headers)?;
+    Ok(Json(hub.handle_metadata()?))
 }
 
 async fn api_records(

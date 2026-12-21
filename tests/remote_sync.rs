@@ -1469,3 +1469,118 @@ fn cas_range_read_fetches_pages_beyond_hotcache_and_caches_immutable_hotcaches()
         "immutable segment hotcache must be reused from local disk cache"
     );
 }
+
+#[test]
+fn sqlite_metadata_tags_projects_and_memories_sync_across_hub_and_cas() {
+    use memex::session_meta::SessionMetaStore;
+    use memex::types::SourceKind;
+
+    // 1. Hub mode: Mac A sets user-owned project override + tags + memory snapshot, pushes to hub,
+    //    Mac B pulls replica and receives the merged `session-metadata.sqlite` automatically!
+    let hub = TestHub::start(None);
+    let mac_a = tempfile::tempdir().unwrap();
+    let root_a = mac_a.path().join("memex");
+    let claude_a = mac_a.path().join("claude");
+    let codex_a = mac_a.path().join("codex");
+    let sid_a = "dddddddd-1111-2222-3333-444444444444";
+    write_claude_session(
+        &claude_a,
+        "-Users-dev-meta",
+        sid_a,
+        "/Users/dev/meta",
+        "Check meta_sync_opal_token",
+        "Confirmed meta_sync_opal_token.",
+    );
+
+    let paths_a = memex::config::Paths::new(Some(root_a.clone())).unwrap();
+    paths_a.ensure_dirs().unwrap();
+    let meta_store_a = SessionMetaStore::open(&paths_a.state).unwrap();
+    meta_store_a
+        .set_project(SourceKind::Claude, sid_a, "custom-opal-project")
+        .unwrap();
+    meta_store_a
+        .add_tags(
+            SourceKind::Claude,
+            sid_a,
+            &["incident".to_string(), "p0".to_string()],
+        )
+        .unwrap();
+    drop(meta_store_a);
+    fs::create_dir_all(root_a.join("memory")).unwrap();
+    fs::write(
+        root_a.join("memory").join("snapshot.json"),
+        r#"{"schema_version":1,"documents":[{"path":"MEMORY.md","text":"remember opal"}]}"#,
+    )
+    .unwrap();
+
+    run_ok(
+        memex_cmd(mac_a.path(), &claude_a, &codex_a)
+            .env("MEMEX_SYNC_URL", &hub.url)
+            .env("MEMEX_SYNC_TOKEN", &hub.admin_token)
+            .env("MEMEX_SYNC_LABEL", "mac-a")
+            .args(["sync", "push", "--root", root_a.to_str().unwrap(), "--json"]),
+    );
+
+    // Hub `/v1/metadata` returns the project override, both tags, and the memory snapshot!
+    let hub_client =
+        memex::sync::client::HubClient::new(&hub.url, Some(hub.admin_token.clone())).unwrap();
+    let hub_meta = hub_client.metadata().unwrap();
+    assert_eq!(hub_meta.session_meta.projects.len(), 1);
+    assert_eq!(
+        hub_meta.session_meta.projects[0].project,
+        "custom-opal-project"
+    );
+    assert_eq!(hub_meta.session_meta.tags.len(), 2);
+    assert_eq!(hub_meta.memories.len(), 1);
+    assert!(hub_meta.memories[0].1.json.contains("remember opal"));
+
+    // Mac B pulls replica -> its local `state/session-metadata.sqlite` receives the override & tags!
+    let mac_b = tempfile::tempdir().unwrap();
+    let root_b = mac_b.path().join("memex");
+    let claude_b = mac_b.path().join("claude");
+    let codex_b = mac_b.path().join("codex");
+    run_ok(
+        memex_cmd(mac_b.path(), &claude_b, &codex_b)
+            .env("MEMEX_SYNC_URL", &hub.url)
+            .env("MEMEX_SYNC_TOKEN", &hub.admin_token)
+            .env("MEMEX_SYNC_PULL_REPLICA", "1")
+            .args([
+                "sync",
+                "pull-replica",
+                "--root",
+                root_b.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+    let paths_b = memex::config::Paths::new(Some(root_b.clone())).unwrap();
+    let meta_store_b = SessionMetaStore::open(&paths_b.state).unwrap();
+    let assigned_b = meta_store_b
+        .own_assignment(SourceKind::Claude, sid_a)
+        .unwrap();
+    assert_eq!(assigned_b.project.as_deref(), Some("custom-opal-project"));
+    assert_eq!(assigned_b.tags, vec!["incident", "p0"]);
+
+    // 2. Zero-server S3/R2 CAS mode: Mac A pushes to CAS bucket, Mac C merges `session-meta.json`!
+    let bucket_dir = tempfile::tempdir().unwrap();
+    let cas_url = format!("file://{}", bucket_dir.path().display());
+    run_ok(
+        memex_cmd(mac_a.path(), &claude_a, &codex_a)
+            .env("MEMEX_SYNC_URL", &cas_url)
+            .env("MEMEX_SYNC_LABEL", "mac-a")
+            .args(["sync", "push", "--root", root_a.to_str().unwrap(), "--json"]),
+    );
+
+    let mac_c = tempfile::tempdir().unwrap();
+    let paths_c = memex::config::Paths::new(Some(mac_c.path().join("memex"))).unwrap();
+    paths_c.ensure_dirs().unwrap();
+    let store = memex::sync::store::RemoteStore::open(&cas_url).unwrap();
+    let (p_merged, t_merged) = memex::sync::cas::pull_cas_session_meta(&paths_c, &store).unwrap();
+    assert_eq!(p_merged, 1);
+    assert_eq!(t_merged, 2);
+    let meta_store_c = SessionMetaStore::open(&paths_c.state).unwrap();
+    let assigned_c = meta_store_c
+        .own_assignment(SourceKind::Claude, sid_a)
+        .unwrap();
+    assert_eq!(assigned_c.project.as_deref(), Some("custom-opal-project"));
+    assert_eq!(assigned_c.tags, vec!["incident", "p0"]);
+}

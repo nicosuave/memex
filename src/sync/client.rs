@@ -2,9 +2,9 @@
 //! with Bearer token auth, retries on transient errors, and zstd-compressed pushes.
 
 use super::hub::{
-    BlobCheckRequest, BlobCheckResponse, HubHealth, HubPruneRequest, HubPushRequest,
-    HubPushResponse, HubRecordLogResponse, HubSearchRequest, HubSessionMatch, MachinesReport,
-    PruneReport, RemoteSearchReport, RemoteSessionEntry,
+    BlobCheckRequest, BlobCheckResponse, HubHealth, HubMetadataResponse, HubPruneRequest,
+    HubPushRequest, HubPushResponse, HubRecordLogResponse, HubSearchRequest, HubSessionMatch,
+    MachinesReport, PruneReport, RemoteSearchReport, RemoteSessionEntry,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -54,6 +54,10 @@ impl HubClient {
 
     pub fn health(&self) -> Result<HubHealth> {
         self.get_json("/v1/health")
+    }
+
+    pub fn metadata(&self) -> Result<HubMetadataResponse> {
+        self.get_json("/v1/metadata")
     }
 
     pub fn records(

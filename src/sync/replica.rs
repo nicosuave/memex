@@ -146,6 +146,13 @@ pub fn pull_replica(
     let entries_applied = entries.len();
 
     if !entries.is_empty() {
+        // Pull and merge user-owned `session-metadata.sqlite` (LWW project overrides + tags)
+        // alongside the replicated search records so offline laptops see remote tags/projects too!
+        if let Ok(remote_meta) = client.metadata()
+            && !remote_meta.session_meta.is_empty()
+        {
+            let _ = super::meta::merge_session_meta(paths, &remote_meta.session_meta);
+        }
         paths.ensure_dirs()?;
         let lease = IngestLease::acquire(paths, "sync pull-replica", REPLICA_LEASE_TIMEOUT)
             .context("acquire ingest lease for sync pull-replica")?;

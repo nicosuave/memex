@@ -1,0 +1,23 @@
+name = "memex-sync-edge"
+main = "src/index.ts"
+compatibility_date = "2026-04-01"
+
+[[r2_buckets]]
+binding = "MEMEX_R2"
+bucket_name = "memex-sync"
+
+[[durable_objects.bindings]]
+name = "MEMEX_HUB"
+class_name = "MemexHubDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MemexHubDO"]
+
+[vars]
+# Optional Modal webhook URLs triggered automatically when small_segments > 8 or new records arrive:
+# MODAL_COMPACT_URL = "https://<org>--memex-worker-compact-index.modal.run"
+# MODAL_EMBED_URL = "https://<org>--memex-worker-backfill-embeddings.modal.run"
+# Required secrets (set via `wrangler secret put`):
+# - BOOTSTRAP_ADMIN_TOKEN  (optional initial admin bearer token; auto-bootstrapped if omitted)
+# - MODAL_WEBHOOK_SECRET   (optional shared secret sent as Bearer to Modal webhooks)

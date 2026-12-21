@@ -59,8 +59,30 @@ MEMEX_SYNC_GROUP=sandboxes MEMEX_SYNC_EPHEMERAL=1 memex sync push
 
 ---
 
-## Shared Efficiency & Restore Guarantees (Both Modes)
+## Mode 3: Cloudflare (Worker + SQLite Durable Object + R2) + Modal
 
+Scale-to-zero cloud stack with zero always-on VPS and zero R2 keys in sandboxes:
+
+- **`deploy/cloudflare/`**: Cloudflare Worker + 1 SQLite Durable Object (`MemexHubDO`, up to 10 GB native ACID SQLite) + R2 bucket ($0 egress).
+  - Holds all relational metadata (`machines`, `sessions`, `session_projects` LWW overrides, `session_tags`, `usage_rollups`, `artifacts` for memories & dreams, revocable `tokens`, `cas_segments` + `cas_tombstones` + `cas_retired_segments`, `vector_shards`, and `record_log`).
+  - Proxies authenticated HTTP `Range` GETs (`206 Partial Content`) to R2 at `/v1/r2/*` and `/v1/blobs/*`.
+  - Triggers optional Modal webhooks non-blockingly when `small_segments > 8` or new records need embeddings.
+- **`deploy/modal/memex_worker.py`**: Scale-to-zero Modal functions for tiered Tantivy compaction (`compact_index` webhook + 15-min cron), GPU/CPU embedding backfill (`backfill_embeddings`), and nightly cross-machine `memex dream` (`run_dream`).
+
+```bash
+# 1. Deploy Cloudflare Worker + SQLite DO + R2:
+cd deploy/cloudflare && npx wrangler deploy
+npx wrangler secret put BOOTSTRAP_ADMIN_TOKEN
+
+# 2. Deploy optional Modal burst compute (compaction, embeddings, dreaming):
+modal deploy deploy/modal/memex_worker.py
+```
+
+---
+
+## Shared Efficiency, Metadata & Restore Guarantees (All Modes)
+
+- **Full SQLite metadata sync:** Syncs user-owned `state/session-metadata.sqlite` (`session_projects` LWW by `updated_at` + `session_tags` CRDT union), `analytics.sqlite` fields (`repo_project`, `git_root`, `git_common_dir`), `usage-cache.sqlite3` per-session/model token & USD cost rollups, `memory/snapshot.json`, and current `dreams` generations.
 - **Append-only byte-chunk + incremental record deltas:** Pure appends to `.jsonl`/`.ndjson` verify the tail in O(1), upload only appended bytes as a chunk (auto-compacting after 64 chunks), and index only newly added records.
 - **Zero-write idle ticks & SQLite stat cache:** Idle ticks do 0 network calls and 0 disk writes to `push-state.json`; unchanged SQLite harnesses (`db + -wal + -shm`) do 0 `/tmp` backups; daemon ticks use a 60s settle window on streaming files.
 - **Byte-verified restore & harness pull (`--fork`):**

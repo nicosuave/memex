@@ -1,0 +1,922 @@
+/**
+ * Memex Sync Control Plane on Cloudflare Workers + SQLite Durable Objects + R2.
+ *
+ * Architecture:
+ * - 1 SQLite Durable Object (`MemexHubDO`) per user/workspace (up to 10 GB native ACID SQLite,
+ *   scales to zero when idle): holds ALL relational metadata (`machines`, `sessions`,
+ *   `session_projects` LWW overrides, `session_tags`, `usage_rollups`, `artifacts` for memories &
+ *   dreams, `tokens` for per-sandbox revocable auth, `cas_segments` + `cas_tombstones` +
+ *   `cas_retired_segments`, `vector_shards`, and `record_log` for offline laptop pull-replicas).
+ * - Cloudflare R2 (`env.MEMEX_R2`, $0 egress): stores raw zstd transcript chunks (`blobs/<sha>.zst`),
+ *   immutable Tantivy segments (`index/segments/<seg_id>/*`), per-segment hotcaches
+ *   (`index/hotcache/<seg_id>.zst`), and content-addressed vector shards (`vectors/*`).
+ * - Edge Worker enforces per-sandbox scoped bearer tokens (`mmx_...`) and proxies authenticated
+ *   HTTP `Range` GETs directly to R2 (`206 Partial Content`) so sandboxes NEVER hold R2 keys.
+ * - Optional Modal webhooks (`MODAL_COMPACT_URL`, `MODAL_EMBED_URL`) are fired non-blockingly via
+ *   `ctx.waitUntil(...)` when small peer segments exceed 8 or new records need GPU/CPU embeddings.
+ */
+
+export interface Env {
+  MEMEX_HUB: DurableObjectNamespace;
+  MEMEX_R2: R2Bucket;
+  BOOTSTRAP_ADMIN_TOKEN?: string;
+  MODAL_COMPACT_URL?: string;
+  MODAL_EMBED_URL?: string;
+  MODAL_WEBHOOK_SECRET?: string;
+}
+
+type TokenRole = "admin" | "sandbox" | "read";
+
+interface TokenRow {
+  id: string;
+  name: string;
+  role: TokenRole;
+  group_name: string | null;
+  machine_id: string | null;
+  revoked_ms: number | null;
+}
+
+const COMPACTION_TRIGGER_SMALL = 8;
+const COMPACTION_KEEP_LARGEST = 3;
+const DEFAULT_GC_GRACE_MS = 15 * 60 * 1000;
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    const tenant = url.searchParams.get("tenant") || "default";
+    const id = env.MEMEX_HUB.idFromName(tenant);
+    const stub = env.MEMEX_HUB.get(id);
+
+    // Authenticated R2 direct blob / Range-read streaming at the edge (keeps large binary payloads
+    // out of DO memory while validating bearer tokens via the DO!).
+    if (url.pathname.startsWith("/v1/blobs/") || url.pathname.startsWith("/v1/r2/")) {
+      return handleEdgeR2(request, env, stub, url);
+    }
+
+    const resp = await stub.fetch(request);
+
+    // Non-blocking Modal webhook trigger if the DO flagged compaction or embedding backfill.
+    if (resp.headers.get("X-Memex-Trigger-Compact") === "1" && env.MODAL_COMPACT_URL) {
+      ctx.waitUntil(fireModalWebhook(env.MODAL_COMPACT_URL, env.MODAL_WEBHOOK_SECRET, { tenant, action: "compact" }));
+    }
+    if (resp.headers.get("X-Memex-Trigger-Embed") === "1" && env.MODAL_EMBED_URL) {
+      ctx.waitUntil(fireModalWebhook(env.MODAL_EMBED_URL, env.MODAL_WEBHOOK_SECRET, { tenant, action: "embed" }));
+    }
+
+    return resp;
+  },
+};
+
+async function handleEdgeR2(
+  request: Request,
+  env: Env,
+  stub: DurableObjectStub,
+  url: URL,
+): Promise<Response> {
+  const isWrite = request.method === "PUT" || request.method === "POST";
+  const authCheck = await stub.fetch(
+    new Request("https://do.internal/internal/auth", {
+      method: "POST",
+      headers: {
+        Authorization: request.headers.get("Authorization") ?? "",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ requirePush: isWrite }),
+    }),
+  );
+  if (!authCheck.ok) {
+    return authCheck;
+  }
+
+  // POST /v1/blobs/check -> batch HEAD against R2
+  if (url.pathname === "/v1/blobs/check" && request.method === "POST") {
+    const body = (await request.json()) as { sha256s: string[] };
+    const missing: string[] = [];
+    const checks = await Promise.all(
+      (body.sha256s || []).map(async (sha) => {
+        if (!/^[0-9a-f]{64}$/i.test(sha)) return null;
+        const head = await env.MEMEX_R2.head(`blobs/${sha}.zst`);
+        return head ? null : sha;
+      }),
+    );
+    for (const sha of checks) {
+      if (sha) missing.push(sha);
+    }
+    return jsonResponse({ missing });
+  }
+
+  // Resolve R2 object key
+  let r2Key: string;
+  if (url.pathname.startsWith("/v1/blobs/")) {
+    const sha = url.pathname.slice("/v1/blobs/".length);
+    if (!/^[0-9a-f]{64}$/i.test(sha)) {
+      return jsonResponse({ error: `invalid sha256 ${sha}` }, 400);
+    }
+    r2Key = `blobs/${sha}.zst`;
+  } else {
+    r2Key = decodeURIComponent(url.pathname.slice("/v1/r2/".length)).replace(/^\/+/, "");
+    if (!r2Key || r2Key.includes("..")) {
+      return jsonResponse({ error: "invalid r2 key" }, 400);
+    }
+  }
+
+  if (request.method === "PUT") {
+    const data = await request.arrayBuffer();
+    await env.MEMEX_R2.put(r2Key, data, {
+      httpMetadata: { contentType: request.headers.get("Content-Type") ?? "application/octet-stream" },
+    });
+    return new Response(null, { status: 204 });
+  }
+
+  if (request.method === "GET" || request.method === "HEAD") {
+    const rangeHeader = request.headers.get("Range");
+    const parsedRange = parseByteRange(rangeHeader);
+    if (request.method === "HEAD") {
+      const head = await env.MEMEX_R2.head(r2Key);
+      if (!head) return jsonResponse({ error: `not found: ${r2Key}` }, 404);
+      return new Response(null, {
+        status: 200,
+        headers: {
+          "Content-Length": String(head.size),
+          "Accept-Ranges": "bytes",
+          ETag: head.httpEtag,
+        },
+      });
+    }
+    const obj = await env.MEMEX_R2.get(r2Key, parsedRange ? { range: parsedRange } : undefined);
+    if (!obj) {
+      return jsonResponse({ error: `not found: ${r2Key}` }, 404);
+    }
+    const headers = new Headers();
+    headers.set("Accept-Ranges", "bytes");
+    headers.set("ETag", obj.httpEtag);
+    if (parsedRange) {
+      const end = Math.min(parsedRange.offset + parsedRange.length - 1, obj.size - 1);
+      headers.set("Content-Range", `bytes ${parsedRange.offset}-${end}/${obj.size}`);
+      headers.set("Content-Length", String(end - parsedRange.offset + 1));
+      return new Response(obj.body, { status: 206, headers });
+    }
+    headers.set("Content-Length", String(obj.size));
+    return new Response(obj.body, { status: 200, headers });
+  }
+
+  return jsonResponse({ error: "method not allowed" }, 405);
+}
+
+export class MemexHubDO implements DurableObject {
+  private sql: SqlStorage;
+  private env: Env;
+
+  constructor(state: DurableObjectState, env: Env) {
+    this.sql = state.storage.sql;
+    this.env = env;
+    this.initSchema();
+  }
+
+  private initSchema() {
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS tokens (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        role TEXT NOT NULL,
+        group_name TEXT,
+        machine_id TEXT,
+        created_ms INTEGER NOT NULL,
+        revoked_ms INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS machines (
+        machine_id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        group_name TEXT,
+        ephemeral INTEGER NOT NULL DEFAULT 0,
+        updated_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        machine_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        title TEXT,
+        project TEXT,
+        repo_project TEXT,
+        git_root TEXT,
+        git_common_dir TEXT,
+        cwd TEXT,
+        conversation_kind TEXT,
+        parent_session_id TEXT,
+        started_at INTEGER NOT NULL DEFAULT 0,
+        last_at INTEGER NOT NULL DEFAULT 0,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        raw_bytes INTEGER NOT NULL DEFAULT 0,
+        files_json TEXT NOT NULL,
+        record_fingerprint TEXT,
+        PRIMARY KEY (machine_id, source, session_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_last_at ON sessions(last_at DESC);
+      CREATE TABLE IF NOT EXISTS session_projects (
+        source TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        project TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (source, session_id)
+      );
+      CREATE TABLE IF NOT EXISTS session_tags (
+        source TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        tag TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (source, session_id, tag)
+      );
+      CREATE TABLE IF NOT EXISTS usage_rollups (
+        machine_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        model TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        first_ts_ms INTEGER NOT NULL,
+        last_ts_ms INTEGER NOT NULL,
+        event_count INTEGER NOT NULL,
+        raw_input INTEGER NOT NULL,
+        uncached_input INTEGER NOT NULL,
+        cache_read INTEGER NOT NULL,
+        cache_write INTEGER NOT NULL,
+        output INTEGER NOT NULL,
+        reasoning INTEGER NOT NULL,
+        cost_usd REAL NOT NULL,
+        PRIMARY KEY (machine_id, source, session_id, model, provider)
+      );
+      CREATE TABLE IF NOT EXISTS artifacts (
+        machine_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        updated_ms INTEGER NOT NULL,
+        json TEXT NOT NULL,
+        PRIMARY KEY (machine_id, kind)
+      );
+      CREATE TABLE IF NOT EXISTS cas_meta (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        generation INTEGER NOT NULL DEFAULT 0,
+        schema_fingerprint TEXT NOT NULL DEFAULT '',
+        updated_ms INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT OR IGNORE INTO cas_meta (id, generation, schema_fingerprint, updated_ms) VALUES (1, 0, '', 0);
+      CREATE TABLE IF NOT EXISTS cas_segments (
+        segment_id TEXT PRIMARY KEY,
+        segment_meta_json TEXT NOT NULL,
+        max_doc INTEGER NOT NULL,
+        total_bytes INTEGER NOT NULL,
+        added_gen INTEGER NOT NULL,
+        added_ms INTEGER NOT NULL,
+        files_json TEXT NOT NULL,
+        hotcache_key TEXT NOT NULL,
+        hotcache_bytes INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cas_tombstones (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        machine_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        replaced_at_gen INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cas_retired_segments (
+        segment_id TEXT PRIMARY KEY,
+        files_json TEXT NOT NULL,
+        hotcache_key TEXT NOT NULL,
+        retired_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS vector_shards (
+        shard_sha TEXT PRIMARY KEY,
+        model TEXT NOT NULL,
+        dimensions INTEGER NOT NULL,
+        r2_key TEXT NOT NULL,
+        vector_count INTEGER NOT NULL,
+        created_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS record_log (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        machine_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        cwd TEXT,
+        incremental INTEGER NOT NULL DEFAULT 0,
+        records_json TEXT NOT NULL,
+        created_ms INTEGER NOT NULL
+      );
+    `);
+  }
+
+  private async authenticate(request: Request): Promise<TokenRow | Response> {
+    const auth = request.headers.get("Authorization") ?? "";
+    const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!bearer) {
+      return jsonResponse({ error: "missing Bearer token" }, 401);
+    }
+    if (this.env.BOOTSTRAP_ADMIN_TOKEN && bearer === this.env.BOOTSTRAP_ADMIN_TOKEN) {
+      return {
+        id: "bootstrap",
+        name: "bootstrap-admin",
+        role: "admin",
+        group_name: null,
+        machine_id: null,
+        revoked_ms: null,
+      };
+    }
+    const hash = await sha256Hex(bearer);
+    const rows = this.sql
+      .exec<TokenRow>(
+        "SELECT id, name, role, group_name, machine_id, revoked_ms FROM tokens WHERE token_hash = ? AND revoked_ms IS NULL",
+        hash,
+      )
+      .toArray();
+    if (rows.length === 0) {
+      return jsonResponse({ error: "invalid or revoked token" }, 401);
+    }
+    return rows[0];
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (path === "/v1/health" && request.method === "GET") {
+      const machines = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM machines").one().c;
+      const sessions = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM sessions").one().c;
+      const seq = this.sql
+        .exec<{ s: number }>("SELECT COALESCE(MAX(seq), 0) AS s FROM record_log")
+        .one().s;
+      const meta = this.sql
+        .exec<{ generation: number }>("SELECT generation FROM cas_meta WHERE id = 1")
+        .one();
+      const segs = this.sql
+        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM cas_segments")
+        .one().c;
+      return jsonResponse({
+        ok: true,
+        backend: "cloudflare-do-r2",
+        machines,
+        sessions,
+        record_log_seq: seq,
+        cas_generation: meta.generation,
+        cas_segments: segs,
+        auth_enabled: true,
+      });
+    }
+
+    const token = await this.authenticate(request);
+    if (token instanceof Response) return token;
+
+    if (path === "/internal/auth" && request.method === "POST") {
+      const body = (await request.json()) as { requirePush?: boolean };
+      if (body.requirePush && token.role === "read") {
+        return jsonResponse({ error: "token does not have push permission" }, 403);
+      }
+      return jsonResponse({ ok: true, role: token.role });
+    }
+
+    // Token management (admin only)
+    if (path === "/v1/tokens" && request.method === "POST") {
+      if (token.role !== "admin") return jsonResponse({ error: "admin required" }, 403);
+      const req = (await request.json()) as {
+        name: string;
+        role?: TokenRole;
+        group?: string | null;
+        machine_id?: string | null;
+      };
+      const secret = `mmx_${randomHex(24)}`;
+      const tokenHash = await sha256Hex(secret);
+      const id = `tok_${randomHex(8)}`;
+      const now = Date.now();
+      const role: TokenRole = req.role ?? "sandbox";
+      this.sql.exec(
+        "INSERT INTO tokens (id, name, token_hash, role, group_name, machine_id, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        id,
+        req.name,
+        tokenHash,
+        role,
+        req.group ?? null,
+        req.machine_id ?? null,
+        now,
+      );
+      return jsonResponse({ record: { id, name: req.name, role, group: req.group, machine_id: req.machine_id, created_ms: now }, secret });
+    }
+
+    if (path === "/v1/tokens/revoke" && request.method === "POST") {
+      if (token.role !== "admin") return jsonResponse({ error: "admin required" }, 403);
+      const req = (await request.json()) as { target: string };
+      const now = Date.now();
+      const cursor = this.sql.exec(
+        "UPDATE tokens SET revoked_ms = ? WHERE revoked_ms IS NULL AND (id = ? OR name = ?)",
+        now,
+        req.target,
+        req.target,
+      );
+      return jsonResponse({ target: req.target, revoked: cursor.rowsWritten });
+    }
+
+    // Unified cloud push: ACID SQLite commit of sessions, session_projects (LWW), session_tags,
+    // usage_rollups, memories, dreams, new Tantivy segment, vector shards, and record_log.
+    if ((path === "/v1/cloud/push" || path === "/v1/push") && request.method === "POST") {
+      if (token.role === "read") {
+        return jsonResponse({ error: "read-only token cannot push" }, 403);
+      }
+      const req = (await request.json()) as any;
+      if (token.role === "sandbox") {
+        if (token.machine_id && token.machine_id !== req.machine_id) {
+          return jsonResponse({ error: "token machine scope mismatch" }, 403);
+        }
+        if (token.group_name && token.group_name !== req.group) {
+          return jsonResponse({ error: "token group scope mismatch" }, 403);
+        }
+      }
+      const now = Date.now();
+      this.sql.exec(
+        `INSERT INTO machines (machine_id, label, group_name, ephemeral, updated_ms)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(machine_id) DO UPDATE SET
+           label = excluded.label, group_name = excluded.group_name,
+           ephemeral = excluded.ephemeral, updated_ms = excluded.updated_ms`,
+        req.machine_id,
+        req.label,
+        req.group ?? null,
+        req.ephemeral ? 1 : 0,
+        now,
+      );
+
+      for (const s of req.sessions ?? []) {
+        const rawBytes = (s.files ?? []).reduce((a: number, f: any) => a + (f.raw_size ?? 0), 0);
+        this.sql.exec(
+          `INSERT INTO sessions (
+             machine_id, source, session_id, title, project, repo_project, git_root, git_common_dir,
+             cwd, conversation_kind, parent_session_id, started_at, last_at, message_count, raw_bytes, files_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
+             title = excluded.title, project = excluded.project, repo_project = excluded.repo_project,
+             git_root = excluded.git_root, git_common_dir = excluded.git_common_dir, cwd = excluded.cwd,
+             conversation_kind = excluded.conversation_kind, parent_session_id = excluded.parent_session_id,
+             started_at = excluded.started_at, last_at = excluded.last_at,
+             message_count = excluded.message_count, raw_bytes = excluded.raw_bytes, files_json = excluded.files_json`,
+          req.machine_id,
+          s.source,
+          s.session_id,
+          s.title ?? null,
+          s.project ?? null,
+          s.repo_project ?? null,
+          s.git_root ?? null,
+          s.git_common_dir ?? null,
+          s.cwd ?? null,
+          s.conversation_kind ?? null,
+          s.parent_session_id ?? null,
+          s.started_at ?? 0,
+          s.last_at ?? 0,
+          s.message_count ?? 0,
+          rawBytes,
+          JSON.stringify(s.files ?? []),
+        );
+      }
+
+      // Merge SQLite metadata (session_projects LWW, session_tags union, usage_rollups, memories, dreams)
+      const meta = req.metadata;
+      if (meta) {
+        for (const p of meta.session_meta?.projects ?? []) {
+          this.sql.exec(
+            `INSERT INTO session_projects (source, session_id, project, updated_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(source, session_id) DO UPDATE SET project = excluded.project, updated_at = excluded.updated_at
+             WHERE excluded.updated_at > session_projects.updated_at`,
+            p.source,
+            p.session_id,
+            p.project,
+            p.updated_at,
+          );
+        }
+        for (const t of meta.session_meta?.tags ?? []) {
+          this.sql.exec(
+            "INSERT OR IGNORE INTO session_tags (source, session_id, tag, created_at) VALUES (?, ?, ?, ?)",
+            t.source,
+            t.session_id,
+            t.tag,
+            t.created_at,
+          );
+        }
+        for (const u of meta.usage_rollups ?? []) {
+          this.sql.exec(
+            `INSERT INTO usage_rollups (
+               machine_id, source, session_id, model, provider, first_ts_ms, last_ts_ms, event_count,
+               raw_input, uncached_input, cache_read, cache_write, output, reasoning, cost_usd
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(machine_id, source, session_id, model, provider) DO UPDATE SET
+               first_ts_ms = excluded.first_ts_ms, last_ts_ms = excluded.last_ts_ms, event_count = excluded.event_count,
+               raw_input = excluded.raw_input, uncached_input = excluded.uncached_input,
+               cache_read = excluded.cache_read, cache_write = excluded.cache_write,
+               output = excluded.output, reasoning = excluded.reasoning, cost_usd = excluded.cost_usd`,
+            req.machine_id,
+            u.source,
+            u.session_id,
+            u.model,
+            u.provider,
+            u.first_ts_ms,
+            u.last_ts_ms,
+            u.event_count,
+            u.raw_input,
+            u.uncached_input,
+            u.cache_read,
+            u.cache_write,
+            u.output,
+            u.reasoning,
+            u.cost_usd,
+          );
+        }
+        if (meta.memory_snapshot) {
+          this.sql.exec(
+            `INSERT INTO artifacts (machine_id, kind, sha256, updated_ms, json) VALUES (?, 'memory', ?, ?, ?)
+             ON CONFLICT(machine_id, kind) DO UPDATE SET sha256 = excluded.sha256, updated_ms = excluded.updated_ms, json = excluded.json`,
+            req.machine_id,
+            meta.memory_snapshot.sha256,
+            meta.memory_snapshot.updated_ms,
+            meta.memory_snapshot.json,
+          );
+        }
+        if (meta.dream_snapshot) {
+          this.sql.exec(
+            `INSERT INTO artifacts (machine_id, kind, sha256, updated_ms, json) VALUES (?, 'dream', ?, ?, ?)
+             ON CONFLICT(machine_id, kind) DO UPDATE SET sha256 = excluded.sha256, updated_ms = excluded.updated_ms, json = excluded.json`,
+            req.machine_id,
+            meta.dream_snapshot.sha256,
+            meta.dream_snapshot.updated_ms,
+            meta.dream_snapshot.json,
+          );
+        }
+      }
+
+      // Append new Tantivy segment + tombstones in ACID SQLite (zero S3 CAS retries!)
+      let recordsIndexed = 0;
+      if (req.segment || (req.rewritten_scopes?.length ?? 0) > 0) {
+        const nextGen =
+          this.sql.exec<{ g: number }>("SELECT generation + 1 AS g FROM cas_meta WHERE id = 1").one().g;
+        this.sql.exec(
+          "UPDATE cas_meta SET generation = ?, schema_fingerprint = COALESCE(NULLIF(?, ''), schema_fingerprint), updated_ms = ? WHERE id = 1",
+          nextGen,
+          req.schema_fingerprint ?? "",
+          now,
+        );
+        for (const [source, sessionId] of req.rewritten_scopes ?? []) {
+          this.sql.exec(
+            "INSERT INTO cas_tombstones (machine_id, source, session_id, replaced_at_gen) VALUES (?, ?, ?, ?)",
+            req.machine_id,
+            source,
+            sessionId,
+            nextGen,
+          );
+        }
+        if (req.segment) {
+          const seg = req.segment;
+          this.sql.exec(
+            `INSERT OR REPLACE INTO cas_segments
+             (segment_id, segment_meta_json, max_doc, total_bytes, added_gen, added_ms, files_json, hotcache_key, hotcache_bytes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            seg.segment_id,
+            JSON.stringify(seg.segment_meta),
+            seg.max_doc,
+            seg.total_bytes,
+            nextGen,
+            now,
+            JSON.stringify(seg.files),
+            seg.hotcache_key,
+            seg.hotcache_bytes,
+          );
+          recordsIndexed += seg.max_doc ?? 0;
+        }
+      }
+
+      // Append session records to monotonic record_log for offline laptop pull-replicas
+      for (const batch of req.session_records ?? []) {
+        if (!batch.records?.length) continue;
+        recordsIndexed += batch.records.length;
+        this.sql.exec(
+          "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, records_json, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          req.machine_id,
+          batch.source,
+          batch.session_id,
+          null,
+          batch.incremental ? 1 : 0,
+          JSON.stringify(batch.records),
+          now,
+        );
+      }
+
+      const segCount = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM cas_segments").one().c;
+      const respHeaders = new Headers({ "Content-Type": "application/json" });
+      if (segCount > COMPACTION_KEEP_LARGEST + COMPACTION_TRIGGER_SMALL) {
+        respHeaders.set("X-Memex-Trigger-Compact", "1");
+      }
+      if (recordsIndexed > 0) {
+        respHeaders.set("X-Memex-Trigger-Embed", "1");
+      }
+      return new Response(
+        JSON.stringify({
+          machine_id: req.machine_id,
+          sessions_total: (req.sessions ?? []).length,
+          sessions_indexed: recordsIndexed > 0 ? 1 : 0,
+          records_indexed: recordsIndexed,
+          sessions_unchanged: 0,
+        }),
+        { status: 200, headers: respHeaders },
+      );
+    }
+
+    // Unified index manifest for direct Range-read Tantivy search against `/v1/r2/*`
+    if (path === "/v1/cloud/index" && request.method === "GET") {
+      const meta = this.sql
+        .exec<{ generation: number; schema_fingerprint: string; updated_ms: number }>(
+          "SELECT generation, schema_fingerprint, updated_ms FROM cas_meta WHERE id = 1",
+        )
+        .one();
+      const segments = this.sql
+        .exec<any>("SELECT * FROM cas_segments ORDER BY added_gen ASC")
+        .toArray()
+        .map((r) => ({
+          segment_id: r.segment_id,
+          segment_meta: JSON.parse(r.segment_meta_json),
+          max_doc: r.max_doc,
+          total_bytes: r.total_bytes,
+          added_gen: r.added_gen,
+          added_ms: r.added_ms,
+          files: JSON.parse(r.files_json),
+          hotcache_key: r.hotcache_key,
+          hotcache_bytes: r.hotcache_bytes,
+        }));
+      const tombstones = this.sql
+        .exec<any>("SELECT machine_id, source, session_id, replaced_at_gen FROM cas_tombstones")
+        .toArray();
+      const retired_segments = this.sql
+        .exec<any>("SELECT segment_id, files_json, hotcache_key, retired_ms FROM cas_retired_segments")
+        .toArray()
+        .map((r) => ({
+          segment_id: r.segment_id,
+          files: JSON.parse(r.files_json),
+          hotcache_key: r.hotcache_key,
+          retired_ms: r.retired_ms,
+        }));
+      return jsonResponse({
+        format: 1,
+        generation: meta.generation,
+        schema_fingerprint: meta.schema_fingerprint,
+        updated_ms: meta.updated_ms,
+        segments,
+        tombstones,
+        retired_segments,
+      });
+    }
+
+    // Atomic compaction swap + grace-window R2 GC (invoked by Modal worker or `memex sync compact`)
+    if (path === "/v1/cloud/compact/commit" && request.method === "POST") {
+      if (token.role === "read") return jsonResponse({ error: "write permission required" }, 403);
+      const req = (await request.json()) as {
+        peer_ids: string[];
+        merged_segment: any | null;
+        gc_grace_ms?: number;
+      };
+      const now = Date.now();
+      const graceMs = req.gc_grace_ms ?? DEFAULT_GC_GRACE_MS;
+
+      let peersMerged = 0;
+      if (req.peer_ids?.length) {
+        const liveRows = this.sql
+          .exec<any>("SELECT segment_id, files_json, hotcache_key FROM cas_segments")
+          .toArray();
+        const liveMap = new Map(liveRows.map((r) => [r.segment_id, r]));
+        const allPresent = req.peer_ids.every((pid) => liveMap.has(pid));
+        if (allPresent) {
+          const nextGen =
+            this.sql.exec<{ g: number }>("SELECT generation + 1 AS g FROM cas_meta WHERE id = 1").one().g;
+          this.sql.exec("UPDATE cas_meta SET generation = ?, updated_ms = ? WHERE id = 1", nextGen, now);
+          for (const pid of req.peer_ids) {
+            const row = liveMap.get(pid)!;
+            this.sql.exec("DELETE FROM cas_segments WHERE segment_id = ?", pid);
+            this.sql.exec(
+              "INSERT OR REPLACE INTO cas_retired_segments (segment_id, files_json, hotcache_key, retired_ms) VALUES (?, ?, ?, ?)",
+              pid,
+              row.files_json,
+              row.hotcache_key,
+              now,
+            );
+            peersMerged++;
+          }
+          if (req.merged_segment) {
+            const seg = req.merged_segment;
+            this.sql.exec(
+              `INSERT INTO cas_segments
+               (segment_id, segment_meta_json, max_doc, total_bytes, added_gen, added_ms, files_json, hotcache_key, hotcache_bytes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              seg.segment_id,
+              JSON.stringify(seg.segment_meta),
+              seg.max_doc,
+              seg.total_bytes,
+              nextGen,
+              now,
+              JSON.stringify(seg.files),
+              seg.hotcache_key,
+              seg.hotcache_bytes,
+            );
+          }
+          const minGen = this.sql
+            .exec<{ m: number | null }>("SELECT MIN(added_gen) AS m FROM cas_segments")
+            .one().m;
+          if (minGen !== null) {
+            this.sql.exec("DELETE FROM cas_tombstones WHERE replaced_at_gen <= ? AND replaced_at_gen < 9007199254740991", minGen);
+          }
+        }
+      }
+
+      // Grace-window R2 deletion for retired segments older than `graceMs`.
+      const expired = this.sql
+        .exec<any>("SELECT segment_id, files_json, hotcache_key FROM cas_retired_segments WHERE ? - retired_ms >= ?", now, graceMs)
+        .toArray();
+      let objectsDeleted = 0;
+      for (const row of expired) {
+        const files: string[] = JSON.parse(row.files_json);
+        const keys = [row.hotcache_key, ...files.map((f) => `index/segments/${row.segment_id}/${f}`)];
+        await this.env.MEMEX_R2.delete(keys);
+        objectsDeleted += keys.length;
+        this.sql.exec("DELETE FROM cas_retired_segments WHERE segment_id = ?", row.segment_id);
+      }
+
+      return jsonResponse({
+        peers_merged: peersMerged,
+        retired_segments_deleted: expired.length,
+        retired_objects_deleted: objectsDeleted,
+      });
+    }
+
+    if (path === "/v1/metadata" && request.method === "GET") {
+      const projects = this.sql
+        .exec<any>("SELECT source, session_id, project, updated_at FROM session_projects ORDER BY source, session_id")
+        .toArray();
+      const tags = this.sql
+        .exec<any>("SELECT source, session_id, tag, created_at FROM session_tags ORDER BY source, session_id, tag")
+        .toArray();
+      const usage_rollups = this.sql
+        .exec<any>(
+          `SELECT source, session_id, model, provider, first_ts_ms, last_ts_ms, event_count,
+                  raw_input, uncached_input, cache_read, cache_write, output, reasoning, cost_usd
+           FROM usage_rollups ORDER BY last_ts_ms DESC`,
+        )
+        .toArray();
+      const artRows = this.sql
+        .exec<any>("SELECT machine_id, kind, sha256, updated_ms, json FROM artifacts ORDER BY updated_ms DESC")
+        .toArray();
+      const memories = artRows
+        .filter((r) => r.kind === "memory")
+        .map((r) => [r.machine_id, { sha256: r.sha256, updated_ms: r.updated_ms, json: r.json }]);
+      const dreams = artRows
+        .filter((r) => r.kind === "dream")
+        .map((r) => [r.machine_id, { sha256: r.sha256, updated_ms: r.updated_ms, json: r.json }]);
+      return jsonResponse({ session_meta: { projects, tags }, usage_rollups, memories, dreams });
+    }
+
+    if (path === "/v1/records" && request.method === "GET") {
+      const since = Number(url.searchParams.get("since") ?? "0");
+      const limit = Math.max(1, Math.min(256, Number(url.searchParams.get("limit") ?? "64")));
+      const exclude = url.searchParams.get("exclude_machine")?.toLowerCase();
+      const rows = this.sql
+        .exec<any>(
+          "SELECT seq, machine_id, source, session_id, cwd, incremental, records_json FROM record_log WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+          since,
+          limit + 1,
+        )
+        .toArray();
+      const has_more = rows.length > limit;
+      if (has_more) rows.pop();
+      let next_seq = since;
+      const entries = [];
+      for (const r of rows) {
+        next_seq = Math.max(next_seq, r.seq);
+        if (exclude && r.machine_id.toLowerCase() === exclude) continue;
+        entries.push({
+          seq: r.seq,
+          machine_id: r.machine_id,
+          source: r.source,
+          session_id: r.session_id,
+          cwd: r.cwd,
+          incremental: Boolean(r.incremental),
+          records: JSON.parse(r.records_json),
+        });
+      }
+      return jsonResponse({ entries, next_seq, has_more });
+    }
+
+    if (path === "/v1/machines" && request.method === "GET") {
+      const groupFilter = url.searchParams.get("group");
+      const expand = url.searchParams.get("expand") === "true";
+      const rows = this.sql
+        .exec<any>(
+          `SELECT m.machine_id, m.label, m.group_name, m.ephemeral, m.updated_ms,
+                  COUNT(s.session_id) AS sessions, COALESCE(SUM(s.raw_bytes), 0) AS raw_bytes
+           FROM machines m LEFT JOIN sessions s ON s.machine_id = m.machine_id
+           GROUP BY m.machine_id ORDER BY m.updated_ms DESC`,
+        )
+        .toArray();
+      const machines: any[] = [];
+      const groups = new Map<string, any>();
+      for (const r of rows) {
+        if (groupFilter && r.group_name !== groupFilter) continue;
+        if (r.ephemeral && !expand) {
+          const g = r.group_name ?? "ephemeral";
+          const cur = groups.get(g) ?? { group: g, machines: 0, sessions: 0, raw_bytes: 0, newest_updated_ms: 0 };
+          cur.machines += 1;
+          cur.sessions += r.sessions;
+          cur.raw_bytes += r.raw_bytes;
+          cur.newest_updated_ms = Math.max(cur.newest_updated_ms, r.updated_ms);
+          groups.set(g, cur);
+        } else {
+          machines.push({
+            machine_id: r.machine_id,
+            label: r.label,
+            group: r.group_name,
+            ephemeral: Boolean(r.ephemeral),
+            updated_ms: r.updated_ms,
+            sessions: r.sessions,
+            raw_bytes: r.raw_bytes,
+          });
+        }
+      }
+      return jsonResponse({ machines, ephemeral_groups: Array.from(groups.values()) });
+    }
+
+    if (path === "/v1/sessions" && request.method === "GET") {
+      const limit = Math.max(1, Math.min(500, Number(url.searchParams.get("limit") ?? "30")));
+      const rows = this.sql
+        .exec<any>(
+          `SELECT s.machine_id, m.label AS machine_label, m.group_name AS grp, m.ephemeral,
+                  s.source, s.session_id, s.title, COALESCE(p.project, s.repo_project, s.project) AS project,
+                  s.cwd, s.started_at, s.last_at, s.message_count, s.raw_bytes, s.files_json
+           FROM sessions s
+           JOIN machines m ON m.machine_id = s.machine_id
+           LEFT JOIN session_projects p ON p.source = s.source AND p.session_id = s.session_id
+           ORDER BY s.last_at DESC LIMIT ?`,
+          limit,
+        )
+        .toArray()
+        .map((r) => ({
+          machine_id: r.machine_id,
+          machine_label: r.machine_label,
+          group: r.grp,
+          ephemeral: Boolean(r.ephemeral),
+          source: r.source,
+          session_id: r.session_id,
+          title: r.title,
+          project: r.project,
+          cwd: r.cwd,
+          started_at: r.started_at,
+          last_at: r.last_at,
+          message_count: r.message_count,
+          files: JSON.parse(r.files_json).length,
+          raw_bytes: r.raw_bytes,
+        }));
+      return jsonResponse(rows);
+    }
+
+    return jsonResponse({ error: `not found: ${path}` }, 404);
+  }
+}
+
+function parseByteRange(header: string | null): { offset: number; length: number } | null {
+  if (!header) return null;
+  const match = /^bytes=(\d+)-(\d+)$/.exec(header.trim());
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+  return { offset: start, length: end - start + 1 };
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function randomHex(bytes: number): string {
+  const arr = new Uint8Array(bytes);
+  crypto.getRandomValues(arr);
+  return Array.from(arr)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function fireModalWebhook(url: string, secret: string | undefined, payload: unknown) {
+  try {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (secret) headers["Authorization"] = `Bearer ${secret}`;
+    await fetch(url, { method: "POST", headers, body: JSON.stringify(payload) });
+  } catch {
+    // Best-effort non-blocking trigger; scheduled Modal cron acts as safety net.
+  }
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}

@@ -21,6 +21,7 @@ pub mod client;
 pub mod daemon;
 pub mod hub;
 pub mod manifest;
+pub mod meta;
 pub mod push;
 pub mod replica;
 pub mod restore;

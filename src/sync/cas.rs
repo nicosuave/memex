@@ -296,11 +296,13 @@ pub fn push_to_cas(
         options.settle_secs,
         &mut report,
     )?;
+    let local_meta = super::meta::collect_local_metadata(paths)?;
+    let meta_digest = local_meta.digest();
 
     let corpus_digest = compute_corpus_digest(
         &identity,
         options,
-        store.label(),
+        &format!("{}:{meta_digest}", store.label()),
         &sessions_by_key,
         &collected_files,
     );
@@ -703,6 +705,9 @@ pub fn push_to_cas(
             &session_catalog_key(&identity.uuid),
             serde_json::to_vec_pretty(&manifest)?,
         )?;
+        if !local_meta.is_empty() {
+            sync_cas_metadata(store, &identity.uuid, &local_meta)?;
+        }
 
         // 5. Build 1 standalone Tantivy segment + hotcache and commit via S3/R2 `If-Match` CAS!
         if !records_for_segment.is_empty() || !rewritten_scopes.is_empty() {
@@ -2204,6 +2209,89 @@ fn cas_backoff(attempt: usize) {
     let jitter = (uuid::Uuid::now_v7().as_u128() % 25) as u64;
     let delay_ms = (15u64 * (attempt as u64 + 1)).min(250) + jitter;
     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+}
+
+pub const CAS_SESSION_META_KEY: &str = "metadata/session-meta.json";
+
+/// Merge `session-metadata.sqlite` (`session_projects` LWW + `session_tags` union) into
+/// `metadata/session-meta.json` via S3/R2 `If-Match` CAS, and write per-machine usage/memory/dream
+/// metadata to `metadata/machines/<machine_id>.json`.
+fn sync_cas_metadata(
+    store: &RemoteStore,
+    machine_id: &str,
+    meta: &super::meta::MetadataSyncPayload,
+) -> Result<()> {
+    if !meta.session_meta.is_empty() {
+        for attempt in 0..CAS_MAX_RETRIES {
+            let current = store.get_with_version(CAS_SESSION_META_KEY)?;
+            let mut merged: super::meta::SessionMetaBundle = match &current {
+                Some(v) => serde_json::from_slice(&v.bytes).unwrap_or_default(),
+                None => super::meta::SessionMetaBundle::default(),
+            };
+
+            let mut proj_map: BTreeMap<(String, String), super::meta::SyncedProjectOverride> =
+                merged
+                    .projects
+                    .into_iter()
+                    .map(|p| ((p.source.clone(), p.session_id.clone()), p))
+                    .collect();
+            for p in &meta.session_meta.projects {
+                let k = (p.source.clone(), p.session_id.clone());
+                match proj_map.get(&k) {
+                    Some(existing) if existing.updated_at >= p.updated_at => {}
+                    _ => {
+                        proj_map.insert(k, p.clone());
+                    }
+                }
+            }
+            merged.projects = proj_map.into_values().collect();
+
+            let mut tag_map: BTreeMap<(String, String, String), super::meta::SyncedSessionTag> =
+                merged
+                    .tags
+                    .into_iter()
+                    .map(|t| ((t.source.clone(), t.session_id.clone(), t.tag.clone()), t))
+                    .collect();
+            for t in &meta.session_meta.tags {
+                tag_map
+                    .entry((t.source.clone(), t.session_id.clone(), t.tag.clone()))
+                    .or_insert_with(|| t.clone());
+            }
+            merged.tags = tag_map.into_values().collect();
+
+            let payload = serde_json::to_vec_pretty(&merged)?;
+            match store.put_cas(CAS_SESSION_META_KEY, payload, current.as_ref())? {
+                CasResult::Committed => break,
+                CasResult::PreconditionFailed => cas_backoff(attempt),
+            }
+        }
+    }
+
+    if !meta.usage_rollups.is_empty()
+        || meta.memory_snapshot.is_some()
+        || meta.dream_snapshot.is_some()
+    {
+        let key = format!("metadata/machines/{machine_id}.json");
+        let per_machine = serde_json::json!({
+            "machine_id": machine_id,
+            "updated_ms": super::now_ms(),
+            "usage_rollups": meta.usage_rollups,
+            "memory_snapshot": meta.memory_snapshot,
+            "dream_snapshot": meta.dream_snapshot,
+        });
+        store.put(&key, serde_json::to_vec_pretty(&per_machine)?)?;
+    }
+    Ok(())
+}
+
+/// Pull and LWW-merge remote `metadata/session-meta.json` into local `state/session-metadata.sqlite`.
+pub fn pull_cas_session_meta(paths: &Paths, store: &RemoteStore) -> Result<(usize, usize)> {
+    let Some(bytes) = store.get(CAS_SESSION_META_KEY)? else {
+        return Ok((0, 0));
+    };
+    let bundle: super::meta::SessionMetaBundle =
+        serde_json::from_slice(&bytes).context("parse metadata/session-meta.json")?;
+    super::meta::merge_session_meta(paths, &bundle)
 }
 
 #[cfg(test)]

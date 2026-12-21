@@ -207,11 +207,13 @@ pub fn push_to_hub(
         options.settle_secs,
         &mut report,
     )?;
+    let local_meta = super::meta::collect_local_metadata(paths)?;
+    let meta_digest = local_meta.digest();
 
     let corpus_digest = compute_corpus_digest(
         &identity,
         options,
-        &client.token_fingerprint(),
+        &format!("{}:{}", client.token_fingerprint(), meta_digest),
         &sessions_by_key,
         &collected_files,
     );
@@ -602,6 +604,7 @@ pub fn push_to_hub(
             ephemeral: options.ephemeral,
             sessions,
             session_records,
+            metadata: (!local_meta.is_empty()).then_some(local_meta),
         })?;
         report.records_indexed = resp.records_indexed;
         report.index_published = resp.records_indexed > 0;
@@ -873,6 +876,9 @@ pub(super) fn collect_local_corpus(
                     .clone()
                     .or_else(|| row.repo_project.clone())
                     .or_else(|| (!row.project.is_empty()).then(|| row.project.clone())),
+                repo_project: row.repo_project.clone(),
+                git_root: row.git_root.clone(),
+                git_common_dir: None,
                 cwd: row.cwd.clone(),
                 conversation_kind: row.conversation_kind.clone(),
                 parent_session_id: row.parent_session_id.clone(),
