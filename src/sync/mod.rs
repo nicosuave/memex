@@ -15,6 +15,7 @@
 //! ```
 
 pub mod client;
+pub mod daemon;
 pub mod hub;
 pub mod manifest;
 pub mod prune;

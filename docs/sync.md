@@ -32,11 +32,29 @@ export MEMEX_SYNC_GROUP="sandboxes"
 export MEMEX_SYNC_EPHEMERAL=1
 
 # Search your Mac + every other sandbox immediately on boot (1 RTT, < 15 ms, 0 MB download):
-memex search "migration" --remote
-memex sync search "migration" --group sandboxes
+# `MEMEX_SYNC_URL=http://...` auto-federates the hub into every Memex command and MCP!
+memex search "migration"
+memex sessions --machine hub
+memex session <session-id> --machine hub
+memex show <record-id> --machine hub
+memex context <record-id> --machine hub
+memex mcp   # all MCP tools see the hub automatically
 
-# Push raw transcripts + parsed records before exiting (deduplicated, immediately searchable):
+# Push raw transcripts + parsed records before exiting (batched commits, immediately searchable):
 memex sync push
+```
+
+### Daemon integration (`~/.memex/config.toml`)
+
+```toml
+[sync]
+url = "http://mac-mini.tailnet:7742"
+token = "mmx_..."
+auto_push = true          # daemon pushes incrementally in background
+push_interval_secs = 300
+auto_federate = true      # auto-registers "hub" in search, sessions, show, context, MCP
+# Optional: run the hub directly inside `memex daemon`:
+# serve_listen = "0.0.0.0:7742"
 ```
 
 ### Pull or restore a session

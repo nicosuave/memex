@@ -2507,7 +2507,7 @@ pub fn run_rpc_stdio(root: Option<std::path::PathBuf>) -> Result<()> {
         let report_progress = request.usage_progress
             && matches!(&request.request,
             RpcOperation::HomeActivity { request, .. } if request.metric == crate::web::ActivityMetric::Tokens);
-        let action = || handle_rpc(&paths, &config, request.request);
+        let action = || handle_rpc(&paths, &config, request.request, true);
         let result = if report_progress {
             crate::usage::with_usage_progress(action, |progress| {
                 writeln!(
@@ -2538,7 +2538,41 @@ pub fn run_rpc_stdio(root: Option<std::path::PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn handle_rpc(paths: &Paths, config: &UserConfig, request: RpcOperation) -> Result<RpcPayload> {
+/// Serve one native Memex federation RPC request (`RpcRequest` JSON) directly against a
+/// `memex sync serve` hub's unified index and analytics store without scanning local disk
+/// harness directories.
+pub(crate) fn handle_hub_rpc(paths: &Paths, config: &UserConfig, input: &[u8]) -> Result<Vec<u8>> {
+    if input.len() > MAX_RPC_REQUEST_BYTES {
+        bail!("RPC request exceeds maximum size of {MAX_RPC_REQUEST_BYTES} bytes");
+    }
+    let request: RpcRequest = serde_json::from_slice(input).context("invalid memex RPC request")?;
+    let response = if request.protocol != RPC_PROTOCOL {
+        RpcPayload::Error {
+            message: format!(
+                "unsupported RPC protocol {}; expected {RPC_PROTOCOL}",
+                request.protocol
+            ),
+        }
+    } else {
+        match handle_rpc(paths, config, request.request, false) {
+            Ok(payload) => payload,
+            Err(err) => RpcPayload::Error {
+                message: err.to_string(),
+            },
+        }
+    };
+    Ok(serde_json::to_vec(&RpcResponse {
+        protocol: RPC_PROTOCOL,
+        response,
+    })?)
+}
+
+fn handle_rpc(
+    paths: &Paths,
+    config: &UserConfig,
+    request: RpcOperation,
+    allow_local_refresh: bool,
+) -> Result<RpcPayload> {
     match request {
         RpcOperation::Projects { source, tags } => Ok(RpcPayload::Projects {
             projects: crate::cli::collect_projects(paths, source, tags)?,
@@ -2572,7 +2606,9 @@ fn handle_rpc(paths: &Paths, config: &UserConfig, request: RpcOperation) -> Resu
         }),
         RpcOperation::MemorySearch { options } => {
             options.validate()?;
-            ensure_local_index(paths, config)?;
+            if allow_local_refresh {
+                ensure_local_index(paths, config)?;
+            }
             Ok(RpcPayload::MemoryHits {
                 hits: crate::memory_search::search_memory(paths, &options)?,
             })
@@ -2581,7 +2617,7 @@ fn handle_rpc(paths: &Paths, config: &UserConfig, request: RpcOperation) -> Resu
             document: Box::new(read_memory(paths, config, LOCAL_MACHINE_ID, &request)?),
         }),
         RpcOperation::Search { spec } => {
-            let mut records = search_local(paths, config, &spec, true)?;
+            let mut records = search_local(paths, config, &spec, allow_local_refresh)?;
             spec.abbreviate(&mut records);
             Ok(RpcPayload::Records { records })
         }
@@ -2589,13 +2625,19 @@ fn handle_rpc(paths: &Paths, config: &UserConfig, request: RpcOperation) -> Resu
             limit,
             project_grouping,
         } => Ok(RpcPayload::Records {
-            records: recent_local(paths, config, limit, project_grouping, true)?,
+            records: recent_local(paths, config, limit, project_grouping, allow_local_refresh)?,
         }),
         RpcOperation::Session {
             session_id,
             source_path,
         } => {
-            refresh_local_sessions(paths, config, [(session_id.as_str(), source_path.as_str())])?;
+            if allow_local_refresh {
+                refresh_local_sessions(
+                    paths,
+                    config,
+                    [(session_id.as_str(), source_path.as_str())],
+                )?;
+            }
             let index = SearchIndex::open_or_create(&paths.index)?;
             let records = records_for_session(&index, &session_id, &source_path)?;
             Ok(RpcPayload::Session {
@@ -2663,7 +2705,9 @@ fn handle_rpc(paths: &Paths, config: &UserConfig, request: RpcOperation) -> Resu
             max_chars,
         } => {
             validate_session_batch(&requests)?;
-            refresh_local_sessions(paths, config, session_keys(&requests))?;
+            if allow_local_refresh {
+                refresh_local_sessions(paths, config, session_keys(&requests))?;
+            }
             let contexts = session_pages_local(paths, &requests)?;
             Ok(RpcPayload::BoundedSessionPages {
                 pages: apply_session_pages_budget(contexts, Some(max_chars))?,
@@ -2671,14 +2715,22 @@ fn handle_rpc(paths: &Paths, config: &UserConfig, request: RpcOperation) -> Resu
         }
         RpcOperation::SessionPage { request } => {
             validate_session_page_request(&request)?;
-            refresh_local_sessions(paths, config, session_keys(std::slice::from_ref(&request)))?;
+            if allow_local_refresh {
+                refresh_local_sessions(
+                    paths,
+                    config,
+                    session_keys(std::slice::from_ref(&request)),
+                )?;
+            }
             Ok(RpcPayload::SessionPage {
                 context: session_pages_local(paths, std::slice::from_ref(&request))?.remove(0),
             })
         }
         RpcOperation::SessionBatch { requests } => {
             validate_session_batch(&requests)?;
-            refresh_local_sessions(paths, config, session_keys(&requests))?;
+            if allow_local_refresh {
+                refresh_local_sessions(paths, config, session_keys(&requests))?;
+            }
             let contexts = session_pages_local(paths, &requests)?;
             Ok(RpcPayload::SessionBatch { contexts })
         }
@@ -3798,6 +3850,26 @@ fn rpc(
     operation: RpcOperation,
     timeout: Duration,
 ) -> Result<RpcPayload> {
+    if let Some(hub_url) = machine.hub_url() {
+        validate_machine(machine)?;
+        let request = serde_json::to_vec(&RpcRequest {
+            protocol: RPC_PROTOCOL,
+            request: operation,
+            usage_progress: false,
+        })?;
+        let client = crate::sync::client::HubClient::new(hub_url, machine.hub_token())?;
+        let raw = client.rpc_raw(&request, timeout)?;
+        let response: RpcResponse = serde_json::from_slice(&raw)
+            .with_context(|| format!("invalid hub RPC response from '{}'", machine.id))?;
+        if response.protocol != RPC_PROTOCOL {
+            bail!(
+                "machine '{}' uses RPC protocol {}; expected {RPC_PROTOCOL}",
+                machine.id,
+                response.protocol
+            );
+        }
+        return Ok(response.response);
+    }
     let mut child = spawn_rpc(paths, machine, timeout, false)?;
     let usage_progress = matches!(&operation,
         RpcOperation::HomeActivity { request, .. } if request.metric == crate::web::ActivityMetric::Tokens);
@@ -3965,9 +4037,19 @@ fn validate_machine(machine: &MachineConfig) -> Result<()> {
     {
         bail!("invalid machine id '{}'", machine.id);
     }
+    if let Some(url) = machine.hub_url() {
+        if !crate::sync::client::is_hub_url(url) {
+            bail!(
+                "machine '{}' has invalid hub URL {:?}; expected http:// or https://",
+                machine.id,
+                url
+            );
+        }
+        return Ok(());
+    }
     let target = machine
         .ssh_target()
-        .ok_or_else(|| anyhow!("machine '{}' has no SSH control transport", machine.id))?;
+        .ok_or_else(|| anyhow!("machine '{}' has no SSH or hub transport", machine.id))?;
     if target.starts_with('-') || target.is_empty() || target.chars().any(char::is_whitespace) {
         bail!("machine '{}' has an unsafe SSH target", machine.id);
     }
@@ -4473,6 +4555,8 @@ mod tests {
             id: id.to_string(),
             label: None,
             ssh: None,
+            url: None,
+            token: None,
             command: None,
             enabled: None,
             control: Some(ControlConfig {

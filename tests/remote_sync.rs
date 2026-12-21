@@ -889,3 +889,229 @@ fn hub_serve_multi_sandbox_tokens_revocation_remote_search_and_mirror() {
     assert!(mirror_dir.path().join("hub-blobs").is_dir());
     assert!(mirror_dir.path().join("machines").is_dir());
 }
+
+#[test]
+fn hub_native_federation_and_concurrent_burst_sandboxes() {
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let hub_url = format!("http://{addr}");
+
+    let hub_home = tempfile::tempdir().unwrap();
+    let hub_root = hub_home.path().join("hub-memex");
+    let hub_claude = hub_home.path().join("claude");
+    let hub_codex = hub_home.path().join("codex");
+
+    let token_out: Value = serde_json::from_str(&run_ok(
+        memex_cmd(hub_home.path(), &hub_claude, &hub_codex).args([
+            "sync",
+            "token",
+            "create",
+            "--name",
+            "fleet",
+            "--role",
+            "sandbox",
+            "--group",
+            "sandboxes",
+            "--root",
+            hub_root.to_str().unwrap(),
+            "--json",
+        ]),
+    ))
+    .unwrap();
+    let fleet_token = token_out["secret"].as_str().unwrap().to_string();
+
+    let server = memex_cmd(hub_home.path(), &hub_claude, &hub_codex)
+        .args([
+            "sync",
+            "serve",
+            "--listen",
+            &addr.to_string(),
+            "--root",
+            hub_root.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn hub");
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = ChildGuard(server);
+
+    let client = memex::sync::client::HubClient::new(&hub_url, Some(fleet_token.clone())).unwrap();
+    let mut ready = false;
+    for _ in 0..40 {
+        if client.health().is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "hub did not become healthy");
+
+    // 1. Burst: 8 ephemeral sandboxes push simultaneously in parallel threads!
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let hub_url = hub_url.clone();
+            let fleet_token = fleet_token.clone();
+            handles.push(scope.spawn(move || {
+                let sb_home = tempfile::tempdir().unwrap();
+                let sb_root = sb_home.path().join("memex");
+                let sb_claude = sb_home.path().join("claude");
+                let sb_codex = sb_home.path().join("codex");
+                let sid = format!("{idx:08x}-1111-2222-3333-444444444444");
+                write_claude_session(
+                    &sb_claude,
+                    "-workspace-burst",
+                    &sid,
+                    "/workspace/burst",
+                    &format!("Burst sandbox {idx} checking cobalt_wave_token_{idx}"),
+                    &format!("Confirmed cobalt_wave_token_{idx} completed cleanly."),
+                );
+                let out: Value = serde_json::from_str(&run_ok(
+                    memex_cmd(sb_home.path(), &sb_claude, &sb_codex)
+                        .env("MEMEX_SYNC_URL", &hub_url)
+                        .env("MEMEX_SYNC_TOKEN", &fleet_token)
+                        .env("MEMEX_SYNC_GROUP", "sandboxes")
+                        .env("MEMEX_SYNC_LABEL", format!("burst-{idx}"))
+                        .env("MEMEX_SYNC_EPHEMERAL", "1")
+                        .args([
+                            "sync",
+                            "push",
+                            "--root",
+                            sb_root.to_str().unwrap(),
+                            "--json",
+                        ]),
+                ))
+                .unwrap();
+                assert_eq!(out["sessions_total"].as_u64(), Some(1));
+                assert!(out["records_indexed"].as_u64().unwrap() >= 2);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("burst sandbox push thread panicked");
+        }
+    });
+
+    // 2. Fresh sandbox with ZERO config.toml — ONLY MEMEX_SYNC_URL + MEMEX_SYNC_TOKEN — uses
+    // normal `memex search`, `memex sessions`, `memex session`, `memex show`, and `memex context`!
+    let reader_home = tempfile::tempdir().unwrap();
+    let reader_root = reader_home.path().join("memex");
+    let reader_claude = reader_home.path().join("claude");
+    let reader_codex = reader_home.path().join("codex");
+
+    // Normal `memex search` (NO --remote flag!) automatically queries local + "hub"!
+    let search_out: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &fleet_token)
+            .args([
+                "search",
+                "cobalt_wave_token_5",
+                "--format",
+                "json",
+                "--fields",
+                "machine,session_id,record_id,text",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    let hits = search_out.as_array().unwrap();
+    assert!(
+        !hits.is_empty(),
+        "expected federated hub hits from plain `memex search`"
+    );
+    assert_eq!(hits[0]["machine"], "hub");
+    let target_sid = hits[0]["session_id"].as_str().unwrap().to_string();
+    let target_rid = hits[0]["record_id"].as_str().unwrap().to_string();
+    assert_eq!(target_sid, "00000005-1111-2222-3333-444444444444");
+
+    // Normal `memex sessions` automatically lists all 8 sandbox sessions from "hub"!
+    let sessions_out = run_ok(
+        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &fleet_token)
+            .args([
+                "sessions",
+                "--machine",
+                "hub",
+                "--format",
+                "json",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    );
+    let sessions_json: Value = serde_json::from_str(&sessions_out).unwrap();
+    assert_eq!(sessions_json.as_array().unwrap().len(), 8);
+
+    // Normal `memex session <sid> --machine hub` reads paginated conversation from the hub!
+    let session_page: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &fleet_token)
+            .args([
+                "session",
+                &target_sid,
+                "--machine",
+                "hub",
+                "--format",
+                "json",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    assert!(session_page.to_string().contains("cobalt_wave_token_5"));
+
+    // Normal `memex show --record-id <record_id> --machine hub` reads one record from the hub!
+    let show_out: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &fleet_token)
+            .args([
+                "show",
+                "--record-id",
+                &target_rid,
+                "--machine",
+                "hub",
+                "--format",
+                "json",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    assert!(show_out.to_string().contains("cobalt_wave_token_5"));
+
+    // Normal `memex context --record-id <record_id> --machine hub` reads surrounding turns from the hub!
+    let ctx_out: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &fleet_token)
+            .args([
+                "context",
+                "--record-id",
+                &target_rid,
+                "--machine",
+                "hub",
+                "--format",
+                "json",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    assert!(ctx_out.to_string().contains("cobalt_wave_token_5"));
+}

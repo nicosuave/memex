@@ -678,6 +678,18 @@ pub struct SyncConfig {
     pub auto_download_max_mib: Option<u64>,
     /// Seconds to reuse cached S3/file remote manifests before re-listing (default 60).
     pub manifest_cache_ttl_secs: Option<u64>,
+    /// Automatically include an `http://`/`https://` sync hub as a federated remote machine
+    /// (`"hub"`) in `memex search`, `memex sessions`, `memex session`, `memex show`, `memex context`,
+    /// and `memex mcp` (default true).
+    pub auto_federate: Option<bool>,
+    /// Automatically push local changes from `memex daemon` on `push_interval_secs` (default true
+    /// when `[sync] url` is configured).
+    pub auto_push: Option<bool>,
+    /// Interval in seconds between background daemon sync pushes (default 300).
+    pub push_interval_secs: Option<u64>,
+    /// Optional address (e.g. `"127.0.0.1:7742"`) to host `memex sync serve` directly inside
+    /// `memex daemon`.
+    pub serve_listen: Option<String>,
 }
 
 impl SyncConfig {
@@ -762,6 +774,27 @@ impl SyncConfig {
 
     pub fn manifest_cache_ttl(&self) -> Duration {
         Duration::from_secs(self.manifest_cache_ttl_secs.unwrap_or(60))
+    }
+
+    pub fn auto_federate(&self) -> bool {
+        if let Ok(value) = std::env::var("MEMEX_SYNC_AUTO_FEDERATE") {
+            let trimmed = value.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "0" | "false" | "no" | "off") {
+                return false;
+            }
+            if matches!(trimmed.as_str(), "1" | "true" | "yes" | "on") {
+                return true;
+            }
+        }
+        self.auto_federate.unwrap_or(true)
+    }
+
+    pub fn auto_push(&self) -> bool {
+        self.auto_push.unwrap_or(true)
+    }
+
+    pub fn push_interval(&self) -> Duration {
+        Duration::from_secs(self.push_interval_secs.unwrap_or(300).max(5))
     }
 }
 
@@ -899,6 +932,10 @@ pub struct MachineConfig {
     pub label: Option<String>,
     /// Backwards-compatible shorthand for an SSH control transport.
     pub ssh: Option<String>,
+    /// HTTP/HTTPS URL of a running `memex sync serve` hub.
+    pub url: Option<String>,
+    /// Optional Bearer token for an HTTP hub machine (falls back to `MEMEX_SYNC_TOKEN`).
+    pub token: Option<SecretString>,
     /// Executable used by the SSH RPC command. Defaults to "memex".
     pub command: Option<String>,
     pub enabled: Option<bool>,
@@ -917,6 +954,26 @@ impl MachineConfig {
             .filter(|control| control.kind == "ssh")
             .map(|control| control.host.as_str())
             .or(self.ssh.as_deref())
+    }
+
+    pub fn hub_url(&self) -> Option<&str> {
+        self.url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }
+
+    pub fn hub_token(&self) -> Option<String> {
+        self.token
+            .as_ref()
+            .map(|secret| secret.expose().trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                std::env::var("MEMEX_SYNC_TOKEN")
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            })
     }
 
     pub fn command(&self) -> &str {
@@ -952,10 +1009,12 @@ impl UserConfig {
         let path = paths.root.join("config.toml");
         let data_root = Some(paths.root.clone());
         if !path.exists() {
-            return Ok(Self {
+            let mut config = Self {
                 data_root,
                 ..Self::default()
-            });
+            };
+            config.attach_auto_hub();
+            return Ok(config);
         }
         let contents = std::fs::read_to_string(path)?;
         let mut config = UserConfig {
@@ -1011,7 +1070,40 @@ impl UserConfig {
                     .map_err(|_| anyhow!("{key} needs a UTF-8 config directory"))?;
             }
         }
+        config.attach_auto_hub();
         Ok(config)
+    }
+
+    /// When `[sync] url` (or `MEMEX_SYNC_URL`) points to a running `memex sync serve` hub
+    /// (`http://`/`https://`) and `auto_federate` is enabled, automatically register a
+    /// federated `"hub"` machine so `memex search`, `memex sessions`, `memex session`,
+    /// `memex show`, `memex context`, `memex mcp`, `memex web`, and `memex tui` query it
+    /// natively with zero extra configuration.
+    fn attach_auto_hub(&mut self) {
+        if !self.sync.auto_federate() {
+            return;
+        }
+        let Some(url) = self.sync.resolved_url() else {
+            return;
+        };
+        if !crate::sync::client::is_hub_url(&url) {
+            return;
+        }
+        if self.machines.iter().any(|m| m.id == "hub") {
+            return;
+        }
+        let token = self.sync.resolved_token().map(SecretString);
+        self.machines.push(MachineConfig {
+            id: "hub".to_string(),
+            label: Some("Sync Hub".to_string()),
+            ssh: None,
+            url: Some(url),
+            token,
+            command: None,
+            enabled: Some(true),
+            control: None,
+            index: None,
+        });
     }
 
     /// Claude Code `projects` directories to read: `claude_paths`, else

@@ -17,7 +17,8 @@ use super::tokens::{
     CreatedToken, TokenRecord, TokenRole, authenticate_token, count_active_tokens, create_token,
     init_tokens_table, list_tokens, revoke_token,
 };
-use crate::config::Paths;
+use crate::analytics::{AnalyticsStore, AnalyticsWriter, analytics_path};
+use crate::config::{Paths, UserConfig};
 use crate::index::{QueryOptions, SearchIndex, SessionScopeKey};
 use crate::types::{Record, SourceFilter, SourceKind};
 use anyhow::{Context, Result, anyhow, bail};
@@ -230,11 +231,18 @@ pub struct Hub {
     inner: Arc<HubInner>,
 }
 
+struct PushJob {
+    req: HubPushRequest,
+    reply: tokio::sync::oneshot::Sender<Result<HubPushResponse, ApiError>>,
+}
+
 struct HubInner {
+    hub_paths: Paths,
     blobs_dir: PathBuf,
     index_dir: PathBuf,
     db: Mutex<Connection>,
     write_lock: Mutex<()>,
+    push_tx: std::sync::mpsc::SyncSender<PushJob>,
     auth_enabled: bool,
     mirror: Option<RemoteStore>,
 }
@@ -242,23 +250,50 @@ struct HubInner {
 impl Hub {
     pub fn open(paths: &Paths, auth_enabled: bool, mirror: Option<RemoteStore>) -> Result<Self> {
         let dir = hub_dir(paths);
+        let hub_paths = Paths::new(Some(dir.clone()))?;
+        hub_paths.ensure_dirs()?;
         let blobs_dir = dir.join("blobs");
-        let index_dir = dir.join("index");
         fs::create_dir_all(&blobs_dir)?;
-        fs::create_dir_all(&index_dir)?;
         let conn = open_hub_db(paths)?;
-        // Ensure unified index exists on startup so readers always succeed immediately.
-        let _ = SearchIndex::open_or_create(&index_dir)?;
-        Ok(Self {
-            inner: Arc::new(HubInner {
-                blobs_dir,
-                index_dir,
-                db: Mutex::new(conn),
-                write_lock: Mutex::new(()),
-                auth_enabled,
-                mirror,
-            }),
-        })
+        // Ensure unified index & analytics store exist on startup so readers/RPCs succeed immediately.
+        let _ = SearchIndex::open_or_create(&hub_paths.index)?;
+        let analytics = AnalyticsStore::open(analytics_path(&hub_paths.state))?;
+        analytics.mark_complete()?;
+
+        let (push_tx, push_rx) = std::sync::mpsc::sync_channel::<PushJob>(256);
+        let inner = Arc::new(HubInner {
+            index_dir: hub_paths.index.clone(),
+            hub_paths,
+            blobs_dir,
+            db: Mutex::new(conn),
+            write_lock: Mutex::new(()),
+            push_tx,
+            auth_enabled,
+            mirror,
+        });
+
+        // Dedicated batched commit worker: coalesces concurrent sandbox pushes into ONE
+        // Tantivy commit + generation publish + AnalyticsWriter flush instead of N serial commits.
+        let worker_hub = Self {
+            inner: Arc::clone(&inner),
+        };
+        std::thread::Builder::new()
+            .name("memex-hub-writer".to_string())
+            .spawn(move || {
+                while let Ok(first) = push_rx.recv() {
+                    let mut batch = vec![first];
+                    while batch.len() < 64 {
+                        match push_rx.try_recv() {
+                            Ok(job) => batch.push(job),
+                            Err(_) => break,
+                        }
+                    }
+                    worker_hub.process_push_batch(batch);
+                }
+            })
+            .context("spawn hub commit worker")?;
+
+        Ok(Self { inner })
     }
 
     /// Ensure at least one active token exists when auth is enabled, returning a newly
@@ -392,199 +427,281 @@ impl Hub {
         }
     }
 
-    fn handle_push(&self, req: HubPushRequest) -> Result<HubPushResponse, ApiError> {
+    async fn enqueue_push(&self, req: HubPushRequest) -> Result<HubPushResponse, ApiError> {
         crate::machine_identity::validate_machine_id(&req.machine_id)
             .map_err(ApiError::bad_request)?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.inner
+            .push_tx
+            .send(PushJob { req, reply: tx })
+            .map_err(|_| ApiError::internal(anyhow!("hub commit worker stopped")))?;
+        rx.await
+            .map_err(|_| ApiError::internal(anyhow!("hub commit worker dropped reply")))?
+    }
+
+    /// Process a coalesced batch of concurrent pushes in ONE Tantivy commit + generation publish
+    /// + AnalyticsWriter flush so burst sandbox exits do not serialize N separate commits.
+    fn process_push_batch(&self, batch: Vec<PushJob>) {
         let _write_guard = self.inner.write_lock.lock().expect("hub write lock");
 
-        // Map incoming record batches by (source, session_id).
-        let mut records_by_session: HashMap<(String, String), HubSessionRecords> = req
-            .session_records
-            .into_iter()
-            .map(|batch| ((batch.source.clone(), batch.session_id.clone()), batch))
-            .collect();
+        struct PreparedPush {
+            machine_id: String,
+            label: String,
+            group: Option<String>,
+            ephemeral: bool,
+            sessions: Vec<ArchivedSession>,
+            to_index: Vec<(String, String, Option<String>, Vec<Record>)>,
+            unchanged: usize,
+            reply: tokio::sync::oneshot::Sender<Result<HubPushResponse, ApiError>>,
+        }
 
-        // Determine which sessions changed fingerprint and allocate doc_ids.
-        let mut to_index: Vec<(String, String, String, Vec<Record>)> = Vec::new();
-        let mut unchanged = 0usize;
         let now = super::now_ms();
+        let mut prepared = Vec::with_capacity(batch.len());
 
-        {
-            let conn = self.inner.db.lock().expect("hub db");
-            conn.execute(
-                "INSERT INTO machines (machine_id, label, group_name, ephemeral, updated_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(machine_id) DO UPDATE SET
-                   label = excluded.label,
-                   group_name = excluded.group_name,
-                   ephemeral = excluded.ephemeral,
-                   updated_ms = excluded.updated_ms",
-                params![
-                    req.machine_id,
-                    req.label,
-                    req.group,
-                    i64::from(req.ephemeral),
-                    now
-                ],
-            )
-            .map_err(|e| ApiError::internal(e.into()))?;
+        for job in batch {
+            let HubPushRequest {
+                machine_id,
+                label,
+                group,
+                ephemeral,
+                sessions,
+                session_records,
+            } = job.req;
 
-            for session in &req.sessions {
-                let existing_fp: Option<String> = conn
-                    .query_row(
-                        "SELECT record_fingerprint FROM sessions
-                         WHERE machine_id = ?1 AND source = ?2 AND session_id = ?3",
-                        params![req.machine_id, session.source, session.session_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| ApiError::internal(e.into()))?
-                    .flatten();
+            let mut records_by_session: HashMap<(String, String), HubSessionRecords> =
+                session_records
+                    .into_iter()
+                    .map(|b| ((b.source.clone(), b.session_id.clone()), b))
+                    .collect();
+            let mut to_index = Vec::new();
+            let mut unchanged = 0usize;
 
-                let raw_bytes: u64 = session.files.iter().map(|f| f.raw_size).sum();
-                let files_json = serde_json::to_string(&session.files)
-                    .map_err(|e| ApiError::internal(e.into()))?;
-
-                let key = (session.source.clone(), session.session_id.clone());
-                let new_fp = if let Some(batch) = records_by_session.remove(&key) {
-                    if existing_fp.as_deref() == Some(batch.fingerprint.as_str()) {
-                        unchanged += 1;
-                        existing_fp
-                    } else {
-                        let fp = batch.fingerprint.clone();
-                        to_index.push((
-                            session.source.clone(),
-                            session.session_id.clone(),
-                            fp.clone(),
-                            batch.records,
-                        ));
-                        Some(fp)
-                    }
-                } else {
-                    unchanged += 1;
-                    existing_fp
-                };
-
+            let db_res: Result<(), ApiError> = (|| {
+                let conn = self.inner.db.lock().expect("hub db");
                 conn.execute(
-                    "INSERT INTO sessions (
-                        machine_id, source, session_id, title, project, cwd,
-                        conversation_kind, parent_session_id, started_at, last_at,
-                        message_count, raw_bytes, files_json, record_fingerprint
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                     ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
-                        title = excluded.title,
-                        project = excluded.project,
-                        cwd = excluded.cwd,
-                        conversation_kind = excluded.conversation_kind,
-                        parent_session_id = excluded.parent_session_id,
-                        started_at = excluded.started_at,
-                        last_at = excluded.last_at,
-                        message_count = excluded.message_count,
-                        raw_bytes = excluded.raw_bytes,
-                        files_json = excluded.files_json,
-                        record_fingerprint = excluded.record_fingerprint",
-                    params![
-                        req.machine_id,
-                        session.source,
-                        session.session_id,
-                        session.title,
-                        session.project,
-                        session.cwd,
-                        session.conversation_kind,
-                        session.parent_session_id,
-                        session.started_at as i64,
-                        session.last_at as i64,
-                        session.message_count as i64,
-                        raw_bytes as i64,
-                        files_json,
-                        new_fp,
-                    ],
+                    "INSERT INTO machines (machine_id, label, group_name, ephemeral, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(machine_id) DO UPDATE SET
+                       label = excluded.label,
+                       group_name = excluded.group_name,
+                       ephemeral = excluded.ephemeral,
+                       updated_ms = excluded.updated_ms",
+                    params![machine_id, label, group, i64::from(ephemeral), now],
                 )
                 .map_err(|e| ApiError::internal(e.into()))?;
-            }
-        }
 
-        let mut records_indexed = 0usize;
-        let sessions_indexed = to_index.len();
-        if !to_index.is_empty() {
-            let total_records: u64 = to_index
-                .iter()
-                .map(|(_, _, _, recs)| recs.len() as u64)
-                .sum();
-            let mut next_doc_id = {
-                let conn = self.inner.db.lock().expect("hub db");
-                self.next_doc_id(&conn, total_records)
-                    .map_err(ApiError::internal)?
-            };
+                for session in &sessions {
+                    let existing_fp: Option<String> = conn
+                        .query_row(
+                            "SELECT record_fingerprint FROM sessions
+                             WHERE machine_id = ?1 AND source = ?2 AND session_id = ?3",
+                            params![machine_id, session.source, session.session_id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| ApiError::internal(e.into()))?
+                        .flatten();
 
-            let index = SearchIndex::open_or_create_for_ingest(&self.inner.index_dir)
-                .map_err(ApiError::internal)?;
-            let mut writer = index.writer().map_err(ApiError::internal)?;
+                    let raw_bytes: u64 = session.files.iter().map(|f| f.raw_size).sum();
+                    let files_json = serde_json::to_string(&session.files)
+                        .map_err(|e| ApiError::internal(e.into()))?;
 
-            for (source_label, session_id, _fp, records) in to_index {
-                if SourceKind::from_label(&source_label).is_none() {
-                    continue;
-                }
-                // Delete any previous records belonging to this (machine, session_id, source_path).
-                let existing_paths: HashSet<String> = records
-                    .iter()
-                    .map(|r| encode_hub_path(&req.machine_id, &r.source_path))
-                    .collect();
-                for path in &existing_paths {
-                    let scope = crate::state::SessionScope {
-                        session_id: session_id.clone(),
-                        source_path: path.clone(),
+                    let key = (session.source.clone(), session.session_id.clone());
+                    let new_fp = if let Some(rec_batch) = records_by_session.remove(&key) {
+                        if existing_fp.as_deref() == Some(rec_batch.fingerprint.as_str()) {
+                            unchanged += 1;
+                            existing_fp
+                        } else {
+                            let fp = rec_batch.fingerprint.clone();
+                            to_index.push((
+                                session.source.clone(),
+                                session.session_id.clone(),
+                                session.cwd.clone(),
+                                rec_batch.records,
+                            ));
+                            Some(fp)
+                        }
+                    } else {
+                        unchanged += 1;
+                        existing_fp
                     };
-                    index
-                        .delete_by_source_scope(&mut writer, &scope)
-                        .map_err(ApiError::internal)?;
-                }
 
-                // Deduplicate incoming records by canonical_record_id.
-                let mut seen_ids = HashSet::with_capacity(records.len());
-                for mut record in records {
-                    let cid = crate::retrieval::canonical_record_id(&record);
-                    if !seen_ids.insert(cid) {
-                        continue;
+                    conn.execute(
+                        "INSERT INTO sessions (
+                            machine_id, source, session_id, title, project, cwd,
+                            conversation_kind, parent_session_id, started_at, last_at,
+                            message_count, raw_bytes, files_json, record_fingerprint
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                         ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
+                            title = excluded.title,
+                            project = excluded.project,
+                            cwd = excluded.cwd,
+                            conversation_kind = excluded.conversation_kind,
+                            parent_session_id = excluded.parent_session_id,
+                            started_at = excluded.started_at,
+                            last_at = excluded.last_at,
+                            message_count = excluded.message_count,
+                            raw_bytes = excluded.raw_bytes,
+                            files_json = excluded.files_json,
+                            record_fingerprint = excluded.record_fingerprint",
+                        params![
+                            machine_id,
+                            session.source,
+                            session.session_id,
+                            session.title,
+                            session.project,
+                            session.cwd,
+                            session.conversation_kind,
+                            session.parent_session_id,
+                            session.started_at as i64,
+                            session.last_at as i64,
+                            session.message_count as i64,
+                            raw_bytes as i64,
+                            files_json,
+                            new_fp,
+                        ],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                }
+                Ok(())
+            })();
+
+            match db_res {
+                Ok(()) => prepared.push(PreparedPush {
+                    machine_id,
+                    label,
+                    group,
+                    ephemeral,
+                    sessions,
+                    to_index,
+                    unchanged,
+                    reply: job.reply,
+                }),
+                Err(err) => {
+                    let _ = job.reply.send(Err(err));
+                }
+            }
+        }
+
+        let total_records: u64 = prepared
+            .iter()
+            .flat_map(|p| p.to_index.iter())
+            .map(|(_, _, _, recs)| recs.len() as u64)
+            .sum();
+
+        let mut indexed_counts: Vec<usize> = vec![0; prepared.len()];
+        let index_res: Result<(), ApiError> = if total_records > 0 {
+            (|| {
+                let mut next_doc_id = {
+                    let conn = self.inner.db.lock().expect("hub db");
+                    self.next_doc_id(&conn, total_records)
+                        .map_err(ApiError::internal)?
+                };
+                let index = SearchIndex::open_or_create_for_ingest(&self.inner.index_dir)
+                    .map_err(ApiError::internal)?;
+                let mut writer = index.writer().map_err(ApiError::internal)?;
+                let mut analytics =
+                    AnalyticsWriter::open(analytics_path(&self.inner.hub_paths.state))
+                        .map_err(ApiError::internal)?;
+
+                for (p_idx, item) in prepared.iter_mut().enumerate() {
+                    for (source_label, session_id, cwd, records) in item.to_index.drain(..) {
+                        let Some(source_kind) = SourceKind::from_label(&source_label) else {
+                            continue;
+                        };
+                        let existing_paths: HashSet<String> = records
+                            .iter()
+                            .map(|r| encode_hub_path(&item.machine_id, &r.source_path))
+                            .collect();
+                        for path in &existing_paths {
+                            let scope = crate::state::SessionScope {
+                                session_id: session_id.clone(),
+                                source_path: path.clone(),
+                            };
+                            index
+                                .delete_by_source_scope(&mut writer, &scope)
+                                .map_err(ApiError::internal)?;
+                            analytics
+                                .delete_session_scope(&scope)
+                                .map_err(ApiError::internal)?;
+                            if let Some(cwd_str) = &cwd {
+                                analytics.set_session_cwd(source_kind, path, &session_id, cwd_str);
+                            }
+                        }
+
+                        let mut seen_ids = HashSet::with_capacity(records.len());
+                        for mut record in records {
+                            let cid = crate::retrieval::canonical_record_id(&record);
+                            if !seen_ids.insert(cid) {
+                                continue;
+                            }
+                            record.doc_id = next_doc_id;
+                            next_doc_id += 1;
+                            record.source_path =
+                                encode_hub_path(&item.machine_id, &record.source_path);
+                            analytics.record(&record).map_err(ApiError::internal)?;
+                            index
+                                .add_record_owned(&mut writer, record)
+                                .map_err(ApiError::internal)?;
+                            indexed_counts[p_idx] += 1;
+                        }
                     }
-                    record.doc_id = next_doc_id;
-                    next_doc_id += 1;
-                    record.source_path = encode_hub_path(&req.machine_id, &record.source_path);
-                    index
-                        .add_record_owned(&mut writer, record)
-                        .map_err(ApiError::internal)?;
-                    records_indexed += 1;
+                }
+                writer.commit().map_err(|e| ApiError::internal(e.into()))?;
+                index.publish_generation().map_err(ApiError::internal)?;
+                analytics.flush().map_err(ApiError::internal)?;
+                let store = AnalyticsStore::open(analytics_path(&self.inner.hub_paths.state))
+                    .map_err(ApiError::internal)?;
+                store.mark_complete().map_err(ApiError::internal)?;
+                Ok(())
+            })()
+        } else {
+            Ok(())
+        };
+
+        for (p_idx, item) in prepared.into_iter().enumerate() {
+            if let Err(err) = &index_res {
+                let _ = item.reply.send(Err(ApiError {
+                    status: err.status,
+                    message: err.message.clone(),
+                }));
+                continue;
+            }
+            if let Some(mirror) = &self.inner.mirror {
+                let mirror_manifest = super::manifest::MachineManifest {
+                    format: super::manifest::MANIFEST_FORMAT,
+                    encoding: super::manifest::ENCODING_ZSTD.to_string(),
+                    machine_id: item.machine_id.clone(),
+                    label: item.label.clone(),
+                    group: item.group.clone(),
+                    ephemeral: item.ephemeral,
+                    updated_ms: now,
+                    sessions: item.sessions.clone(),
+                    index: None,
+                };
+                if let Ok(json) = serde_json::to_vec(&mirror_manifest) {
+                    let _ = mirror.put(&super::manifest::manifest_key(&item.machine_id), json);
                 }
             }
-            writer.commit().map_err(|e| ApiError::internal(e.into()))?;
-            index.publish_generation().map_err(ApiError::internal)?;
+            let sessions_indexed = usize::from(indexed_counts[p_idx] > 0);
+            let _ = item.reply.send(Ok(HubPushResponse {
+                machine_id: item.machine_id,
+                sessions_total: item.sessions.len(),
+                sessions_indexed,
+                records_indexed: indexed_counts[p_idx],
+                sessions_unchanged: item.unchanged,
+            }));
         }
+    }
 
-        // Optional mirror of manifest snapshot to S3/file store.
-        if let Some(mirror) = &self.inner.mirror {
-            let mirror_manifest = super::manifest::MachineManifest {
-                format: super::manifest::MANIFEST_FORMAT,
-                encoding: super::manifest::ENCODING_ZSTD.to_string(),
-                machine_id: req.machine_id.clone(),
-                label: req.label.clone(),
-                group: req.group.clone(),
-                ephemeral: req.ephemeral,
-                updated_ms: now,
-                sessions: req.sessions.clone(),
-                index: None,
-            };
-            if let Ok(json) = serde_json::to_vec(&mirror_manifest) {
-                let _ = mirror.put(&super::manifest::manifest_key(&req.machine_id), json);
-            }
-        }
-
-        Ok(HubPushResponse {
-            machine_id: req.machine_id,
-            sessions_total: req.sessions.len(),
-            sessions_indexed,
-            records_indexed,
-            sessions_unchanged: unchanged,
-        })
+    fn handle_rpc(&self, body: &[u8]) -> Result<Vec<u8>, ApiError> {
+        let mut config = UserConfig {
+            auto_index_on_search: Some(false),
+            ..UserConfig::default()
+        };
+        config.sync.auto_federate = Some(false);
+        crate::machine::handle_hub_rpc(&self.inner.hub_paths, &config, body)
+            .map_err(ApiError::internal)
     }
 
     fn handle_search(&self, req: HubSearchRequest) -> Result<RemoteSearchReport, ApiError> {
@@ -1116,6 +1233,8 @@ impl Hub {
             let index = SearchIndex::open_or_create_for_ingest(&self.inner.index_dir)
                 .map_err(ApiError::internal)?;
             let mut writer = index.writer().map_err(ApiError::internal)?;
+            let analytics = AnalyticsWriter::open(analytics_path(&self.inner.hub_paths.state))
+                .map_err(ApiError::internal)?;
             let conn = self.inner.db.lock().expect("hub db");
             for victim in &victims {
                 for (sid, hub_path) in &victim.scopes {
@@ -1125,6 +1244,9 @@ impl Hub {
                     };
                     index
                         .delete_by_source_scope(&mut writer, &scope)
+                        .map_err(ApiError::internal)?;
+                    analytics
+                        .delete_session_scope(&scope)
                         .map_err(ApiError::internal)?;
                 }
                 conn.execute(
@@ -1174,6 +1296,7 @@ pub fn build_router(hub: Hub) -> Router {
         .route("/v1/blobs/check", post(api_check_blobs))
         .route("/v1/blobs/{sha256}", put(api_put_blob).get(api_get_blob))
         .route("/v1/push", post(api_push))
+        .route("/v1/rpc", post(api_rpc))
         .route("/v1/search", post(api_search))
         .route("/v1/sessions", get(api_sessions))
         .route("/v1/sessions/files", get(api_session_files))
@@ -1181,6 +1304,52 @@ pub fn build_router(hub: Hub) -> Router {
         .route("/v1/prune", post(api_prune))
         .layer(DefaultBodyLimit::max(MAX_HUB_BODY_BYTES))
         .with_state(hub)
+}
+
+/// Handle returned by [`spawn_background`] that shuts down the hub server on drop.
+pub struct RunningHub {
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RunningHub {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Spawn the hub HTTP server in a background thread (used by `memex daemon` when
+/// `[sync] serve_listen` is configured).
+pub fn spawn_background(hub: Hub, listen: SocketAddr) -> Result<RunningHub> {
+    let std_listener = std::net::TcpListener::bind(listen)
+        .with_context(|| format!("bind sync hub on {listen}"))?;
+    std_listener.set_nonblocking(true)?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = std::thread::Builder::new()
+        .name("memex-sync-hub".to_string())
+        .spawn(move || {
+            super::store::block_on(async move {
+                let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+                    return;
+                };
+                let router = build_router(hub);
+                let _ = axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.await;
+                    })
+                    .await;
+            });
+        })
+        .context("spawn background sync hub")?;
+    Ok(RunningHub {
+        shutdown: Some(tx),
+        handle: Some(handle),
+    })
 }
 
 /// Bind and serve the Memex Sync Hub until Ctrl-C / SIGTERM.
@@ -1323,8 +1492,20 @@ async fn api_push(
             t.name, req.machine_id, req.group
         )));
     }
-    let resp = hub.handle_push(req)?;
+    let resp = hub.enqueue_push(req).await?;
     Ok(Json(resp))
+}
+
+async fn api_rpc(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Bytes, ApiError> {
+    let _ = hub.auth(&headers)?;
+    let resp = tokio::task::spawn_blocking(move || hub.handle_rpc(&body))
+        .await
+        .map_err(|e| ApiError::internal(anyhow!("rpc task join: {e}")))??;
+    Ok(Bytes::from(resp))
 }
 
 async fn api_search(

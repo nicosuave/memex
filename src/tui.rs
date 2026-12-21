@@ -9112,6 +9112,8 @@ cat '{peers}'/"$host.response"
             id: "mini".to_string(),
             label: None,
             ssh: Some("mini".to_string()),
+            url: None,
+            token: None,
             command: None,
             enabled: None,
             control: None,

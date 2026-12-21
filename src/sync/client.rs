@@ -235,6 +235,51 @@ impl HubClient {
         self.post_json("/v1/prune", req)
     }
 
+    /// Execute a native Memex federation RPC request (`RpcRequest` JSON) against the hub's
+    /// `POST /v1/rpc` endpoint with per-call timeout and transient-error retries.
+    pub fn rpc_raw(&self, request_json: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        let config = ureq::config::Config::builder()
+            .timeout_global(Some(timeout))
+            .http_status_as_error(false)
+            .build();
+        let agent = Agent::new_with_config(config);
+        let url = format!("{}/v1/rpc", self.base_url);
+        for attempt in 1..=MAX_RETRIES {
+            let mut req = agent.post(&url);
+            if let Some(token) = &self.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            match req
+                .header("Content-Type", "application/json")
+                .send(request_json)
+            {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if (200..300).contains(&status) {
+                        let mut bytes = Vec::new();
+                        r.into_body()
+                            .as_reader()
+                            .take(MAX_RESPONSE_BYTES)
+                            .read_to_end(&mut bytes)?;
+                        return Ok(bytes);
+                    }
+                    let msg = read_error_body(r);
+                    if is_transient_status(status) && attempt < MAX_RETRIES {
+                        std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                        continue;
+                    }
+                    bail!("hub POST /v1/rpc failed (HTTP {status}): {msg}");
+                }
+                Err(err) if attempt < MAX_RETRIES => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                }
+                Err(err) => return Err(anyhow!("hub POST /v1/rpc: {err}")),
+            }
+        }
+        unreachable!()
+    }
+
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         let url = format!("{}{path}", self.base_url);
         self.get_json_url(&url)

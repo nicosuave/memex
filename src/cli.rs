@@ -2651,6 +2651,13 @@ fn run_index_loop(
             None
         }
     };
+    let _sync_daemon = match crate::sync::daemon::SyncDaemonHandle::start(&paths) {
+        Ok(handle) => handle,
+        Err(error) => {
+            eprintln!("daemon sync worker unavailable: {error:#}");
+            None
+        }
+    };
     let result = (|| {
         // Reject incompatible indexes before starting listeners or writable staging.
         SearchIndex::open_or_create(&paths.index)?;
