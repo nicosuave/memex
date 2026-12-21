@@ -10,6 +10,7 @@
 
 use super::cas::{
     DEFAULT_GC_GRACE_MS, compact_cas, load_cas_manifest, needs_cas_compaction, push_to_cas,
+    push_to_cloud,
 };
 use super::client::{HubClient, is_hub_url};
 use super::hub::{Hub, RunningHub, spawn_background};
@@ -130,6 +131,7 @@ fn run_one_cycle(paths: &Paths, url: &str) -> Result<()> {
 
     if is_hub_url(url) {
         let client = HubClient::new(url, config.sync.resolved_token())?;
+        let is_cloud = client.is_cloud_backend().unwrap_or(false);
         if config.sync.auto_push() {
             let options = PushOptions {
                 label: label.clone(),
@@ -139,7 +141,11 @@ fn run_one_cycle(paths: &Paths, url: &str) -> Result<()> {
                 dry_run: false,
                 settle_secs: 60,
             };
-            let _ = push_to_hub(paths, &config, &client, &options)?;
+            if is_cloud {
+                let _ = push_to_cloud(paths, &config, &client, &options)?;
+            } else {
+                let _ = push_to_hub(paths, &config, &client, &options)?;
+            }
         }
         if config.sync.pull_replica() {
             let _ = pull_replica(paths, &client, ephemeral, label.as_deref())?;

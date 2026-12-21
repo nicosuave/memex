@@ -1584,3 +1584,202 @@ fn sqlite_metadata_tags_projects_and_memories_sync_across_hub_and_cas() {
     assert_eq!(assigned_c.project.as_deref(), Some("custom-opal-project"));
     assert_eq!(assigned_c.tags, vec!["incident", "p0"]);
 }
+
+#[test]
+fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
+    use memex::config::{Paths, UserConfig};
+    use memex::index::SearchIndex;
+    use memex::sync::cas::{compact_cloud, push_to_cloud, search_cloud};
+    use memex::sync::client::HubClient;
+    use memex::sync::hub::HubSearchRequest;
+    use memex::sync::push::PushOptions;
+    use memex::sync::replica::pull_replica;
+    use memex::vector::VectorIndex;
+
+    let hub = TestHub::start(None);
+    let client = HubClient::new(&hub.url, Some(hub.admin_token.clone())).unwrap();
+
+    // 1. Machine A: create & index a Claude session AND populate local VectorIndex embeddings.
+    let mac_a = tempfile::tempdir().unwrap();
+    let root_a = mac_a.path().join("memex");
+    let claude_a = mac_a.path().join("claude");
+    let codex_a = mac_a.path().join("codex");
+    let sid_a = "eeeeeeee-1111-2222-3333-444444444444";
+    let file_a = write_claude_session(
+        &claude_a,
+        "-Users-dev-cloud-a",
+        sid_a,
+        "/Users/dev/cloud-a",
+        "Investigate cloud_do_r2_alpha_signal",
+        "Confirmed cloud_do_r2_alpha_signal cleanly.",
+    );
+    run_ok(memex_cmd(mac_a.path(), &claude_a, &codex_a).args([
+        "index",
+        "--root",
+        root_a.to_str().unwrap(),
+    ]));
+
+    let paths_a = Paths::new(Some(root_a.clone())).unwrap();
+    let idx_a = SearchIndex::open_or_create(&paths_a.index).unwrap();
+    let recs_a = idx_a.records_by_session_id(sid_a).unwrap();
+    assert_eq!(recs_a.len(), 2);
+    let mut vec_a =
+        VectorIndex::open_or_create(&paths_a.vectors, 4, Some("test-cloud-embed-v1")).unwrap();
+    for (i, rec) in recs_a.iter().enumerate() {
+        let v = if i == 0 {
+            [1.0_f32, 0.0, 0.0, 0.0]
+        } else {
+            [0.0_f32, 1.0, 0.0, 0.0]
+        };
+        vec_a.add(rec.doc_id, &v).unwrap();
+    }
+    vec_a.save().unwrap();
+    drop(idx_a);
+
+    let cfg_a = UserConfig::default();
+    let opts_a = PushOptions {
+        label: Some("mac-cloud-a".to_string()),
+        group: Some("workstations".to_string()),
+        ephemeral: false,
+        raw_only: false,
+        dry_run: false,
+        settle_secs: 0,
+    };
+    let push_a1 = push_to_cloud(&paths_a, &cfg_a, &client, &opts_a).unwrap();
+    assert_eq!(push_a1.sessions_total, 1);
+    assert_eq!(push_a1.records_indexed, 2);
+
+    // Append 1 new turn on Machine A, re-index locally, and push incrementally to `/v1/cloud/push`!
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&file_a).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("{sid_a}-u2"),
+                "sessionId": sid_a,
+                "cwd": "/Users/dev/cloud-a",
+                "timestamp": "2026-04-12T10:08:00Z",
+                "message": { "role": "user", "content": "Follow-up cloud_do_r2_beta_delta" }
+            })
+        )
+        .unwrap();
+    }
+    run_ok(memex_cmd(mac_a.path(), &claude_a, &codex_a).args([
+        "index",
+        "--root",
+        root_a.to_str().unwrap(),
+    ]));
+    let push_a2 = push_to_cloud(&paths_a, &cfg_a, &client, &opts_a).unwrap();
+    assert_eq!(push_a2.delta_chunks_uploaded, 1);
+    assert_eq!(push_a2.incremental_sessions, 1);
+    assert_eq!(push_a2.records_indexed, 1);
+
+    // 2. Sandbox B pushes a separate session to `/v1/cloud/push` (so we have 3 small segments!).
+    let sb = tempfile::tempdir().unwrap();
+    let root_sb = sb.path().join("memex");
+    let claude_sb = sb.path().join("claude");
+    let codex_sb = sb.path().join("codex");
+    let sid_sb = "ffffffff-1111-2222-3333-444444444444";
+    write_claude_session(
+        &claude_sb,
+        "-workspace-sb",
+        sid_sb,
+        "/workspace/sb",
+        "Sandbox checking cloud_sandbox_gamma_marker",
+        "Confirmed cloud_sandbox_gamma_marker ok.",
+    );
+    run_ok(memex_cmd(sb.path(), &claude_sb, &codex_sb).args([
+        "index",
+        "--root",
+        root_sb.to_str().unwrap(),
+    ]));
+    let paths_sb = Paths::new(Some(root_sb)).unwrap();
+    let opts_sb = PushOptions {
+        label: Some("sb-cloud-1".to_string()),
+        group: Some("sandboxes".to_string()),
+        ephemeral: true,
+        raw_only: false,
+        dry_run: false,
+        settle_secs: 0,
+    };
+    let push_sb = push_to_cloud(&paths_sb, &UserConfig::default(), &client, &opts_sb).unwrap();
+    assert_eq!(push_sb.records_indexed, 2);
+
+    // Verify 3 live segments and 1 content-addressed vector shard registered in `/v1/cloud/index` + `/v1/vectors`.
+    let cloud_manifest = client.cloud_index().unwrap();
+    assert_eq!(cloud_manifest.segments.len(), 3);
+    let vector_shards = client.vectors().unwrap();
+    assert_eq!(vector_shards.len(), 1);
+    assert_eq!(vector_shards[0].model, "test-cloud-embed-v1");
+    assert_eq!(vector_shards[0].vector_count, 2);
+
+    // 3. Search via `/v1/cloud/index` + authenticated HTTP `Range` GETs (`/v1/r2/*` `206 Partial Content`)!
+    let reader = tempfile::tempdir().unwrap();
+    let reader_paths = Paths::new(Some(reader.path().join("memex"))).unwrap();
+    let req_alpha = HubSearchRequest {
+        query: "cloud_do_r2_alpha_signal".to_string(),
+        machines: Vec::new(),
+        group: None,
+        project: None,
+        roles: Vec::new(),
+        tool: None,
+        session_id: None,
+        source: None,
+        since: None,
+        until: None,
+        limit: 10,
+    };
+    let (rep1, stats1) = search_cloud(&reader_paths, &client, &req_alpha).unwrap();
+    assert_eq!(rep1.hits.len(), 2);
+    assert_eq!(rep1.hits[0].machine_label, "mac-cloud-a");
+    assert_eq!(stats1.hotcaches_fetched, 3);
+
+    // Warm search reuses immutable on-disk per-segment hotcaches (0 hotcache fetches!).
+    let (rep2, stats2) = search_cloud(&reader_paths, &client, &req_alpha).unwrap();
+    assert_eq!(rep2.hits.len(), 2);
+    assert_eq!(stats2.hotcaches_fetched, 0);
+
+    // Also finds the sandbox hit across the same unified index!
+    let mut req_sb = req_alpha.clone();
+    req_sb.query = "cloud_sandbox_gamma_marker".to_string();
+    let (rep_sb, _) = search_cloud(&reader_paths, &client, &req_sb).unwrap();
+    assert_eq!(rep_sb.hits.len(), 2);
+    assert_eq!(rep_sb.hits[0].machine_label, "sb-cloud-1");
+
+    // 4. Compact via `/v1/cloud/compact/commit` (downloads only small peer segments over `/v1/r2/*`,
+    // merges 3 -> 1, uploads 1 merged segment, and deletes retired segments when grace=0).
+    let compact_rep = compact_cloud(&client, true, 0).unwrap();
+    assert_eq!(compact_rep.segments_before, 3);
+    assert_eq!(compact_rep.peers_merged, 3);
+    assert_eq!(compact_rep.segments_after, 1);
+    assert_eq!(compact_rep.retired_segments_deleted, 3);
+    assert!(compact_rep.retired_objects_deleted >= 6);
+
+    // Search after compaction still finds both Mac A's delta turn AND Sandbox B's turn!
+    let mut req_beta = req_alpha.clone();
+    req_beta.query = "cloud_do_r2_beta_delta".to_string();
+    let (rep_beta, _) = search_cloud(&reader_paths, &client, &req_beta).unwrap();
+    assert_eq!(rep_beta.hits.len(), 1);
+    let (rep_sb_after, _) = search_cloud(&reader_paths, &client, &req_sb).unwrap();
+    assert_eq!(rep_sb_after.hits.len(), 2);
+
+    // 5. Offline Mac B runs `pull_replica` -> pulls `record_log` AND imports Mac A's
+    // content-addressed vector shard from `/v1/r2/vectors/<sha>.zst` with ZERO local inference!
+    let mac_b = tempfile::tempdir().unwrap();
+    let paths_b = Paths::new(Some(mac_b.path().join("memex"))).unwrap();
+    paths_b.ensure_dirs().unwrap();
+    let rep_b = pull_replica(&paths_b, &client, false, Some("mac-cloud-b")).unwrap();
+    assert_eq!(rep_b.records_applied, 5);
+
+    let vec_b = VectorIndex::open(&paths_b.vectors).unwrap();
+    assert_eq!(
+        vec_b.len(),
+        2,
+        "Mac B must import both embeddings from Mac A's vector shard without running local inference"
+    );
+    let vec_hits = vec_b.search(&[1.0, 0.0, 0.0, 0.0], 5).unwrap();
+    assert!(!vec_hits.is_empty());
+}

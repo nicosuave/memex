@@ -6,6 +6,7 @@
 //! and search one global corpus in < 15 ms with per-sandbox revocable bearer tokens; persistent
 //! workstations can additionally pull `GET /v1/records?since=<seq>` for offline search.
 
+use super::cas::{CasIndexManifest, CasSegmentEntry, CasTombstone, RetiredSegment};
 use super::manifest::{ArchivedFile, ArchivedSession};
 use super::meta::{
     MetadataSyncPayload, SessionMetaBundle, SyncedArtifact, SyncedProjectOverride,
@@ -16,6 +17,7 @@ use super::tokens::{
     CreatedToken, TokenRecord, TokenRole, authenticate_token, count_active_tokens, create_token,
     init_tokens_table, list_tokens, revoke_token,
 };
+use super::vectors::VectorShardRef;
 use crate::analytics::{AnalyticsStore, AnalyticsWriter, analytics_path};
 use crate::config::{Paths, UserConfig};
 use crate::index::{QueryOptions, SearchIndex, SessionScopeKey};
@@ -44,12 +46,60 @@ pub(crate) const HUB_PATH_PREFIX: &str = "hub://";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubHealth {
     pub ok: bool,
+    #[serde(default)]
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
     pub machines: usize,
     pub sessions: usize,
     pub auth_enabled: bool,
     #[serde(default)]
     pub record_log_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_segments: Option<usize>,
+}
+
+/// Request payload for `POST /v1/cloud/push` (Cloudflare Worker + SQLite DO + R2 protocol).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudPushRequest {
+    pub machine_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub ephemeral: bool,
+    pub sessions: Vec<ArchivedSession>,
+    #[serde(default)]
+    pub session_records: Vec<HubSessionRecords>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<MetadataSyncPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment: Option<CasSegmentEntry>,
+    #[serde(default)]
+    pub rewritten_scopes: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_shard: Option<VectorShardRef>,
+}
+
+/// Request payload for `POST /v1/cloud/compact/commit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudCompactCommitRequest {
+    pub peer_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_segment: Option<CasSegmentEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc_grace_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CloudCompactCommitResponse {
+    pub peers_merged: usize,
+    pub retired_segments_deleted: usize,
+    pub retired_objects_deleted: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,6 +450,45 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
             updated_ms INTEGER NOT NULL,
             json TEXT NOT NULL,
             PRIMARY KEY (machine_id, kind)
+        );
+        CREATE TABLE IF NOT EXISTS cas_meta (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            generation INTEGER NOT NULL DEFAULT 0,
+            schema_fingerprint TEXT NOT NULL DEFAULT '',
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO cas_meta (id, generation, schema_fingerprint, updated_ms) VALUES (1, 0, '', 0);
+        CREATE TABLE IF NOT EXISTS cas_segments (
+            segment_id TEXT PRIMARY KEY,
+            segment_meta_json TEXT NOT NULL,
+            max_doc INTEGER NOT NULL,
+            total_bytes INTEGER NOT NULL,
+            added_gen INTEGER NOT NULL,
+            added_ms INTEGER NOT NULL,
+            files_json TEXT NOT NULL,
+            hotcache_key TEXT NOT NULL,
+            hotcache_bytes INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cas_tombstones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            machine_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            replaced_at_gen INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cas_retired_segments (
+            segment_id TEXT PRIMARY KEY,
+            files_json TEXT NOT NULL,
+            hotcache_key TEXT NOT NULL,
+            retired_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS vector_shards (
+            shard_sha TEXT PRIMARY KEY,
+            model TEXT NOT NULL,
+            dimensions INTEGER NOT NULL,
+            r2_key TEXT NOT NULL,
+            vector_count INTEGER NOT NULL,
+            created_ms INTEGER NOT NULL
         );",
     )?;
     Ok(())
@@ -1901,6 +1990,582 @@ impl Hub {
         })
     }
 
+    fn r2_path(&self, key: &str) -> Result<PathBuf, ApiError> {
+        let trimmed = key.trim_start_matches('/');
+        if trimmed.is_empty() || trimmed.contains("..") {
+            return Err(ApiError::bad_request(anyhow!("invalid r2 key {key:?}")));
+        }
+        let mut out = self.inner.hub_paths.root.join("r2");
+        for part in trimmed.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Err(ApiError::bad_request(anyhow!("invalid r2 key {key:?}")));
+            }
+            out.push(part);
+        }
+        Ok(out)
+    }
+
+    fn put_r2_object(&self, key: &str, bytes: &[u8]) -> Result<(), ApiError> {
+        let path = self.r2_path(key)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| ApiError::internal(e.into()))?;
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(path.parent().expect("r2 parent"))
+            .map_err(|e| ApiError::internal(e.into()))?;
+        tmp.write_all(bytes)
+            .map_err(|e| ApiError::internal(e.into()))?;
+        let _ = tmp.persist(&path);
+        Ok(())
+    }
+
+    fn handle_cloud_push(&self, req: CloudPushRequest) -> Result<HubPushResponse, ApiError> {
+        crate::machine_identity::validate_machine_id(&req.machine_id)
+            .map_err(ApiError::bad_request)?;
+        let now = super::now_ms();
+        let conn = self.inner.db.lock().expect("hub db");
+        conn.execute(
+            "INSERT INTO machines (machine_id, label, group_name, ephemeral, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(machine_id) DO UPDATE SET
+                label = excluded.label,
+                group_name = excluded.group_name,
+                ephemeral = excluded.ephemeral,
+                updated_ms = excluded.updated_ms",
+            params![
+                req.machine_id,
+                req.label,
+                req.group,
+                i64::from(req.ephemeral),
+                now
+            ],
+        )
+        .map_err(|e| ApiError::internal(e.into()))?;
+
+        for session in &req.sessions {
+            let raw_bytes: u64 = session.files.iter().map(|f| f.raw_size).sum();
+            let files_json =
+                serde_json::to_string(&session.files).map_err(|e| ApiError::internal(e.into()))?;
+            conn.execute(
+                "INSERT INTO sessions (
+                    machine_id, source, session_id, title, project, cwd,
+                    conversation_kind, parent_session_id, started_at, last_at,
+                    message_count, raw_bytes, files_json, record_fingerprint
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL)
+                 ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
+                    title = excluded.title,
+                    project = excluded.project,
+                    cwd = excluded.cwd,
+                    conversation_kind = excluded.conversation_kind,
+                    parent_session_id = excluded.parent_session_id,
+                    started_at = excluded.started_at,
+                    last_at = excluded.last_at,
+                    message_count = excluded.message_count,
+                    raw_bytes = excluded.raw_bytes,
+                    files_json = excluded.files_json",
+                params![
+                    req.machine_id,
+                    session.source,
+                    session.session_id,
+                    session.title,
+                    session.project,
+                    session.cwd,
+                    session.conversation_kind,
+                    session.parent_session_id,
+                    session.started_at as i64,
+                    session.last_at as i64,
+                    session.message_count as i64,
+                    raw_bytes as i64,
+                    files_json,
+                ],
+            )
+            .map_err(|e| ApiError::internal(e.into()))?;
+        }
+
+        if let Some(meta) = &req.metadata {
+            for p in &meta.session_meta.projects {
+                conn.execute(
+                    "INSERT INTO session_projects(source, session_id, project, updated_at)
+                     VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(source, session_id) DO UPDATE SET
+                        project = excluded.project,
+                        updated_at = excluded.updated_at
+                     WHERE excluded.updated_at > session_projects.updated_at",
+                    params![p.source, p.session_id, p.project, p.updated_at],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            }
+            for t in &meta.session_meta.tags {
+                conn.execute(
+                    "INSERT OR IGNORE INTO session_tags(source, session_id, tag, created_at)
+                     VALUES(?1, ?2, ?3, ?4)",
+                    params![t.source, t.session_id, t.tag, t.created_at],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            }
+            for u in &meta.usage_rollups {
+                conn.execute(
+                    "INSERT INTO usage_rollups(
+                        machine_id, source, session_id, model, provider,
+                        first_ts_ms, last_ts_ms, event_count,
+                        raw_input, uncached_input, cache_read, cache_write,
+                        output, reasoning, cost_usd
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                     ON CONFLICT(machine_id, source, session_id, model, provider) DO UPDATE SET
+                        first_ts_ms = excluded.first_ts_ms,
+                        last_ts_ms = excluded.last_ts_ms,
+                        event_count = excluded.event_count,
+                        raw_input = excluded.raw_input,
+                        uncached_input = excluded.uncached_input,
+                        cache_read = excluded.cache_read,
+                        cache_write = excluded.cache_write,
+                        output = excluded.output,
+                        reasoning = excluded.reasoning,
+                        cost_usd = excluded.cost_usd",
+                    params![
+                        req.machine_id,
+                        u.source,
+                        u.session_id,
+                        u.model,
+                        u.provider,
+                        u.first_ts_ms,
+                        u.last_ts_ms,
+                        u.event_count,
+                        u.raw_input,
+                        u.uncached_input,
+                        u.cache_read,
+                        u.cache_write,
+                        u.output,
+                        u.reasoning,
+                        u.cost_usd,
+                    ],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            }
+            if let Some(mem) = &meta.memory_snapshot {
+                conn.execute(
+                    "INSERT INTO artifacts(machine_id, kind, sha256, updated_ms, json)
+                     VALUES(?1, 'memory', ?2, ?3, ?4)
+                     ON CONFLICT(machine_id, kind) DO UPDATE SET
+                        sha256 = excluded.sha256,
+                        updated_ms = excluded.updated_ms,
+                        json = excluded.json",
+                    params![req.machine_id, mem.sha256, mem.updated_ms, mem.json],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            }
+            if let Some(dream) = &meta.dream_snapshot {
+                conn.execute(
+                    "INSERT INTO artifacts(machine_id, kind, sha256, updated_ms, json)
+                     VALUES(?1, 'dream', ?2, ?3, ?4)
+                     ON CONFLICT(machine_id, kind) DO UPDATE SET
+                        sha256 = excluded.sha256,
+                        updated_ms = excluded.updated_ms,
+                        json = excluded.json",
+                    params![req.machine_id, dream.sha256, dream.updated_ms, dream.json],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            }
+        }
+
+        let mut records_indexed = 0usize;
+        if req.segment.is_some() || !req.rewritten_scopes.is_empty() {
+            let next_gen: i64 = conn
+                .query_row(
+                    "SELECT generation + 1 FROM cas_meta WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            conn.execute(
+                "UPDATE cas_meta SET generation = ?1,
+                    schema_fingerprint = COALESCE(NULLIF(?2, ''), schema_fingerprint),
+                    updated_ms = ?3
+                 WHERE id = 1",
+                params![
+                    next_gen,
+                    req.schema_fingerprint.as_deref().unwrap_or(""),
+                    now
+                ],
+            )
+            .map_err(|e| ApiError::internal(e.into()))?;
+            for (src, sid) in &req.rewritten_scopes {
+                conn.execute(
+                    "INSERT INTO cas_tombstones (machine_id, source, session_id, replaced_at_gen)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![req.machine_id, src, sid, next_gen],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            }
+            if let Some(seg) = &req.segment {
+                let seg_meta_json = serde_json::to_string(&seg.segment_meta)
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                let files_json =
+                    serde_json::to_string(&seg.files).map_err(|e| ApiError::internal(e.into()))?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO cas_segments
+                     (segment_id, segment_meta_json, max_doc, total_bytes, added_gen, added_ms, files_json, hotcache_key, hotcache_bytes)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        seg.segment_id,
+                        seg_meta_json,
+                        seg.max_doc as i64,
+                        seg.total_bytes as i64,
+                        next_gen,
+                        now,
+                        files_json,
+                        seg.hotcache_key,
+                        seg.hotcache_bytes as i64,
+                    ],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+                records_indexed += seg.max_doc as usize;
+            }
+        }
+
+        if let Some(vs) = &req.vector_shard {
+            conn.execute(
+                "INSERT OR REPLACE INTO vector_shards (shard_sha, model, dimensions, r2_key, vector_count, created_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    vs.shard_sha,
+                    vs.model,
+                    vs.dimensions as i64,
+                    vs.r2_key,
+                    vs.vector_count as i64,
+                    vs.created_ms,
+                ],
+            )
+            .map_err(|e| ApiError::internal(e.into()))?;
+        }
+
+        for batch in &req.session_records {
+            if batch.records.is_empty() {
+                continue;
+            }
+            if let Ok(raw_json) = serde_json::to_vec(&batch.records)
+                && let Ok(zst) = zstd::encode_all(raw_json.as_slice(), 3)
+            {
+                let _ = conn.execute(
+                    "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, records_zst, created_ms)
+                     VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6)",
+                    params![
+                        req.machine_id,
+                        batch.source,
+                        batch.session_id,
+                        i64::from(batch.incremental),
+                        zst,
+                        now,
+                    ],
+                );
+            }
+        }
+
+        Ok(HubPushResponse {
+            machine_id: req.machine_id,
+            sessions_total: req.sessions.len(),
+            sessions_indexed: usize::from(records_indexed > 0),
+            records_indexed,
+            sessions_unchanged: 0,
+        })
+    }
+
+    fn handle_cloud_index(&self) -> Result<CasIndexManifest, ApiError> {
+        let conn = self.inner.db.lock().expect("hub db");
+        let (generation, schema_fingerprint, updated_ms): (i64, String, i64) = conn
+            .query_row(
+                "SELECT generation, schema_fingerprint, updated_ms FROM cas_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| ApiError::internal(e.into()))?;
+
+        let mut segments = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT segment_id, segment_meta_json, max_doc, total_bytes, added_gen, added_ms, files_json, hotcache_key, hotcache_bytes
+                     FROM cas_segments ORDER BY added_gen ASC",
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                })
+                .map_err(|e| ApiError::internal(e.into()))?;
+            for row in rows {
+                let (
+                    sid,
+                    meta_j,
+                    max_doc,
+                    total_bytes,
+                    added_gen,
+                    added_ms,
+                    files_j,
+                    hc_key,
+                    hc_bytes,
+                ) = row.map_err(|e| ApiError::internal(e.into()))?;
+                segments.push(CasSegmentEntry {
+                    segment_id: sid,
+                    segment_meta: serde_json::from_str(&meta_j).unwrap_or_default(),
+                    max_doc: max_doc.max(0) as u32,
+                    total_bytes: total_bytes.max(0) as u64,
+                    added_gen: added_gen.max(0) as u64,
+                    added_ms,
+                    files: serde_json::from_str(&files_j).unwrap_or_default(),
+                    hotcache_key: hc_key,
+                    hotcache_bytes: hc_bytes.max(0) as u64,
+                });
+            }
+        }
+
+        let mut tombstones = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT machine_id, source, session_id, replaced_at_gen FROM cas_tombstones",
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(CasTombstone {
+                        machine_id: r.get(0)?,
+                        source: r.get(1)?,
+                        session_id: r.get(2)?,
+                        replaced_at_gen: r.get::<_, i64>(3)?.max(0) as u64,
+                    })
+                })
+                .map_err(|e| ApiError::internal(e.into()))?;
+            for row in rows {
+                tombstones.push(row.map_err(|e| ApiError::internal(e.into()))?);
+            }
+        }
+
+        let mut retired_segments = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT segment_id, files_json, hotcache_key, retired_ms FROM cas_retired_segments")
+                .map_err(|e| ApiError::internal(e.into()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let files_j: String = r.get(1)?;
+                    Ok(RetiredSegment {
+                        segment_id: r.get(0)?,
+                        files: serde_json::from_str(&files_j).unwrap_or_default(),
+                        hotcache_key: r.get(2)?,
+                        retired_ms: r.get(3)?,
+                    })
+                })
+                .map_err(|e| ApiError::internal(e.into()))?;
+            for row in rows {
+                retired_segments.push(row.map_err(|e| ApiError::internal(e.into()))?);
+            }
+        }
+
+        Ok(CasIndexManifest {
+            format: 1,
+            generation: generation.max(0) as u64,
+            memex_version: env!("CARGO_PKG_VERSION").to_string(),
+            schema_fingerprint,
+            updated_ms,
+            segments,
+            tombstones,
+            retired_segments,
+        })
+    }
+
+    fn handle_cloud_compact_commit(
+        &self,
+        req: CloudCompactCommitRequest,
+    ) -> Result<CloudCompactCommitResponse, ApiError> {
+        let now = super::now_ms();
+        let grace_ms = req.gc_grace_ms.unwrap_or(super::cas::DEFAULT_GC_GRACE_MS);
+        let conn = self.inner.db.lock().expect("hub db");
+
+        let mut peers_merged = 0usize;
+        if !req.peer_ids.is_empty() {
+            let mut live_map: HashMap<String, (String, String)> = HashMap::new();
+            {
+                let mut stmt = conn
+                    .prepare("SELECT segment_id, files_json, hotcache_key FROM cas_segments")
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                for r in rows {
+                    let (sid, fj, hc) = r.map_err(|e| ApiError::internal(e.into()))?;
+                    live_map.insert(sid, (fj, hc));
+                }
+            }
+            if req.peer_ids.iter().all(|pid| live_map.contains_key(pid)) {
+                let next_gen: i64 = conn
+                    .query_row(
+                        "SELECT generation + 1 FROM cas_meta WHERE id = 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                conn.execute(
+                    "UPDATE cas_meta SET generation = ?1, updated_ms = ?2 WHERE id = 1",
+                    params![next_gen, now],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+
+                for pid in &req.peer_ids {
+                    let (files_j, hc_key) = &live_map[pid];
+                    let file_names: Vec<String> =
+                        serde_json::from_str::<BTreeMap<String, u64>>(files_j)
+                            .map(|m| m.into_keys().collect())
+                            .unwrap_or_default();
+                    let retired_files_j = serde_json::to_string(&file_names).unwrap_or_default();
+                    conn.execute(
+                        "DELETE FROM cas_segments WHERE segment_id = ?1",
+                        params![pid],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO cas_retired_segments (segment_id, files_json, hotcache_key, retired_ms)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![pid, retired_files_j, hc_key, now],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                    peers_merged += 1;
+                }
+                if let Some(seg) = &req.merged_segment {
+                    let meta_j = serde_json::to_string(&seg.segment_meta)
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    let files_j = serde_json::to_string(&seg.files)
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    conn.execute(
+                        "INSERT INTO cas_segments
+                         (segment_id, segment_meta_json, max_doc, total_bytes, added_gen, added_ms, files_json, hotcache_key, hotcache_bytes)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            seg.segment_id,
+                            meta_j,
+                            seg.max_doc as i64,
+                            seg.total_bytes as i64,
+                            next_gen,
+                            now,
+                            files_j,
+                            seg.hotcache_key,
+                            seg.hotcache_bytes as i64,
+                        ],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                }
+            }
+        }
+
+        let mut expired = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT segment_id, files_json, hotcache_key FROM cas_retired_segments
+                     WHERE (?1 - retired_ms) >= ?2",
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            let rows = stmt
+                .query_map(params![now, grace_ms], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| ApiError::internal(e.into()))?;
+            for r in rows {
+                expired.push(r.map_err(|e| ApiError::internal(e.into()))?);
+            }
+        }
+        let mut objects_deleted = 0usize;
+        for (sid, files_j, hc_key) in &expired {
+            let files: Vec<String> = serde_json::from_str(files_j).unwrap_or_default();
+            for fname in files {
+                if let Ok(path) = self.r2_path(&super::cas::segment_file_key(sid, &fname))
+                    && fs::remove_file(path).is_ok()
+                {
+                    objects_deleted += 1;
+                }
+            }
+            if let Ok(path) = self.r2_path(hc_key)
+                && fs::remove_file(path).is_ok()
+            {
+                objects_deleted += 1;
+            }
+            let _ = conn.execute(
+                "DELETE FROM cas_retired_segments WHERE segment_id = ?1",
+                params![sid],
+            );
+        }
+
+        Ok(CloudCompactCommitResponse {
+            peers_merged,
+            retired_segments_deleted: expired.len(),
+            retired_objects_deleted: objects_deleted,
+        })
+    }
+
+    fn handle_vectors(&self) -> Result<Vec<VectorShardRef>, ApiError> {
+        let conn = self.inner.db.lock().expect("hub db");
+        let mut stmt = conn
+            .prepare(
+                "SELECT shard_sha, model, dimensions, r2_key, vector_count, created_ms
+                 FROM vector_shards ORDER BY created_ms ASC",
+            )
+            .map_err(|e| ApiError::internal(e.into()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(VectorShardRef {
+                    shard_sha: r.get(0)?,
+                    model: r.get(1)?,
+                    dimensions: r.get::<_, i64>(2)?.max(0) as usize,
+                    r2_key: r.get(3)?,
+                    vector_count: r.get::<_, i64>(4)?.max(0) as usize,
+                    created_ms: r.get(5)?,
+                })
+            })
+            .map_err(|e| ApiError::internal(e.into()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| ApiError::internal(e.into()))?);
+        }
+        Ok(out)
+    }
+
+    fn handle_register_vector_shard(&self, shard: VectorShardRef) -> Result<(), ApiError> {
+        let conn = self.inner.db.lock().expect("hub db");
+        conn.execute(
+            "INSERT OR REPLACE INTO vector_shards (shard_sha, model, dimensions, r2_key, vector_count, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                shard.shard_sha,
+                shard.model,
+                shard.dimensions as i64,
+                shard.r2_key,
+                shard.vector_count as i64,
+                shard.created_ms,
+            ],
+        )
+        .map_err(|e| ApiError::internal(e.into()))?;
+        Ok(())
+    }
+
     fn health(&self) -> Result<HubHealth, ApiError> {
         let conn = self.inner.db.lock().expect("hub db");
         let machines: i64 = conn
@@ -1914,13 +2579,24 @@ impl Hub {
                 row.get(0)
             })
             .map_err(|e| ApiError::internal(e.into()))?;
+        let cas_generation: i64 = conn
+            .query_row("SELECT generation FROM cas_meta WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap_or(0);
+        let cas_segments: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cas_segments", [], |row| row.get(0))
+            .unwrap_or(0);
         Ok(HubHealth {
             ok: true,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            backend: Some("memex-hub".to_string()),
             machines: machines.max(0) as usize,
             sessions: sessions.max(0) as usize,
             auth_enabled: self.inner.auth_enabled,
             record_log_seq,
+            cas_generation: (cas_generation > 0).then_some(cas_generation as u64),
+            cas_segments: (cas_segments > 0).then_some(cas_segments as usize),
         })
     }
 }
@@ -1930,7 +2606,13 @@ pub fn build_router(hub: Hub) -> Router {
         .route("/v1/health", get(api_health))
         .route("/v1/blobs/check", post(api_check_blobs))
         .route("/v1/blobs/{sha256}", put(api_put_blob).get(api_get_blob))
+        .route("/v1/r2/{*key}", put(api_put_r2).get(api_get_r2))
         .route("/v1/push", post(api_push))
+        .route("/v1/cloud/push", post(api_cloud_push))
+        .route("/v1/cloud/index", get(api_cloud_index))
+        .route("/v1/cloud/compact/commit", post(api_cloud_compact_commit))
+        .route("/v1/vectors", get(api_vectors))
+        .route("/v1/vectors/register", post(api_register_vector_shard))
         .route("/v1/records", get(api_records))
         .route("/v1/metadata", get(api_metadata))
         .route("/v1/rpc", post(api_rpc))
@@ -2131,6 +2813,129 @@ async fn api_push(
     }
     let resp = hub.enqueue_push(req).await?;
     Ok(Json(resp))
+}
+
+async fn api_put_r2(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let token = hub.auth(&headers)?;
+    if let Some(t) = token
+        && !t.role.can_push()
+    {
+        return Err(ApiError::forbidden("token does not have push permission"));
+    }
+    hub.put_r2_object(&key, &body)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_get_r2(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let _ = hub.auth(&headers)?;
+    let path = hub.r2_path(&key)?;
+    let data = match fs::read(&path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ApiError::not_found(format!("r2 key {key} not found")));
+        }
+        Err(err) => return Err(ApiError::internal(err.into())),
+    };
+    if let Some(range_val) = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        && let Some(rest) = range_val.trim().strip_prefix("bytes=")
+        && let Some((s, e)) = rest.split_once('-')
+        && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+        && start <= end
+        && start < data.len()
+    {
+        let clamped_end = end.min(data.len() - 1);
+        let slice = data[start..=clamped_end].to_vec();
+        let content_range = format!("bytes {start}-{clamped_end}/{}", data.len());
+        return Ok((
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (axum::http::header::ACCEPT_RANGES, "bytes".to_string()),
+                (axum::http::header::CONTENT_RANGE, content_range),
+            ],
+            Bytes::from(slice),
+        )
+            .into_response());
+    }
+    Ok((
+        StatusCode::OK,
+        [(axum::http::header::ACCEPT_RANGES, "bytes".to_string())],
+        Bytes::from(data),
+    )
+        .into_response())
+}
+
+async fn api_cloud_push(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<CloudPushRequest>,
+) -> Result<Json<HubPushResponse>, ApiError> {
+    let token = hub.auth(&headers)?;
+    if let Some(t) = token
+        && !t.allows_push(&req.machine_id, req.group.as_deref())
+    {
+        return Err(ApiError::forbidden("token scope mismatch"));
+    }
+    Ok(Json(hub.handle_cloud_push(req)?))
+}
+
+async fn api_cloud_index(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+) -> Result<Json<CasIndexManifest>, ApiError> {
+    let _ = hub.auth(&headers)?;
+    Ok(Json(hub.handle_cloud_index()?))
+}
+
+async fn api_cloud_compact_commit(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<CloudCompactCommitRequest>,
+) -> Result<Json<CloudCompactCommitResponse>, ApiError> {
+    let token = hub.auth(&headers)?;
+    if let Some(t) = token
+        && !t.role.can_push()
+    {
+        return Err(ApiError::forbidden(
+            "compact commit requires write permission",
+        ));
+    }
+    Ok(Json(hub.handle_cloud_compact_commit(req)?))
+}
+
+async fn api_vectors(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<VectorShardRef>>, ApiError> {
+    let _ = hub.auth(&headers)?;
+    Ok(Json(hub.handle_vectors()?))
+}
+
+async fn api_register_vector_shard(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(shard): Json<VectorShardRef>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let token = hub.auth(&headers)?;
+    if let Some(t) = token
+        && !t.role.can_push()
+    {
+        return Err(ApiError::forbidden(
+            "register vector shard requires write permission",
+        ));
+    }
+    hub.handle_register_vector_shard(shard)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn api_metadata(

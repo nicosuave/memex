@@ -23,10 +23,12 @@
 //!   peers while preserving any concurrent appends; retires replaced segments for a 15-minute
 //!   grace window before physical deletion so in-flight Range-read queries never see a 404).
 
+use super::client::HubClient;
 use super::hub::{
-    GroupRow, HUB_PATH_PREFIX, HubPruneRequest, HubSearchRequest, MachineRow, MachineSearchSummary,
-    MachinesReport, PruneReport, RemoteSearchHit, RemoteSearchReport, RemoteSessionEntry,
-    decode_hub_path, encode_hub_path,
+    CloudCompactCommitRequest, CloudPushRequest, GroupRow, HUB_PATH_PREFIX, HubPruneRequest,
+    HubSearchRequest, HubSessionRecords, MachineRow, MachineSearchSummary, MachinesReport,
+    PruneReport, RemoteSearchHit, RemoteSearchReport, RemoteSessionEntry, decode_hub_path,
+    encode_hub_path,
 };
 use super::manifest::{
     ArchivedChunk, ArchivedFile, ArchivedSession, ENCODING_ZSTD, MANIFEST_FORMAT, MachineManifest,
@@ -40,6 +42,7 @@ use super::restore::{
     PullOptions, PullReport, RestoreOptions, RestoreReport, pull_matched_with, restore_items_with,
 };
 use super::store::{CasResult, DEFAULT_RANGE_CONCURRENCY, RemoteStore, VersionedObject};
+use super::vectors::{VectorShardRef, export_shard_for_records, vector_shard_key};
 use crate::config::{Paths, UserConfig};
 use crate::index::{QueryOptions, SearchIndex};
 use crate::machine_identity::MachineIdentity;
@@ -713,7 +716,10 @@ pub fn push_to_cas(
         if !records_for_segment.is_empty() || !rewritten_scopes.is_empty() {
             let record_count = records_for_segment.len();
             let uploaded_seg = if !records_for_segment.is_empty() {
-                Some(build_and_upload_segment(store, records_for_segment)?)
+                Some(build_and_upload_segment(
+                    &CasObjectBackend::Store(store.clone()),
+                    records_for_segment,
+                )?)
             } else {
                 None
             };
@@ -743,9 +749,54 @@ pub fn push_to_cas(
     Ok(report)
 }
 
+#[derive(Clone)]
+enum CasObjectBackend {
+    Store(RemoteStore),
+    Cloud(HubClient),
+}
+
+impl CasObjectBackend {
+    fn get_many_concurrent(
+        &self,
+        keys: Vec<String>,
+        concurrency: usize,
+    ) -> Result<Vec<Option<Bytes>>> {
+        match self {
+            Self::Store(store) => store.get_many_concurrent(keys, concurrency),
+            Self::Cloud(client) => keys.into_par_iter().map(|k| client.get_r2(&k)).collect(),
+        }
+    }
+
+    fn get_ranges_concurrent(
+        &self,
+        requests: Vec<(String, Range<u64>)>,
+        concurrency: usize,
+    ) -> Result<Vec<Bytes>> {
+        match self {
+            Self::Store(store) => store.get_ranges_concurrent(requests, concurrency),
+            Self::Cloud(client) => requests
+                .into_par_iter()
+                .map(|(k, r)| client.get_r2_range(&k, r))
+                .collect(),
+        }
+    }
+
+    fn put_many_concurrent(&self, items: Vec<(String, Bytes)>, concurrency: usize) -> Result<()> {
+        match self {
+            Self::Store(store) => store.put_many_concurrent(items, concurrency),
+            Self::Cloud(client) => items
+                .into_par_iter()
+                .try_for_each(|(k, b)| client.put_r2(&k, &b)),
+        }
+    }
+}
+
 /// Build 1 standalone Tantivy segment in a temp dir, record its exact open byte slices via
 /// `RecordingDirectory` into a per-segment hotcache, and upload all immutable files to S3/R2.
-fn build_and_upload_segment(store: &RemoteStore, records: Vec<Record>) -> Result<CasSegmentEntry> {
+fn build_and_upload_segment(
+    backend: &CasObjectBackend,
+    records: Vec<Record>,
+) -> Result<CasSegmentEntry> {
     let tmp = tempfile::tempdir()?;
     let Some(built) = SearchIndex::build_single_segment_in_dir(tmp.path(), records)? else {
         bail!("failed to build standalone Tantivy segment from non-empty record batch");
@@ -804,7 +855,7 @@ fn build_and_upload_segment(store: &RemoteStore, records: Vec<Record>) -> Result
     let hc_key = segment_hotcache_key(&seg_id);
     uploads.push((hc_key.clone(), Bytes::from(hc_bytes)));
 
-    store.put_many_concurrent(uploads, 16)?;
+    backend.put_many_concurrent(uploads, 16)?;
 
     Ok(CasSegmentEntry {
         segment_id: seg_id,
@@ -1058,7 +1109,10 @@ pub fn compact_cas(store: &RemoteStore, force: bool, gc_grace_ms: i64) -> Result
         }
 
         let merged_seg = if !live_records.is_empty() {
-            Some(build_and_upload_segment(store, live_records.clone())?)
+            Some(build_and_upload_segment(
+                &CasObjectBackend::Store(store.clone()),
+                live_records.clone(),
+            )?)
         } else {
             None
         };
@@ -1260,8 +1314,598 @@ pub fn search_cas(
     }
 
     // Open ONE unified Tantivy index over `CasRemoteDirectory` (HTTP Range GETs + hotcache).
+    search_manifest_with_backend(
+        paths,
+        CasObjectBackend::Store(store.clone()),
+        &manifest,
+        &machine_meta,
+        allowed_machines.as_ref(),
+        req,
+    )
+}
+
+/// Push local delta chunks, 1 standalone Tantivy segment, content-addressed vector shard,
+/// session records, and full SQLite metadata to a Cloudflare Worker + SQLite DO + R2 control plane.
+pub fn push_to_cloud(
+    paths: &Paths,
+    config: &UserConfig,
+    client: &HubClient,
+    options: &PushOptions,
+) -> Result<PushReport> {
+    let _lock = PushLock::acquire(paths)?;
+    let identity = MachineIdentity::resolve(paths, options.ephemeral, options.label.as_deref())?;
+    let mut state = load_push_state(paths);
+    let target_key = format!("cloud:{}:{}", client.base_url(), identity.uuid);
+    let target_state = state.targets.entry(target_key).or_default();
+
+    let mut report = PushReport {
+        machine_id: identity.uuid.clone(),
+        label: identity.label.clone(),
+        group: options.group.clone(),
+        ephemeral: options.ephemeral,
+        dry_run: options.dry_run,
+        ..Default::default()
+    };
+
+    let (mut sessions_by_key, collected_files) = collect_local_corpus(
+        paths,
+        config,
+        target_state,
+        options.settle_secs,
+        &mut report,
+    )?;
+    let local_meta = super::meta::collect_local_metadata(paths)?;
+    let meta_digest = local_meta.digest();
+
+    let corpus_digest = compute_corpus_digest(
+        &identity,
+        options,
+        &format!("{}:{meta_digest}", client.token_fingerprint()),
+        &sessions_by_key,
+        &collected_files,
+    );
+    if target_state.last_hub_corpus_digest.as_deref() == Some(corpus_digest.as_str()) {
+        report.sessions_total = sessions_by_key.len();
+        report.files_total = collected_files.len();
+        report.files_reused = collected_files.len();
+        report.index_unchanged = true;
+        return Ok(report);
+    }
+
+    // 1. Deduplicate blob/chunk checks against `/v1/blobs/check` and upload missing chunks.
+    let mut unique_shas: HashSet<String> = HashSet::new();
+    for file in &collected_files {
+        if let Some((delta_sha, _)) = &file.new_delta {
+            for c in &file.existing_chunks {
+                unique_shas.insert(c.sha256.clone());
+            }
+            unique_shas.insert(delta_sha.clone());
+        } else if !file.existing_chunks.is_empty() {
+            for c in &file.existing_chunks {
+                unique_shas.insert(c.sha256.clone());
+            }
+        } else {
+            unique_shas.insert(file.sha256.clone());
+        }
+    }
+    let missing_set: HashSet<String> = if options.dry_run {
+        unique_shas
+    } else {
+        client
+            .check_blobs(unique_shas.into_iter().collect())?
+            .into_iter()
+            .collect()
+    };
+
+    enum UploadSource {
+        InMemory(Vec<u8>),
+        ReadFile(String),
+    }
+    let mut blobs_to_upload: HashMap<String, UploadSource> = HashMap::new();
+    for file in &collected_files {
+        if let Some((delta_sha, delta_bytes)) = &file.new_delta {
+            if missing_set.contains(delta_sha) {
+                blobs_to_upload
+                    .entry(delta_sha.clone())
+                    .or_insert_with(|| UploadSource::InMemory(delta_bytes.clone()));
+            }
+        } else if file.existing_chunks.is_empty() && missing_set.contains(&file.sha256) {
+            blobs_to_upload
+                .entry(file.sha256.clone())
+                .or_insert_with(|| match &file.full_raw {
+                    Some(raw) => UploadSource::InMemory(raw.clone()),
+                    None => UploadSource::ReadFile(file.origin_path.clone()),
+                });
+        }
+    }
+
+    let uploaded_sizes: Result<HashMap<String, u64>> = blobs_to_upload
+        .into_par_iter()
+        .map(|(sha, src)| -> Result<(String, u64)> {
+            let raw = match src {
+                UploadSource::InMemory(bytes) => bytes,
+                UploadSource::ReadFile(origin) => read_or_snapshot_source(Path::new(&origin))?,
+            };
+            let compressed =
+                zstd::encode_all(raw.as_slice(), 3).with_context(|| format!("compress {sha}"))?;
+            let len = compressed.len() as u64;
+            if !options.dry_run {
+                client.put_blob(&sha, &compressed)?;
+            }
+            Ok((sha, len))
+        })
+        .collect();
+    let uploaded_sizes = uploaded_sizes?;
+
+    for file in collected_files {
+        report.files_total += 1;
+        if let Some((delta_sha, delta_bytes)) = file.new_delta {
+            let delta_comp_size = if let Some(&size) = uploaded_sizes.get(&delta_sha) {
+                report.files_uploaded += 1;
+                report.delta_chunks_uploaded += 1;
+                report.bytes_uploaded += size;
+                size
+            } else {
+                report.files_reused += 1;
+                delta_bytes.len() as u64
+            };
+            let mut chunks = file.existing_chunks;
+            chunks.push(ArchivedChunk {
+                blob_key: blob_key(&delta_sha),
+                sha256: delta_sha,
+                raw_size: delta_bytes.len() as u64,
+                compressed_size: delta_comp_size,
+            });
+            let chain_sha = chunk_chain_digest(&chunks);
+            let total_comp: u64 = chunks.iter().map(|c| c.compressed_size).sum();
+            let tail_sha = file.new_tail_sha256.unwrap_or_default();
+            target_state.append_files.insert(
+                file.origin_path.clone(),
+                AppendFileState {
+                    tracked_size: file.raw_size,
+                    mtime_ms: file.mtime_ms,
+                    tail_sha256: tail_sha,
+                    chunks: chunks.clone(),
+                },
+            );
+            target_state.raw_files.insert(
+                file.origin_path.clone(),
+                (file.stat_size, file.mtime_ms, chain_sha.clone(), total_comp),
+            );
+            if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
+                session.files.push(ArchivedFile {
+                    origin_path: file.origin_path,
+                    rel_hint: file.rel_hint,
+                    blob_key: blob_key(&chain_sha),
+                    sha256: chain_sha,
+                    raw_size: file.raw_size,
+                    compressed_size: total_comp,
+                    mtime_ms: file.mtime_ms,
+                    compressed_origin: file.compressed_origin,
+                    chunks,
+                });
+            }
+            continue;
+        }
+        if !file.existing_chunks.is_empty() {
+            report.files_reused += 1;
+            let total_comp: u64 = file.existing_chunks.iter().map(|c| c.compressed_size).sum();
+            let (bkey, chunks) = if file.existing_chunks.len() == 1 {
+                (file.existing_chunks[0].blob_key.clone(), Vec::new())
+            } else {
+                (blob_key(&file.sha256), file.existing_chunks)
+            };
+            if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
+                session.files.push(ArchivedFile {
+                    origin_path: file.origin_path,
+                    rel_hint: file.rel_hint,
+                    blob_key: bkey,
+                    sha256: file.sha256,
+                    raw_size: file.raw_size,
+                    compressed_size: total_comp,
+                    mtime_ms: file.mtime_ms,
+                    compressed_origin: file.compressed_origin,
+                    chunks,
+                });
+            }
+            continue;
+        }
+        let compressed_size = if let Some(&size) = uploaded_sizes.get(&file.sha256) {
+            report.files_uploaded += 1;
+            report.bytes_uploaded += size;
+            size
+        } else {
+            report.files_reused += 1;
+            file.cached_compressed_size.unwrap_or(file.raw_size)
+        };
+        target_state.raw_files.insert(
+            file.origin_path.clone(),
+            (
+                file.stat_size,
+                file.mtime_ms,
+                file.sha256.clone(),
+                compressed_size,
+            ),
+        );
+        if file.is_append_only
+            && let Some(tail_sha) = file.new_tail_sha256
+        {
+            target_state.append_files.insert(
+                file.origin_path.clone(),
+                AppendFileState {
+                    tracked_size: file.raw_size,
+                    mtime_ms: file.mtime_ms,
+                    tail_sha256: tail_sha,
+                    chunks: vec![ArchivedChunk {
+                        blob_key: blob_key(&file.sha256),
+                        sha256: file.sha256.clone(),
+                        raw_size: file.raw_size,
+                        compressed_size,
+                    }],
+                },
+            );
+        }
+        if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
+            session.files.push(ArchivedFile {
+                origin_path: file.origin_path,
+                rel_hint: file.rel_hint,
+                blob_key: blob_key(&file.sha256),
+                sha256: file.sha256,
+                raw_size: file.raw_size,
+                compressed_size,
+                mtime_ms: file.mtime_ms,
+                compressed_origin: file.compressed_origin,
+                chunks: Vec::new(),
+            });
+        }
+    }
+
+    let mut sessions: Vec<ArchivedSession> = sessions_by_key.into_values().collect();
+    sessions.sort_by(|a, b| {
+        b.last_at
+            .cmp(&a.last_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    report.sessions_total = sessions.len();
+
+    // 2. Collect incremental/rewritten records + export local embeddings for them.
+    let mut records_for_segment: Vec<Record> = Vec::new();
+    let mut raw_records_for_vectors: Vec<Record> = Vec::new();
+    let mut session_records: Vec<HubSessionRecords> = Vec::new();
+    let mut rewritten_scopes: Vec<(String, String)> = Vec::new();
+    let mut new_fingerprints: Vec<(String, String, Vec<String>)> = Vec::new();
+
+    if !options.raw_only && SearchIndex::exists(&paths.index) {
+        let index = SearchIndex::open_existing(&paths.index)?;
+        let mut doc_id_base = random_doc_id_base();
+        for session in &sessions {
+            let fp_input: String = session
+                .files
+                .iter()
+                .map(|f| format!("{}:{}", f.origin_path, f.sha256))
+                .collect::<Vec<_>>()
+                .join("|");
+            let fingerprint = super::sha256_hex(fp_input.as_bytes());
+            let fp_key = format!("{}:{}", session.source, session.session_id);
+            if target_state.hub_session_fingerprints.get(&fp_key) == Some(&fingerprint) {
+                continue;
+            }
+            let mut records = index.records_by_session_id(&session.session_id)?;
+            records.retain(|r| {
+                r.source.storage_label() == session.source
+                    && !r.source_path.starts_with(HUB_PATH_PREFIX)
+            });
+            if records.is_empty() {
+                continue;
+            }
+            let mut current_ids = Vec::with_capacity(records.len());
+            let mut current_set = HashSet::with_capacity(records.len());
+            for rec in &records {
+                let cid = crate::retrieval::canonical_record_id(rec);
+                if current_set.insert(cid.clone()) {
+                    current_ids.push(cid);
+                }
+            }
+            let (incremental, selected) = if let Some(prev_ids) =
+                target_state.hub_session_pushed_ids.get(&fp_key)
+                && !prev_ids.is_empty()
+                && prev_ids.iter().all(|id| current_set.contains(id))
+            {
+                let prev_set: HashSet<&str> = prev_ids.iter().map(String::as_str).collect();
+                let delta: Vec<_> = records
+                    .into_iter()
+                    .filter(|r| {
+                        !prev_set.contains(crate::retrieval::canonical_record_id(r).as_str())
+                    })
+                    .collect();
+                (true, delta)
+            } else {
+                if target_state.hub_session_fingerprints.contains_key(&fp_key) {
+                    rewritten_scopes.push((session.source.clone(), session.session_id.clone()));
+                }
+                (false, records)
+            };
+            if !selected.is_empty() {
+                if incremental {
+                    report.incremental_sessions += 1;
+                }
+                raw_records_for_vectors.extend(selected.iter().cloned());
+                session_records.push(HubSessionRecords {
+                    source: session.source.clone(),
+                    session_id: session.session_id.clone(),
+                    fingerprint: fingerprint.clone(),
+                    incremental,
+                    records: selected.clone(),
+                });
+                let mut seen_cids = HashSet::with_capacity(selected.len());
+                for mut rec in selected {
+                    let cid = crate::retrieval::canonical_record_id(&rec);
+                    if !seen_cids.insert(cid) {
+                        continue;
+                    }
+                    rec.doc_id = doc_id_base;
+                    doc_id_base = doc_id_base.wrapping_add(1);
+                    rec.source_path = encode_hub_path(&identity.uuid, &rec.source_path);
+                    records_for_segment.push(rec);
+                }
+            }
+            new_fingerprints.push((fp_key, fingerprint, current_ids));
+        }
+    }
+
+    if !options.dry_run {
+        let (_, schema_fp) = SearchIndex::current_schema_and_fingerprint()?;
+        let backend = CasObjectBackend::Cloud(client.clone());
+        let uploaded_seg = if !records_for_segment.is_empty() {
+            Some(build_and_upload_segment(&backend, records_for_segment)?)
+        } else {
+            None
+        };
+        let vector_shard =
+            if let Some(shard) = export_shard_for_records(paths, &raw_records_for_vectors)? {
+                let (zst, shard_sha) = shard.encode_zst()?;
+                let r2_key = vector_shard_key(&shard_sha);
+                client.put_r2(&r2_key, &zst)?;
+                Some(VectorShardRef {
+                    shard_sha,
+                    model: shard.model,
+                    dimensions: shard.dimensions,
+                    r2_key,
+                    vector_count: shard.entries.len(),
+                    created_ms: super::now_ms(),
+                })
+            } else {
+                None
+            };
+
+        let resp = client.cloud_push(&CloudPushRequest {
+            machine_id: identity.uuid,
+            label: identity.label,
+            group: options.group.clone(),
+            ephemeral: options.ephemeral,
+            sessions,
+            session_records,
+            metadata: (!local_meta.is_empty()).then_some(local_meta),
+            schema_fingerprint: Some(schema_fp),
+            segment: uploaded_seg,
+            rewritten_scopes,
+            vector_shard,
+        })?;
+        report.records_indexed = resp.records_indexed;
+        report.index_published = resp.records_indexed > 0;
+        report.index_unchanged = resp.records_indexed == 0;
+
+        for (k, fp, ids) in new_fingerprints {
+            target_state.hub_session_fingerprints.insert(k.clone(), fp);
+            target_state.hub_session_pushed_ids.insert(k, ids);
+        }
+        target_state.last_hub_corpus_digest = Some(corpus_digest);
+        save_push_state(paths, &state);
+    }
+
+    Ok(report)
+}
+
+/// Search a Cloudflare DO + R2 control plane by fetching `GET /v1/cloud/index` and
+/// Range-reading the unified Tantivy segments directly via `GET /v1/r2/*` (`206 Partial Content`).
+pub fn search_cloud(
+    paths: &Paths,
+    client: &HubClient,
+    req: &HubSearchRequest,
+) -> Result<(RemoteSearchReport, CasReadStats)> {
+    let manifest = client.cloud_index()?;
+    if manifest.segments.is_empty() {
+        return Ok((
+            RemoteSearchReport {
+                hits: Vec::new(),
+                machines: Vec::new(),
+                warnings: Vec::new(),
+            },
+            CasReadStats::default(),
+        ));
+    }
+    let (_, schema_fp) = SearchIndex::current_schema_and_fingerprint()?;
+    if !manifest.schema_fingerprint.is_empty() && manifest.schema_fingerprint != schema_fp {
+        bail!(
+            "remote cloud index schema fingerprint mismatch (remote {}, local {})",
+            manifest.schema_fingerprint,
+            schema_fp
+        );
+    }
+
+    let machines_rep = client.machines(None, true)?;
+    let mut machine_meta: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut allowed_machines: Option<HashSet<String>> =
+        if !req.machines.is_empty() || req.group.is_some() {
+            Some(HashSet::new())
+        } else {
+            None
+        };
+    for m in &machines_rep.machines {
+        machine_meta.insert(m.machine_id.clone(), (m.label.clone(), m.group.clone()));
+        if let Some(allowed) = &mut allowed_machines {
+            let group_ok = req
+                .group
+                .as_deref()
+                .is_none_or(|g| m.group.as_deref() == Some(g));
+            let machine_ok = req.machines.is_empty()
+                || req.machines.iter().any(|sel| {
+                    m.machine_id.eq_ignore_ascii_case(sel) || m.label.eq_ignore_ascii_case(sel)
+                });
+            if group_ok && machine_ok {
+                allowed.insert(m.machine_id.clone());
+            }
+        }
+    }
+
+    search_manifest_with_backend(
+        paths,
+        CasObjectBackend::Cloud(client.clone()),
+        &manifest,
+        &machine_meta,
+        allowed_machines.as_ref(),
+        req,
+    )
+}
+
+/// Compact small factor-of-2 peer segments on a Cloudflare DO + R2 control plane (downloading
+/// only small peers via `/v1/r2/*`, merging + dropping tombstones, uploading 1 merged segment,
+/// and committing atomically via `POST /v1/cloud/compact/commit`).
+pub fn compact_cloud(client: &HubClient, force: bool, gc_grace_ms: i64) -> Result<CompactReport> {
+    let manifest = client.cloud_index()?;
+    let segments_before = manifest.segments.len();
+    let min_peers = if force {
+        2
+    } else {
+        CAS_COMPACTION_MIN_BG_PEERS
+    };
+    let candidates = if force {
+        small_cas_segments(&manifest, 0, true)
+    } else {
+        small_cas_segments(&manifest, CAS_KEEP_LARGEST_SEGMENTS, false)
+    };
+    let mut peers = select_byte_size_peers(&candidates, min_peers);
+    if force && peers.is_empty() && manifest.segments.len() >= 2 {
+        let mut by_size: Vec<&CasSegmentEntry> = manifest.segments.iter().collect();
+        by_size.sort_by_key(|s| s.total_bytes);
+        let mut acc = 0u64;
+        for seg in by_size {
+            if peers.len() >= CAS_COMPACTION_MAX_PEERS {
+                break;
+            }
+            if !peers.is_empty()
+                && acc.saturating_add(seg.total_bytes) > CAS_COMPACTION_MAX_MERGE_BYTES
+            {
+                break;
+            }
+            acc = acc.saturating_add(seg.total_bytes);
+            peers.push(seg);
+        }
+    }
+
+    let mut report = CompactReport {
+        generation: manifest.generation,
+        segments_before,
+        segments_after: segments_before,
+        ..Default::default()
+    };
+
+    let backend = CasObjectBackend::Cloud(client.clone());
+    let (peer_ids, merged_seg, bytes_merged, docs_written, dropped) = if peers.len() >= 2 {
+        let bytes_merged: u64 = peers.iter().map(|s| s.total_bytes).sum();
+        let mut download_plan: Vec<(String, String)> = Vec::new();
+        for seg in &peers {
+            for fname in seg.files.keys() {
+                download_plan.push((segment_file_key(&seg.segment_id, fname), fname.clone()));
+            }
+        }
+        let keys: Vec<String> = download_plan.iter().map(|(k, _)| k.clone()).collect();
+        let payloads = backend.get_many_concurrent(keys, 32)?;
+
+        let stage = tempfile::tempdir()?;
+        for ((key, fname), maybe_bytes) in download_plan.into_iter().zip(payloads) {
+            let bytes = maybe_bytes
+                .ok_or_else(|| anyhow!("missing peer segment object {key} during cloud compact"))?;
+            fs::write(stage.path().join(&fname), &bytes)?;
+        }
+
+        let mut live_records = Vec::new();
+        let mut seen_cids = HashSet::new();
+        let mut dropped = 0usize;
+        let empty_meta = SearchIndex::empty_meta_template()?;
+
+        for seg in &peers {
+            let mut single_meta = empty_meta.clone();
+            single_meta["segments"] = serde_json::Value::Array(vec![seg.segment_meta.clone()]);
+            single_meta["opstamp"] = serde_json::json!(seg.added_gen);
+            fs::write(
+                stage.path().join("meta.json"),
+                serde_json::to_vec(&single_meta)?,
+            )?;
+            let mmap = MmapDirectory::open(stage.path())?;
+            let single_index = SearchIndex::open_read_only_directory(
+                Box::new(mmap),
+                format!("cloud-peer-{}", seg.segment_id),
+            )?;
+            single_index.for_each_record(|rec| {
+                let (mid, _) = decode_hub_path(&rec.source_path);
+                let src = rec.source.storage_label();
+                if manifest.is_tombstoned(&mid, src, &rec.session_id, seg.added_gen) {
+                    dropped += 1;
+                    return Ok(());
+                }
+                let cid = format!("{}:{}", mid, crate::retrieval::canonical_record_id(&rec));
+                if seen_cids.insert(cid) {
+                    live_records.push(rec);
+                }
+                Ok(())
+            })?;
+        }
+
+        let docs_written = live_records.len();
+        let merged = if !live_records.is_empty() {
+            Some(build_and_upload_segment(&backend, live_records)?)
+        } else {
+            None
+        };
+        let peer_ids: Vec<String> = peers.iter().map(|s| s.segment_id.clone()).collect();
+        (peer_ids, merged, bytes_merged, docs_written, dropped)
+    } else {
+        (Vec::new(), None, 0, 0, 0)
+    };
+
+    let commit_resp = client.cloud_compact_commit(&CloudCompactCommitRequest {
+        peer_ids,
+        merged_segment: merged_seg,
+        gc_grace_ms: Some(gc_grace_ms),
+    })?;
+
+    report.peers_merged = commit_resp.peers_merged;
+    report.bytes_merged = bytes_merged;
+    report.docs_written = docs_written;
+    report.docs_dropped_by_tombstones = dropped;
+    report.retired_segments_deleted = commit_resp.retired_segments_deleted;
+    report.retired_objects_deleted = commit_resp.retired_objects_deleted;
+    if commit_resp.peers_merged > 0 {
+        let added = usize::from(docs_written > 0);
+        report.segments_after = segments_before
+            .saturating_sub(commit_resp.peers_merged)
+            .saturating_add(added);
+        report.generation = manifest.generation.saturating_add(1);
+    }
+    Ok(report)
+}
+
+fn search_manifest_with_backend(
+    paths: &Paths,
+    backend: CasObjectBackend,
+    manifest: &CasIndexManifest,
+    machine_meta: &HashMap<String, (String, Option<String>)>,
+    allowed_machines: Option<&HashSet<String>>,
+    req: &HubSearchRequest,
+) -> Result<(RemoteSearchReport, CasReadStats)> {
     let counters = Arc::new(CasCounters::default());
-    let cas_dir = CasRemoteDirectory::open(paths, store.clone(), &manifest, Arc::clone(&counters))?;
+    let cas_dir = CasRemoteDirectory::open(paths, backend, manifest, Arc::clone(&counters))?;
     let index = SearchIndex::open_read_only_directory(
         Box::new(cas_dir),
         format!("cas-gen-{}", manifest.generation),
@@ -1273,7 +1917,6 @@ pub fn search_cas(
         .map(|s| (s.segment_id.clone(), s.added_gen))
         .collect();
 
-    // Over-fetch slightly when tombstones or machine/group filters are active so we still fill `limit`.
     let has_post_filter = !manifest.tombstones.is_empty() || allowed_machines.is_some();
     let fetch_limit = if has_post_filter {
         req.limit.max(1).saturating_mul(4).max(40)
@@ -1307,7 +1950,7 @@ pub fn search_cas(
         ) {
             continue;
         }
-        if let Some(allowed) = &allowed_machines
+        if let Some(allowed) = allowed_machines
             && !allowed.contains(&machine_id)
         {
             continue;
@@ -1884,9 +2527,9 @@ impl PageCache {
 
 #[derive(Clone)]
 struct CasRemoteDirectory {
-    store: RemoteStore,
+    backend: CasObjectBackend,
     meta_json: Vec<u8>,
-    /// Map from filename (`<seg_id>.store`) -> `(s3_key, byte_size)`.
+    /// Map from filename (`<seg_id>.store`) -> `(remote_key, byte_size)`.
     files: Arc<HashMap<String, (String, u64)>>,
     whole_files: Arc<HashMap<String, Vec<u8>>>,
     slices: Arc<HashMap<String, Vec<CachedSlice>>>,
@@ -1905,7 +2548,7 @@ impl std::fmt::Debug for CasRemoteDirectory {
 impl CasRemoteDirectory {
     fn open(
         paths: &Paths,
-        store: RemoteStore,
+        backend: CasObjectBackend,
         manifest: &CasIndexManifest,
         counters: Arc<CasCounters>,
     ) -> Result<Self> {
@@ -1955,7 +2598,7 @@ impl CasRemoteDirectory {
             counters
                 .hotcaches_fetched
                 .fetch_add(keys.len() as u64, Ordering::Relaxed);
-            let fetched = store.get_many_concurrent(keys, 32)?;
+            let fetched = backend.get_many_concurrent(keys, 32)?;
             for ((_seg_id, _key, local_hc), maybe_bytes) in to_fetch.into_iter().zip(fetched) {
                 let Some(compressed) = maybe_bytes else {
                     continue;
@@ -1973,7 +2616,7 @@ impl CasRemoteDirectory {
         }
 
         Ok(Self {
-            store,
+            backend,
             meta_json,
             files: Arc::new(files),
             whole_files: Arc::new(whole_files),
@@ -2079,7 +2722,7 @@ impl FileHandle for CasRemoteFileHandle {
             let req_count = requests.len() as u64;
             let fetched = self
                 .dir
-                .store
+                .backend
                 .get_ranges_concurrent(requests, DEFAULT_RANGE_CONCURRENCY)
                 .map_err(std::io::Error::other)?;
             self.dir

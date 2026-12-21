@@ -220,6 +220,17 @@ pub fn pull_replica(
         analytics.flush()?;
         let store = AnalyticsStore::open(analytics_path(&paths.state))?;
         store.mark_complete()?;
+
+        // Pull and import any content-addressed vector shards from the hub/DO without inference.
+        if let Ok(shards) = client.vectors() {
+            for shard_ref in shards {
+                if let Ok(Some(bytes)) = client.get_r2(&shard_ref.r2_key)
+                    && let Ok(shard) = super::vectors::VectorShard::decode_zst(&bytes)
+                {
+                    let _ = super::vectors::import_shard(paths, &shard);
+                }
+            }
+        }
     }
 
     target.last_seq = cursor;

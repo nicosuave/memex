@@ -1,0 +1,236 @@
+//! Content-addressed vector shard sync (reusing `vector_transfer`'s `utf8-prefix-8192` SHA-256
+//! key scheme so embeddings computed on one machine or Modal GPU can be imported by any other
+//! machine without re-running model inference).
+
+use crate::config::Paths;
+use crate::index::SearchIndex;
+use crate::types::Record;
+use crate::vector::VectorIndex;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+
+pub const VECTOR_SHARD_FORMAT: u32 = 1;
+
+pub fn vector_shard_key(shard_sha: &str) -> String {
+    format!("vectors/{shard_sha}.zst")
+}
+
+/// Content-addressed hash key matching `crate::vector_transfer` (`Sha256(first <= 8192 UTF-8 bytes)`).
+pub fn vector_content_hash(record: &Record) -> Option<String> {
+    if !matches!(record.role.as_str(), "user" | "assistant")
+        || !crate::vector_backfill::has_embeddable_text(&record.text)
+    {
+        return None;
+    }
+    let mut end = record.text.len().min(8192);
+    while !record.text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!(
+        "{:x}",
+        Sha256::digest(&record.text.as_bytes()[..end])
+    ))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VectorShardEntry {
+    /// 64-char hex SHA-256 of the first <= 8192 UTF-8 bytes of the record text.
+    pub hash: String,
+    pub embedding: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VectorShard {
+    pub format: u32,
+    pub model: String,
+    pub dimensions: usize,
+    pub entries: Vec<VectorShardEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorShardRef {
+    pub shard_sha: String,
+    pub model: String,
+    pub dimensions: usize,
+    pub r2_key: String,
+    pub vector_count: usize,
+    pub created_ms: i64,
+}
+
+impl VectorShard {
+    pub fn encode_zst(&self) -> Result<(Vec<u8>, String)> {
+        let json = serde_json::to_vec(self)?;
+        let sha = super::sha256_hex(&json);
+        let compressed = zstd::encode_all(json.as_slice(), 3).context("compress vector shard")?;
+        Ok((compressed, sha))
+    }
+
+    pub fn decode_zst(compressed: &[u8]) -> Result<Self> {
+        let raw = zstd::decode_all(compressed).context("decompress vector shard")?;
+        let shard: Self = serde_json::from_slice(&raw).context("parse vector shard")?;
+        if shard.format != VECTOR_SHARD_FORMAT {
+            bail!(
+                "unsupported vector shard format {} (expected {VECTOR_SHARD_FORMAT})",
+                shard.format
+            );
+        }
+        Ok(shard)
+    }
+}
+
+/// Extract existing local embeddings for `records` (never runs model inference).
+/// Returns `Ok(None)` when no local vector store exists or none of `records` are embedded yet.
+pub fn export_shard_for_records(paths: &Paths, records: &[Record]) -> Result<Option<VectorShard>> {
+    if records.is_empty() || !VectorIndex::exists(&paths.vectors) {
+        return Ok(None);
+    }
+    let vectors = VectorIndex::open(&paths.vectors)?;
+    let Some(model) = vectors.model().map(ToString::to_string) else {
+        return Ok(None);
+    };
+    let dimensions = vectors.dimensions();
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for record in records {
+        let Some(hash) = vector_content_hash(record) else {
+            continue;
+        };
+        if !seen.insert(hash.clone()) {
+            continue;
+        }
+        if let Some(embedding) = vectors.embedding(record.doc_id)?
+            && embedding.len() == dimensions
+            && embedding.iter().all(|v| v.is_finite())
+        {
+            entries.push(VectorShardEntry { hash, embedding });
+        }
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(VectorShard {
+        format: VECTOR_SHARD_FORMAT,
+        model,
+        dimensions,
+        entries,
+    }))
+}
+
+/// Import a remote `VectorShard` into the local `VectorIndex` for any local `SearchIndex`
+/// documents whose text hash matches (skipping cleanly if local vectors use a different model).
+pub fn import_shard(paths: &Paths, shard: &VectorShard) -> Result<usize> {
+    if shard.entries.is_empty() || !SearchIndex::exists(&paths.index) {
+        return Ok(0);
+    }
+    // If a local VectorIndex already exists with a different model or dimension, skip cleanly
+    // rather than corrupting mixed-model vector spaces.
+    if VectorIndex::exists(&paths.vectors) {
+        let existing = VectorIndex::open(&paths.vectors)?;
+        if existing.dimensions() != shard.dimensions
+            || existing.model().is_some_and(|m| m != shard.model)
+        {
+            return Ok(0);
+        }
+    }
+
+    let lookup: HashMap<&str, &[f32]> = shard
+        .entries
+        .iter()
+        .filter(|e| {
+            e.embedding.len() == shard.dimensions && e.embedding.iter().all(|v| v.is_finite())
+        })
+        .map(|e| (e.hash.as_str(), e.embedding.as_slice()))
+        .collect();
+    if lookup.is_empty() {
+        return Ok(0);
+    }
+
+    let index = SearchIndex::open_existing(&paths.index)?;
+    let mut vectors =
+        VectorIndex::open_or_create(&paths.vectors, shard.dimensions, Some(&shard.model))?;
+    let mut imported = 0usize;
+    index.for_each_record(|record| {
+        if vectors.contains(record.doc_id) {
+            return Ok(());
+        }
+        if let Some(hash) = vector_content_hash(&record)
+            && let Some(embedding) = lookup.get(hash.as_str())
+        {
+            vectors.add(record.doc_id, embedding)?;
+            imported += 1;
+        }
+        Ok(())
+    })?;
+    if imported > 0 {
+        vectors.save()?;
+    }
+    Ok(imported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SourceKind;
+
+    fn sample_record(doc_id: u64, text: &str) -> Record {
+        Record {
+            doc_id,
+            ts: 1_700_000_000_000,
+            source: SourceKind::Claude,
+            session_id: "ses-vec-1".into(),
+            turn_id: 1,
+            role: "user".into(),
+            text: text.into(),
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            links: crate::types::RecordLinks::default(),
+            project: "demo".into(),
+            source_path: "/tmp/ses-vec-1.jsonl".into(),
+        }
+    }
+
+    #[test]
+    fn vector_shard_exports_round_trips_and_imports_without_inference() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let paths_a = Paths::new(Some(dir_a.path().to_path_buf())).unwrap();
+        paths_a.ensure_dirs().unwrap();
+
+        let rec_a = sample_record(7, "Investigate vector_shard_roundtrip behavior");
+        let mut vec_a =
+            VectorIndex::open_or_create(&paths_a.vectors, 4, Some("test-model-v1")).unwrap();
+        vec_a.add(7, &[0.25, 0.5, 0.75, 0.125]).unwrap();
+        vec_a.save().unwrap();
+
+        let shard = export_shard_for_records(&paths_a, &[rec_a.clone()])
+            .unwrap()
+            .expect("expected exported shard");
+        assert_eq!(shard.entries.len(), 1);
+        let (encoded, sha) = shard.encode_zst().unwrap();
+        assert_eq!(sha.len(), 64);
+        let decoded = VectorShard::decode_zst(&encoded).unwrap();
+        assert_eq!(decoded.model, "test-model-v1");
+        assert_eq!(decoded.dimensions, 4);
+
+        // Machine B has the same text indexed under a DIFFERENT doc_id (99) and NO local embeddings yet!
+        let dir_b = tempfile::tempdir().unwrap();
+        let paths_b = Paths::new(Some(dir_b.path().to_path_buf())).unwrap();
+        paths_b.ensure_dirs().unwrap();
+        let idx_b = SearchIndex::open_or_create_for_ingest(&paths_b.index).unwrap();
+        let mut writer = idx_b.writer().unwrap();
+        let rec_b = sample_record(99, "Investigate vector_shard_roundtrip behavior");
+        idx_b.add_record_owned(&mut writer, rec_b).unwrap();
+        writer.commit().unwrap();
+        idx_b.publish_generation().unwrap();
+
+        let imported = import_shard(&paths_b, &decoded).unwrap();
+        assert_eq!(imported, 1);
+
+        let vec_b = VectorIndex::open(&paths_b.vectors).unwrap();
+        assert!(vec_b.contains(99));
+        let hits = vec_b.search(&[0.25, 0.5, 0.75, 0.125], 5).unwrap();
+        assert_eq!(hits[0].0, 99);
+    }
+}

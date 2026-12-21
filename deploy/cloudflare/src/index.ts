@@ -27,14 +27,14 @@ export interface Env {
 
 type TokenRole = "admin" | "sandbox" | "read";
 
-interface TokenRow {
+type TokenRow = {
   id: string;
   name: string;
   role: TokenRole;
   group_name: string | null;
   machine_id: string | null;
   revoked_ms: number | null;
-}
+};
 
 const COMPACTION_TRIGGER_SMALL = 8;
 const COMPACTION_KEEP_LARGEST = 3;
@@ -400,6 +400,25 @@ export class MemexHubDO implements DurableObject {
       return jsonResponse({ record: { id, name: req.name, role, group: req.group, machine_id: req.machine_id, created_ms: now }, secret });
     }
 
+    if (path === "/v1/tokens" && request.method === "GET") {
+      if (token.role !== "admin") return jsonResponse({ error: "admin required" }, 403);
+      const rows = this.sql
+        .exec<any>(
+          "SELECT id, name, role, group_name, machine_id, created_ms, revoked_ms FROM tokens ORDER BY created_ms DESC",
+        )
+        .toArray()
+        .map((r) => ({
+          id: r.id,
+          name: r.name,
+          role: r.role,
+          group: r.group_name,
+          machine_id: r.machine_id,
+          created_ms: r.created_ms,
+          revoked_ms: r.revoked_ms,
+        }));
+      return jsonResponse(rows);
+    }
+
     if (path === "/v1/tokens/revoke" && request.method === "POST") {
       if (token.role !== "admin") return jsonResponse({ error: "admin required" }, 403);
       const req = (await request.json()) as { target: string };
@@ -419,7 +438,7 @@ export class MemexHubDO implements DurableObject {
       if (token.role === "read") {
         return jsonResponse({ error: "read-only token cannot push" }, 403);
       }
-      const req = (await request.json()) as any;
+      const req = await readJsonBody(request);
       if (token.role === "sandbox") {
         if (token.machine_id && token.machine_id !== req.machine_id) {
           return jsonResponse({ error: "token machine scope mismatch" }, 403);
@@ -587,6 +606,21 @@ export class MemexHubDO implements DurableObject {
         }
       }
 
+      // Register uploaded content-addressed vector shard if present
+      if (req.vector_shard) {
+        const vs = req.vector_shard;
+        this.sql.exec(
+          `INSERT OR REPLACE INTO vector_shards (shard_sha, model, dimensions, r2_key, vector_count, created_ms)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          vs.shard_sha,
+          vs.model,
+          vs.dimensions,
+          vs.r2_key,
+          vs.vector_count,
+          vs.created_ms ?? now,
+        );
+      }
+
       // Append session records to monotonic record_log for offline laptop pull-replicas
       for (const batch of req.session_records ?? []) {
         if (!batch.records?.length) continue;
@@ -691,11 +725,13 @@ export class MemexHubDO implements DurableObject {
           this.sql.exec("UPDATE cas_meta SET generation = ?, updated_ms = ? WHERE id = 1", nextGen, now);
           for (const pid of req.peer_ids) {
             const row = liveMap.get(pid)!;
+            const filesMap = JSON.parse(row.files_json) as Record<string, number>;
+            const fileNamesJson = JSON.stringify(Object.keys(filesMap));
             this.sql.exec("DELETE FROM cas_segments WHERE segment_id = ?", pid);
             this.sql.exec(
               "INSERT OR REPLACE INTO cas_retired_segments (segment_id, files_json, hotcache_key, retired_ms) VALUES (?, ?, ?, ?)",
               pid,
-              row.files_json,
+              fileNamesJson,
               row.hotcache_key,
               now,
             );
@@ -875,6 +911,163 @@ export class MemexHubDO implements DurableObject {
       return jsonResponse(rows);
     }
 
+    if (path === "/v1/vectors" && request.method === "GET") {
+      const rows = this.sql
+        .exec<any>(
+          "SELECT shard_sha, model, dimensions, r2_key, vector_count, created_ms FROM vector_shards ORDER BY created_ms ASC",
+        )
+        .toArray();
+      return jsonResponse(rows);
+    }
+
+    if (path === "/v1/vectors/register" && request.method === "POST") {
+      if (token.role === "read") return jsonResponse({ error: "write permission required" }, 403);
+      const vs = (await request.json()) as any;
+      this.sql.exec(
+        `INSERT OR REPLACE INTO vector_shards (shard_sha, model, dimensions, r2_key, vector_count, created_ms)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        vs.shard_sha,
+        vs.model,
+        vs.dimensions,
+        vs.r2_key,
+        vs.vector_count,
+        vs.created_ms ?? Date.now(),
+      );
+      return jsonResponse({ ok: true });
+    }
+
+    if (path === "/v1/sessions/files" && request.method === "GET") {
+      const sidFilter = url.searchParams.get("session_id");
+      const machineFilter = url.searchParams.get("machine")?.toLowerCase();
+      const groupFilter = url.searchParams.get("group");
+      const rows = this.sql
+        .exec<any>(
+          `SELECT s.machine_id, m.label AS machine_label, m.group_name AS grp,
+                  s.source, s.session_id, s.title, COALESCE(p.project, s.repo_project, s.project) AS project,
+                  s.repo_project, s.git_root, s.git_common_dir,
+                  s.cwd, s.conversation_kind, s.parent_session_id,
+                  s.started_at, s.last_at, s.message_count, s.files_json
+           FROM sessions s
+           JOIN machines m ON m.machine_id = s.machine_id
+           LEFT JOIN session_projects p ON p.source = s.source AND p.session_id = s.session_id`,
+        )
+        .toArray();
+      const matches = [];
+      for (const r of rows) {
+        if (sidFilter && r.session_id !== sidFilter) continue;
+        if (
+          machineFilter &&
+          r.machine_id.toLowerCase() !== machineFilter &&
+          r.machine_label.toLowerCase() !== machineFilter
+        ) {
+          continue;
+        }
+        if (groupFilter && r.grp !== groupFilter) continue;
+        matches.push({
+          machine_id: r.machine_id,
+          machine_label: r.machine_label,
+          group: r.grp,
+          session: {
+            source: r.source,
+            session_id: r.session_id,
+            title: r.title,
+            project: r.project,
+            repo_project: r.repo_project,
+            git_root: r.git_root,
+            git_common_dir: r.git_common_dir,
+            cwd: r.cwd,
+            conversation_kind: r.conversation_kind,
+            parent_session_id: r.parent_session_id,
+            started_at: r.started_at,
+            last_at: r.last_at,
+            message_count: r.message_count,
+            files: JSON.parse(r.files_json),
+          },
+        });
+      }
+      return jsonResponse(matches);
+    }
+
+    if (path === "/v1/prune" && request.method === "POST") {
+      if (token.role !== "admin") return jsonResponse({ error: "prune requires an admin token" }, 403);
+      const req = (await request.json()) as {
+        machine?: string;
+        group?: string;
+        older_than_days?: number;
+        ephemeral_only?: boolean;
+        sweep_orphans?: boolean;
+        dry_run?: boolean;
+      };
+      const dryRun = Boolean(req.dry_run);
+      const now = Date.now();
+      if (req.sweep_orphans) {
+        const liveShas = new Set<string>();
+        for (const r of this.sql.exec<{ files_json: string }>("SELECT files_json FROM sessions").toArray()) {
+          for (const f of JSON.parse(r.files_json) as any[]) {
+            if (f.chunks?.length) {
+              for (const c of f.chunks) liveShas.add(c.sha256);
+            } else if (f.sha256) {
+              liveShas.add(f.sha256);
+            }
+          }
+        }
+        let cursor: string | undefined;
+        let deleted = 0;
+        do {
+          const listed = await this.env.MEMEX_R2.list({ prefix: "blobs/", cursor });
+          const orphans = listed.objects
+            .map((o) => o.key)
+            .filter((k) => {
+              const sha = k.slice("blobs/".length).replace(/\.zst$/, "");
+              return !liveShas.has(sha);
+            });
+          if (!dryRun && orphans.length > 0) {
+            await this.env.MEMEX_R2.delete(orphans);
+          }
+          deleted += orphans.length;
+          cursor = listed.truncated ? listed.cursor : undefined;
+        } while (cursor);
+        return jsonResponse({ dry_run: dryRun, machines_deleted: [], objects_deleted: deleted });
+      }
+
+      const cutoff = req.older_than_days ? now - req.older_than_days * 86_400_000 : null;
+      const mrows = this.sql
+        .exec<any>("SELECT machine_id, label, group_name, ephemeral, updated_ms FROM machines")
+        .toArray();
+      const victims: string[] = [];
+      for (const m of mrows) {
+        if (req.ephemeral_only && !m.ephemeral) continue;
+        if (
+          req.machine &&
+          m.machine_id.toLowerCase() !== req.machine.toLowerCase() &&
+          m.label.toLowerCase() !== req.machine.toLowerCase()
+        ) {
+          continue;
+        }
+        if (req.group && m.group_name !== req.group) continue;
+        if (cutoff !== null && m.updated_ms > cutoff) continue;
+        victims.push(m.machine_id);
+      }
+      if (!dryRun && victims.length > 0) {
+        const nextGen =
+          this.sql.exec<{ g: number }>("SELECT generation + 1 AS g FROM cas_meta WHERE id = 1").one().g;
+        this.sql.exec("UPDATE cas_meta SET generation = ?, updated_ms = ? WHERE id = 1", nextGen, now);
+        for (const mid of victims) {
+          this.sql.exec(
+            "INSERT INTO cas_tombstones (machine_id, source, session_id, replaced_at_gen) VALUES (?, '', '', ?)",
+            mid,
+            Number.MAX_SAFE_INTEGER,
+          );
+          this.sql.exec("DELETE FROM record_log WHERE machine_id = ?", mid);
+          this.sql.exec("DELETE FROM usage_rollups WHERE machine_id = ?", mid);
+          this.sql.exec("DELETE FROM artifacts WHERE machine_id = ?", mid);
+          this.sql.exec("DELETE FROM sessions WHERE machine_id = ?", mid);
+          this.sql.exec("DELETE FROM machines WHERE machine_id = ?", mid);
+        }
+      }
+      return jsonResponse({ dry_run: dryRun, machines_deleted: victims, objects_deleted: victims.length });
+    }
+
     return jsonResponse({ error: `not found: ${path}` }, 404);
   }
 }
@@ -912,6 +1105,16 @@ async function fireModalWebhook(url: string, secret: string | undefined, payload
   } catch {
     // Best-effort non-blocking trigger; scheduled Modal cron acts as safety net.
   }
+}
+
+async function readJsonBody(request: Request): Promise<any> {
+  const enc = (request.headers.get("Content-Encoding") ?? "").toLowerCase();
+  if (enc === "gzip" && request.body) {
+    const decompressed = request.body.pipeThrough(new DecompressionStream("gzip"));
+    const text = await new Response(decompressed).text();
+    return JSON.parse(text);
+  }
+  return request.json();
 }
 
 function jsonResponse(body: unknown, status = 200): Response {

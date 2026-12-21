@@ -27,6 +27,7 @@ pub mod replica;
 pub mod restore;
 pub mod store;
 pub mod tokens;
+pub mod vectors;
 
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};

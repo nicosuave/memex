@@ -4,20 +4,20 @@ Modal scale-to-zero burst compute worker for Memex Sync (pairs with Cloudflare D
 Runs ONLY when needed (scales to $0 when idle):
 1. `compact_index` — byte-size-tiered Tantivy segment compaction + 15-min grace-window GC
    (triggered via webhook from Cloudflare DO when small_segments > 8, plus 15-min safety cron).
-2. `backfill_embeddings` — GPU/CPU burst to pull unembedded records from `GET /v1/records`
-   and compute embeddings off-laptop without touching your Mac's battery or SSD.
+2. `backfill_embeddings` — GPU/CPU burst to pull incremental records from `GET /v1/records`,
+   compute embeddings off-laptop, and upload content-addressed vector shards back to R2/DO.
 3. `run_dream` — nightly scheduled cross-machine `memex dream` pass.
+
+Packaging the Linux `memex` binary:
+- Set `MEMEX_LINUX_BIN=/path/to/linux/memex` before `modal deploy` to bundle a local binary, OR
+- Set `MEMEX_RELEASE_URL=https://github.com/<org>/memex/releases/download/<tag>/memex-x86_64-unknown-linux-gnu.tar.gz`
+  to fetch the release binary during image build.
 
 Deploy:
     modal secret create memex-sync \
-        MEMEX_SYNC_URL=s3://memex-sync/memex \
-        MEMEX_HUB_URL=https://memex-sync-edge.<your-subdomain>.workers.dev \
-        MEMEX_SYNC_TOKEN=mmx_... \
-        AWS_ACCESS_KEY_ID=... \
-        AWS_SECRET_ACCESS_KEY=... \
-        AWS_ENDPOINT_URL=https://<account_id>.r2.cloudflarestorage.com \
-        AWS_REGION=auto
-    modal deploy deploy/modal/memex_worker.py
+        MEMEX_SYNC_URL=https://memex-sync-edge.<your-subdomain>.workers.dev \
+        MEMEX_SYNC_TOKEN=mmx_...
+    MEMEX_LINUX_BIN=./target/x86_64-unknown-linux-gnu/release/memex modal deploy deploy/modal/memex_worker.py
 """
 
 from __future__ import annotations
@@ -31,16 +31,18 @@ import modal
 
 app = modal.App("memex-worker")
 
-# Build a minimal container with the prebuilt `memex` Rust binary.
-image = (
-    modal.Image.debian_slim(python_version="3.12")
-    .apt_install("ca-certificates", "curl")
-    .run_commands(
-        # Swap this URL for your release artifact or copy from local target/release/memex
-        "mkdir -p /usr/local/bin",
+_LOCAL_BIN = os.environ.get("MEMEX_LINUX_BIN")
+_RELEASE_URL = os.environ.get("MEMEX_RELEASE_URL")
+
+image = modal.Image.debian_slim(python_version="3.12").apt_install("ca-certificates", "curl", "tar").pip_install("fastapi[standard]")
+if _LOCAL_BIN and Path(_LOCAL_BIN).is_file():
+    image = image.add_local_file(_LOCAL_BIN, "/usr/local/bin/memex", copy=True).run_commands(
+        "chmod +x /usr/local/bin/memex && memex --version"
     )
-    .pip_install("fastapi[standard]")
-)
+elif _RELEASE_URL:
+    image = image.run_commands(
+        f"curl -fsSL '{_RELEASE_URL}' | tar -xz -C /usr/local/bin && chmod +x /usr/local/bin/memex && memex --version"
+    )
 
 MEMEX_SECRET = modal.Secret.from_name("memex-sync")
 
@@ -76,7 +78,7 @@ def _run_memex(args: list[str], extra_env: dict[str, str] | None = None) -> dict
     schedule=modal.Period(minutes=15),
 )
 def compact_index_cron() -> dict:
-    """Periodic 15-minute tiered compaction & retired-segment GC on R2/S3."""
+    """Periodic 15-minute tiered compaction & retired-segment GC against Cloudflare DO+R2 or S3 CAS."""
     return _run_memex(["sync", "compact", "--json"])
 
 
@@ -93,15 +95,13 @@ def compact_index(payload: dict) -> dict:
 @app.function(image=image, secrets=[MEMEX_SECRET], timeout=600, cpu=4.0, memory=4096)
 @modal.fastapi_endpoint(method="POST")
 def backfill_embeddings(payload: dict) -> dict:
-    """Pull incremental records from the hub/DO, compute embeddings on Modal, and export."""
-    hub_url = os.environ.get("MEMEX_HUB_URL") or os.environ["MEMEX_SYNC_URL"]
+    """Pull incremental records from Cloudflare DO/hub, compute embeddings on Modal, and push back."""
     pull = _run_memex(
-        ["sync", "pull-replica", "--url", hub_url, "--json"],
+        ["sync", "pull-replica", "--json"],
         extra_env={"MEMEX_SYNC_PULL_REPLICA": "1"},
     )
     if pull.get("records_applied", 0) == 0:
         return {"skipped": True, "pull": pull}
-    # Compute embeddings locally inside Modal burst container
     embed = _run_memex(["index", "--backfill-embeddings"])
     return {"pull": pull, "embed": embed}
 
@@ -116,11 +116,10 @@ def backfill_embeddings(payload: dict) -> dict:
 )
 def run_dream() -> dict:
     """Nightly cross-machine `memex dream` pass: pull replica -> dream -> push new generation."""
-    hub_url = os.environ.get("MEMEX_HUB_URL") or os.environ["MEMEX_SYNC_URL"]
     pull = _run_memex(
-        ["sync", "pull-replica", "--url", hub_url, "--json"],
+        ["sync", "pull-replica", "--json"],
         extra_env={"MEMEX_SYNC_PULL_REPLICA": "1"},
     )
     dream = _run_memex(["dream", "run"])
-    push = _run_memex(["sync", "push", "--no-index", "--url", hub_url, "--json"])
+    push = _run_memex(["sync", "push", "--no-index", "--json"])
     return {"pull": pull, "dream": dream, "push": push}

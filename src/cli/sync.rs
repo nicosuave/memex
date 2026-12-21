@@ -5,8 +5,9 @@
 use super::*;
 use crate::machine_identity::MachineIdentity;
 use crate::sync::cas::{
-    DEFAULT_GC_GRACE_MS, compact_cas, list_cas_machines, list_cas_sessions, load_cas_manifest,
-    prune_cas, pull_from_cas, push_to_cas, restore_from_cas, search_cas,
+    DEFAULT_GC_GRACE_MS, compact_cas, compact_cloud, list_cas_machines, list_cas_sessions,
+    load_cas_manifest, prune_cas, pull_from_cas, push_to_cas, push_to_cloud, restore_from_cas,
+    search_cas, search_cloud,
 };
 use crate::sync::client::{HubClient, is_hub_url};
 use crate::sync::hub::{Hub, HubPruneRequest, HubSearchRequest, serve_blocking};
@@ -154,9 +155,12 @@ pub(super) struct SyncPushArgs {
 
 #[derive(Args)]
 pub(super) struct SyncCompactArgs {
-    /// Remote CAS bucket URL (`s3://` or `file://`)
+    /// Remote CAS bucket (`s3://`, `file://`) or Cloudflare DO+R2 URL (`https://`, `http://`)
     #[arg(long)]
     url: Option<String>,
+    /// Bearer token for Cloudflare DO+R2 / hub authentication
+    #[arg(long)]
+    token: Option<String>,
     /// Merge even if fewer than the automatic background threshold of small segments exist
     #[arg(long)]
     force: bool,
@@ -492,7 +496,12 @@ pub(super) fn run_remote_search_from_cli(
     };
     let report = if is_hub_url(&url) {
         let client = HubClient::new(&url, token)?;
-        client.search(&req)?
+        if client.is_cloud_backend()? {
+            let (report, _stats) = search_cloud(&paths, &client, &req)?;
+            report
+        } else {
+            client.search(&req)?
+        }
     } else {
         let store = RemoteStore::open(&url)?;
         let (report, _stats) = search_cas(&paths, &store, &req)?;
@@ -672,7 +681,11 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
             };
             let report = if is_hub_url(&url) {
                 let client = HubClient::new(&url, token)?;
-                push_to_hub(&paths, &config, &client, &options)?
+                if client.is_cloud_backend()? {
+                    push_to_cloud(&paths, &config, &client, &options)?
+                } else {
+                    push_to_hub(&paths, &config, &client, &options)?
+                }
             } else {
                 let store = RemoteStore::open(&url)?;
                 push_to_cas(&paths, &config, &store, &options, !options.ephemeral)?
@@ -734,17 +747,18 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
             let paths = Paths::new(args.root)?;
             let config = UserConfig::load(&paths)?;
             let url = resolve_sync_url(args.url.as_deref(), &config)?;
-            if is_hub_url(&url) {
-                bail!(
-                    "`memex sync compact` is for S3/R2/file CAS indexes; the running hub compacts automatically"
-                );
-            }
-            let store = RemoteStore::open(&url)?;
+            let token = resolve_token(args.token, &config);
             let grace_ms = args
                 .gc_grace_secs
                 .map(|s| (s as i64).saturating_mul(1000))
                 .unwrap_or(DEFAULT_GC_GRACE_MS);
-            let report = compact_cas(&store, args.force, grace_ms)?;
+            let report = if is_hub_url(&url) {
+                let client = HubClient::new(&url, token)?;
+                compact_cloud(&client, args.force, grace_ms)?
+            } else {
+                let store = RemoteStore::open(&url)?;
+                compact_cas(&store, args.force, grace_ms)?
+            };
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -814,7 +828,12 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
             };
             let report = if is_hub_url(&url) {
                 let client = HubClient::new(&url, token)?;
-                client.search(&req)?
+                if client.is_cloud_backend()? {
+                    let (report, _stats) = search_cloud(&paths, &client, &req)?;
+                    report
+                } else {
+                    client.search(&req)?
+                }
             } else {
                 let store = RemoteStore::open(&url)?;
                 let (report, _stats) = search_cas(&paths, &store, &req)?;

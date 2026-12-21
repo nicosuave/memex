@@ -1,15 +1,20 @@
 //! HTTP client for talking to a running `memex sync serve` hub (`http://` / `https://`)
 //! with Bearer token auth, retries on transient errors, and zstd-compressed pushes.
 
+use super::cas::{CasIndexManifest, CasSegmentEntry};
 use super::hub::{
-    BlobCheckRequest, BlobCheckResponse, HubHealth, HubMetadataResponse, HubPruneRequest,
-    HubPushRequest, HubPushResponse, HubRecordLogResponse, HubSearchRequest, HubSessionMatch,
-    MachinesReport, PruneReport, RemoteSearchReport, RemoteSessionEntry,
+    BlobCheckRequest, BlobCheckResponse, CloudCompactCommitRequest, CloudCompactCommitResponse,
+    CloudPushRequest, HubHealth, HubMetadataResponse, HubPruneRequest, HubPushRequest,
+    HubPushResponse, HubRecordLogResponse, HubSearchRequest, HubSessionMatch, MachinesReport,
+    PruneReport, RemoteSearchReport, RemoteSessionEntry,
 };
+use super::vectors::VectorShardRef;
 use anyhow::{Context, Result, anyhow, bail};
+use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::io::Read;
+use std::ops::Range;
 use std::time::Duration;
 use ureq::Agent;
 
@@ -59,6 +64,164 @@ impl HubClient {
     pub fn metadata(&self) -> Result<HubMetadataResponse> {
         self.get_json("/v1/metadata")
     }
+
+    pub fn is_cloud_backend(&self) -> Result<bool> {
+        let h = self.health()?;
+        Ok(h.backend.as_deref() == Some("cloudflare-do-r2"))
+    }
+
+    pub fn cloud_index(&self) -> Result<CasIndexManifest> {
+        self.get_json("/v1/cloud/index")
+    }
+
+    pub fn cloud_push(&self, payload: &CloudPushRequest) -> Result<HubPushResponse> {
+        self.post_json("/v1/cloud/push", payload)
+    }
+
+    pub fn cloud_compact_commit(
+        &self,
+        req: &CloudCompactCommitRequest,
+    ) -> Result<CloudCompactCommitResponse> {
+        self.post_json("/v1/cloud/compact/commit", req)
+    }
+
+    pub fn vectors(&self) -> Result<Vec<VectorShardRef>> {
+        self.get_json("/v1/vectors")
+    }
+
+    pub fn register_vector_shard(&self, shard: &VectorShardRef) -> Result<()> {
+        let _: serde_json::Value = self.post_json("/v1/vectors/register", shard)?;
+        Ok(())
+    }
+
+    pub fn put_r2(&self, key: &str, data: &[u8]) -> Result<()> {
+        let trimmed = key.trim_start_matches('/');
+        let url = format!("{}/v1/r2/{trimmed}", self.base_url);
+        for attempt in 1..=MAX_RETRIES {
+            let mut req = self.agent.put(&url);
+            if let Some(token) = &self.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            match req
+                .header("Content-Type", "application/octet-stream")
+                .send(data)
+            {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if (200..300).contains(&status) {
+                        return Ok(());
+                    }
+                    let msg = read_error_body(r);
+                    if is_transient_status(status) && attempt < MAX_RETRIES {
+                        std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                        continue;
+                    }
+                    bail!("hub PUT /v1/r2/{trimmed} failed (HTTP {status}): {msg}");
+                }
+                Err(err) if attempt < MAX_RETRIES => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                }
+                Err(err) => return Err(anyhow!("hub PUT /v1/r2/{trimmed}: {err}")),
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn get_r2(&self, key: &str) -> Result<Option<Bytes>> {
+        let trimmed = key.trim_start_matches('/');
+        let url = format!("{}/v1/r2/{trimmed}", self.base_url);
+        for attempt in 1..=MAX_RETRIES {
+            let mut req = self.agent.get(&url);
+            if let Some(token) = &self.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            match req.call() {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if status == 404 {
+                        return Ok(None);
+                    }
+                    if (200..300).contains(&status) {
+                        let mut bytes = Vec::new();
+                        r.into_body()
+                            .as_reader()
+                            .take(MAX_RESPONSE_BYTES)
+                            .read_to_end(&mut bytes)?;
+                        return Ok(Some(Bytes::from(bytes)));
+                    }
+                    let msg = read_error_body(r);
+                    if is_transient_status(status) && attempt < MAX_RETRIES {
+                        std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                        continue;
+                    }
+                    bail!("hub GET /v1/r2/{trimmed} failed (HTTP {status}): {msg}");
+                }
+                Err(err) if attempt < MAX_RETRIES => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                }
+                Err(err) => return Err(anyhow!("hub GET /v1/r2/{trimmed}: {err}")),
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn get_r2_range(&self, key: &str, range: Range<u64>) -> Result<Bytes> {
+        if range.start >= range.end {
+            return Ok(Bytes::new());
+        }
+        let trimmed = key.trim_start_matches('/');
+        let url = format!("{}/v1/r2/{trimmed}", self.base_url);
+        let expected = (range.end - range.start) as usize;
+        let range_hdr = format!("bytes={}-{}", range.start, range.end - 1);
+        for attempt in 1..=MAX_RETRIES {
+            let mut req = self.agent.get(&url).header("Range", &range_hdr);
+            if let Some(token) = &self.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            match req.call() {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if status == 206 || status == 200 {
+                        let mut bytes = Vec::with_capacity(expected);
+                        r.into_body()
+                            .as_reader()
+                            .take(MAX_RESPONSE_BYTES)
+                            .read_to_end(&mut bytes)?;
+                        if status == 200 && bytes.len() >= range.end as usize {
+                            return Ok(Bytes::copy_from_slice(
+                                &bytes[range.start as usize..range.end as usize],
+                            ));
+                        }
+                        if bytes.len() != expected {
+                            bail!(
+                                "ranged GET /v1/r2/{trimmed} {range_hdr} returned {} bytes, expected {expected}",
+                                bytes.len()
+                            );
+                        }
+                        return Ok(Bytes::from(bytes));
+                    }
+                    let msg = read_error_body(r);
+                    if is_transient_status(status) && attempt < MAX_RETRIES {
+                        std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                        continue;
+                    }
+                    bail!("hub GET /v1/r2/{trimmed} ({range_hdr}) failed (HTTP {status}): {msg}");
+                }
+                Err(err) if attempt < MAX_RETRIES => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                }
+                Err(err) => return Err(anyhow!("hub GET /v1/r2/{trimmed} ({range_hdr}): {err}")),
+            }
+        }
+        unreachable!()
+    }
+
+    /// Reference type anchor so `CasSegmentEntry` stays visible to callers.
+    #[allow(dead_code)]
+    fn _segment_marker(_: &CasSegmentEntry) {}
 
     pub fn records(
         &self,
