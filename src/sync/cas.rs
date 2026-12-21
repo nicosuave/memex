@@ -415,14 +415,15 @@ pub fn push_to_cloud(
         options.settle_secs,
         &mut report,
     )?;
-    let local_meta = super::meta::collect_local_metadata(paths)?;
+    let local_meta = super::meta::collect_local_metadata(paths, &identity.uuid)?;
     let meta_digest = local_meta.digest();
+    let idx_watermark = super::push::local_index_watermark(paths);
 
     let corpus_digest = compute_corpus_digest(
         &identity,
         options,
         &format!(
-            "{}:{}:{meta_digest}",
+            "{}:{}:{idx_watermark}:{meta_digest}",
             client.token_fingerprint(),
             target_state.server_epoch.as_deref().unwrap_or(""),
         ),
@@ -430,6 +431,7 @@ pub fn push_to_cloud(
         &collected_files,
     );
     if remote_state.exists
+        && remote_state.projections_caught_up
         && target_state.last_hub_corpus_digest.as_deref() == Some(corpus_digest.as_str())
     {
         report.sessions_total = sessions_by_key.len();
@@ -486,10 +488,18 @@ pub fn push_to_cloud(
                 None
             };
 
-        let expected_incarnation = target_state.machine_incarnation.clone();
-        let expected_revision = expected_incarnation
-            .as_ref()
-            .map(|_| target_state.machine_revision);
+        // Always send an explicit predecessor precondition:
+        // - Brand-new machine: `expected_incarnation = None, expected_revision = Some(0)`
+        // - Pruned tombstone or live machine: exact `(incarnation, revision)` from `/v1/push/state`!
+        let (expected_incarnation, expected_revision) =
+            if remote_state.exists || remote_state.deleted {
+                (
+                    target_state.machine_incarnation.clone(),
+                    Some(target_state.machine_revision),
+                )
+            } else {
+                (None, Some(0))
+            };
         let op_id = next_or_reuse_op_id(
             target_state,
             &corpus_digest,

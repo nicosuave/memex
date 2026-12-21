@@ -19,8 +19,7 @@ Scale-to-zero cloud stack with zero always-on VPS and zero R2 keys in sandboxes:
 
 ```bash
 # 1. Deploy Cloudflare Worker + SQLite DO + R2:
-cd deploy/cloudflare && npx wrangler deploy
-npx wrangler secret put BOOTSTRAP_ADMIN_TOKEN
+(cd deploy/cloudflare && npx wrangler deploy && npx wrangler secret put BOOTSTRAP_ADMIN_TOKEN)
 
 # 2. Deploy optional Modal burst compute (compaction, embeddings, dreaming):
 MEMEX_LINUX_BIN=./target/x86_64-unknown-linux-gnu/release/memex modal deploy deploy/modal/memex_worker.py
@@ -55,7 +54,7 @@ MEMEX_SYNC_GROUP=sandboxes MEMEX_SYNC_EPHEMERAL=1 memex sync push
 
 - **Full SQLite metadata sync:** Syncs user-owned `state/session-metadata.sqlite` (`session_projects` LWW + `session_tags`, including durable `clear-project` / `remove-tags` deletion tombstones), `analytics.sqlite` fields, `usage-cache.sqlite3` rollups, `memory/documents.json`, and current `dreams` generations.
 - **Append-only byte-chunk + incremental record deltas:** Pure appends to `.jsonl`/`.ndjson` verify the full prefix SHA-256, upload only appended bytes as a chunk (auto-compacting after 64 chunks), and index only newly added records.
-- **Zero-write idle ticks & SQLite stat cache:** Idle pushes perform a single lightweight `GET /v1/push/state` epoch/incarnation check and 0 local disk writes to `push-state.json`; unchanged SQLite harnesses (`db + -wal + -shm`) do 0 `/tmp` backups; daemon ticks use a 60s settle window on streaming files.
+- **Zero-write idle ticks & SQLite stat cache:** Idle pushes check backend/state freshness (`/v1/health` + `/v1/push/state`) and perform 0 local disk writes to `push-state.json`; unchanged SQLite harnesses (`db + -wal + -shm`) do 0 `/tmp` backups; daemon ticks use a 60s settle window on streaming files.
 - **Byte-verified restore & harness pull (`--fork`):**
   ```bash
   memex sync pull <session-id> [--fork]

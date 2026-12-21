@@ -357,12 +357,21 @@ impl SessionMetaStore {
     }
 
     pub fn own_assignment(&self, source: SourceKind, session_id: &str) -> Result<OwnAssignment> {
+        self.assignment_for_machine(LOCAL_MACHINE_ID, source, session_id)
+    }
+
+    pub fn assignment_for_machine(
+        &self,
+        machine: &str,
+        source: SourceKind,
+        session_id: &str,
+    ) -> Result<OwnAssignment> {
         let project = self
             .conn
             .query_row(
                 "SELECT project FROM session_projects
                  WHERE machine = ?1 AND source = ?2 AND session_id = ?3",
-                params![LOCAL_MACHINE_ID, source.storage_label(), session_id],
+                params![machine, source.storage_label(), session_id],
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
@@ -372,7 +381,7 @@ impl SessionMetaStore {
         )?;
         let tags = stmt
             .query_map(
-                params![LOCAL_MACHINE_ID, source.storage_label(), session_id],
+                params![machine, source.storage_label(), session_id],
                 |row| row.get::<_, String>(0),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;

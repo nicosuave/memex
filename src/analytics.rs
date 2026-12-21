@@ -327,6 +327,10 @@ pub struct AnalyticsWriter {
     cwd_overrides: HashMap<SessionKey, String>,
     codex_checkpoints: HashMap<String, (u64, Vec<u64>)>,
     encoded_project_dirs: HashMap<String, Option<crate::sources::claude::ProjectDirMatch>>,
+    pending_delete_prefixes: Vec<String>,
+    pending_delete_scopes: Vec<(SourceKind, SessionScope)>,
+    pending_meta_updates: Vec<(String, String)>,
+    mark_complete_on_commit: bool,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -558,6 +562,16 @@ impl AnalyticsStore {
         Self::open_read_only(path)
             .and_then(|store| store.complete())
             .unwrap_or(false)
+    }
+
+    pub fn meta_i64(path: impl AsRef<Path>, key: &str) -> Option<i64> {
+        let store = Self::open_read_only(path).ok()?;
+        let val: String = store
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .ok()??;
+        val.parse::<i64>().ok()
     }
 
     pub fn complete(&self) -> Result<bool> {
@@ -1438,6 +1452,10 @@ impl AnalyticsWriter {
             cwd_overrides: HashMap::new(),
             encoded_project_dirs: HashMap::new(),
             codex_checkpoints: HashMap::new(),
+            pending_delete_prefixes: Vec::new(),
+            pending_delete_scopes: Vec::new(),
+            pending_meta_updates: Vec::new(),
+            mark_complete_on_commit: false,
         })
     }
 
@@ -1453,6 +1471,8 @@ impl AnalyticsWriter {
         self.store.delete_session_scope(scope)
     }
 
+    /// Stage a session deletion to run atomically inside the same SQLite transaction as
+    /// subsequent buffered inserts and metadata cursor updates on `flush()`.
     pub fn delete_session_for_source(
         &mut self,
         source: SourceKind,
@@ -1463,13 +1483,28 @@ impl AnalyticsWriter {
             session_id: scope.session_id.clone(),
             source_path: scope.source_path.clone(),
         });
-        self.store.delete_session_for_source(source, scope)
+        self.pending_delete_scopes.push((source, scope.clone()));
+        Ok(())
     }
 
+    /// Stage a prefix deletion to run atomically inside the same SQLite transaction as
+    /// subsequent buffered inserts and metadata cursor updates on `flush()`.
     pub fn delete_source_path_prefix(&mut self, prefix: &str) -> Result<()> {
         self.sessions
             .retain(|k, _| !k.source_path.starts_with(prefix));
-        self.store.delete_source_path_prefix(prefix)
+        self.pending_delete_prefixes.push(prefix.to_string());
+        Ok(())
+    }
+
+    /// Stage a `meta(key, value)` upsert (e.g., an applied journal sequence cursor) to commit
+    /// atomically in the exact same SQLite transaction as all staged deletes and session upserts.
+    pub fn set_meta(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.pending_meta_updates.push((key.into(), value.into()));
+    }
+
+    /// Stage `analytics_complete = '1'` to commit atomically inside `flush()`.
+    pub fn mark_complete_on_flush(&mut self) {
+        self.mark_complete_on_commit = true;
     }
 
     pub(crate) fn set_codex_metadata_checkpoint(
@@ -1800,12 +1835,34 @@ impl PreparedAnalytics<'_> {
         replace_all: bool,
     ) -> Result<()> {
         crate::profiling::span!("analytics.persist");
-        if self.rows.is_empty() && delete_paths.is_empty() && scopes.is_empty() && !replace_all {
+        let has_staged = !self.writer.pending_delete_prefixes.is_empty()
+            || !self.writer.pending_delete_scopes.is_empty()
+            || !self.writer.pending_meta_updates.is_empty()
+            || self.writer.mark_complete_on_commit;
+        if self.rows.is_empty()
+            && delete_paths.is_empty()
+            && scopes.is_empty()
+            && !replace_all
+            && !has_staged
+        {
             return Ok(());
         }
         let tx = self.writer.store.conn.transaction()?;
         if replace_all {
             tx.execute("DELETE FROM sessions", [])?;
+        }
+        for prefix in &self.writer.pending_delete_prefixes {
+            let prefix_chars = prefix.chars().count() as i64;
+            tx.execute(
+                "DELETE FROM sessions WHERE substr(source_path, 1, ?2) = ?1",
+                params![prefix, prefix_chars],
+            )?;
+        }
+        for (source, scope) in &self.writer.pending_delete_scopes {
+            tx.execute(
+                "DELETE FROM sessions WHERE source = ?1 AND source_path = ?2 AND session_id = ?3",
+                params![source.storage_label(), scope.source_path, scope.session_id],
+            )?;
         }
         for scope in scopes {
             delete_scope(&tx, scope)?;
@@ -1865,7 +1922,14 @@ impl PreparedAnalytics<'_> {
                 ])?;
             }
         }
-        if replace_all {
+        for (key, value) in &self.writer.pending_meta_updates {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES(?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        if replace_all || self.writer.mark_complete_on_commit {
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES('analytics_complete', '1')
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1874,6 +1938,10 @@ impl PreparedAnalytics<'_> {
         }
         tx.commit()?;
         self.writer.sessions.clear();
+        self.writer.pending_delete_prefixes.clear();
+        self.writer.pending_delete_scopes.clear();
+        self.writer.pending_meta_updates.clear();
+        self.writer.mark_complete_on_commit = false;
         Ok(())
     }
 }

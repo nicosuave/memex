@@ -1385,13 +1385,15 @@ fn sqlite_metadata_tags_projects_deletions_memories_and_hub_vectors_sync() {
     vec_a.save().unwrap();
     drop(idx_a);
 
-    run_ok(
+    let push_a_out: Value = serde_json::from_str(&run_ok(
         memex_cmd(mac_a.path(), &claude_a, &codex_a)
             .env("MEMEX_SYNC_URL", &hub.url)
             .env("MEMEX_SYNC_TOKEN", &hub.admin_token)
             .env("MEMEX_SYNC_LABEL", "mac-a")
             .args(["sync", "push", "--root", root_a.to_str().unwrap(), "--json"]),
-    );
+    ))
+    .unwrap();
+    let mac_a_id = push_a_out["machine_id"].as_str().unwrap().to_string();
 
     // Hub `/v1/metadata` returns the project override, both tags, and memory snapshot;
     // Hub `/v1/vectors` returns the uploaded vector shard!
@@ -1399,6 +1401,7 @@ fn sqlite_metadata_tags_projects_deletions_memories_and_hub_vectors_sync() {
         memex::sync::client::HubClient::new(&hub.url, Some(hub.admin_token.clone())).unwrap();
     let hub_meta = hub_client.metadata().unwrap();
     assert_eq!(hub_meta.session_meta.projects.len(), 1);
+    assert_eq!(hub_meta.session_meta.projects[0].machine_id, mac_a_id);
     assert_eq!(
         hub_meta.session_meta.projects[0].project,
         "custom-opal-project"
@@ -1408,11 +1411,23 @@ fn sqlite_metadata_tags_projects_deletions_memories_and_hub_vectors_sync() {
     assert!(hub_meta.memories[0].1.json.contains("Remember opal"));
     assert_eq!(hub_client.vectors().unwrap().len(), 1);
 
-    // Mac B pulls replica -> receives metadata AND vector shard with zero local inference!
+    // Mac B sets its own local assignment on the SAME session ID (testing P0.12 isolation!)
+    // then pulls replica -> receives Mac A's metadata under `mac_a_id` without colliding with local!
     let mac_b = tempfile::tempdir().unwrap();
     let root_b = mac_b.path().join("memex");
     let claude_b = mac_b.path().join("claude");
     let codex_b = mac_b.path().join("codex");
+    let paths_b = memex::config::Paths::new(Some(root_b.clone())).unwrap();
+    paths_b.ensure_dirs().unwrap();
+    let local_store_b = SessionMetaStore::open(&paths_b.state).unwrap();
+    local_store_b
+        .set_project(SourceKind::Claude, sid_a, "mac-b-own-project")
+        .unwrap();
+    local_store_b
+        .add_tags(SourceKind::Claude, sid_a, &["mac-b-local".to_string()])
+        .unwrap();
+    drop(local_store_b);
+
     run_ok(
         memex_cmd(mac_b.path(), &claude_b, &codex_b)
             .env("MEMEX_SYNC_URL", &hub.url)
@@ -1426,19 +1441,24 @@ fn sqlite_metadata_tags_projects_deletions_memories_and_hub_vectors_sync() {
                 "--json",
             ]),
     );
-    let paths_b = memex::config::Paths::new(Some(root_b.clone())).unwrap();
     let meta_store_b = SessionMetaStore::open(&paths_b.state).unwrap();
     let assigned_b = meta_store_b
-        .own_assignment(SourceKind::Claude, sid_a)
+        .assignment_for_machine(&mac_a_id, SourceKind::Claude, sid_a)
         .unwrap();
     assert_eq!(assigned_b.project.as_deref(), Some("custom-opal-project"));
     assert_eq!(assigned_b.tags, vec!["incident", "p0"]);
+    // Mac B's own local assignment MUST remain completely isolated!
+    let own_b = meta_store_b
+        .own_assignment(SourceKind::Claude, sid_a)
+        .unwrap();
+    assert_eq!(own_b.project.as_deref(), Some("mac-b-own-project"));
+    assert_eq!(own_b.tags, vec!["mac-b-local"]);
     drop(meta_store_b);
     let vec_b = VectorIndex::open(&paths_b.vectors).unwrap();
     assert_eq!(vec_b.len(), 2, "Hub pull-replica must import vector shards");
 
-    // 2. P0 #13 regression: real `clear_project` and `remove_tags` tombstones propagate to Mac B!
-    std::thread::sleep(Duration::from_millis(5));
+    // 2. P0 #13 / P0.12 regression: real `clear_project` and `remove_tags` tombstones propagate
+    //    for Mac A's namespace WITHOUT erasing Mac B's own local assignment!
     let meta_store_a = SessionMetaStore::open(&paths_a.state).unwrap();
     assert!(
         meta_store_a
@@ -1474,7 +1494,7 @@ fn sqlite_metadata_tags_projects_deletions_memories_and_hub_vectors_sync() {
     );
     let meta_store_b = SessionMetaStore::open(&paths_b.state).unwrap();
     let assigned_b_after_del = meta_store_b
-        .own_assignment(SourceKind::Claude, sid_a)
+        .assignment_for_machine(&mac_a_id, SourceKind::Claude, sid_a)
         .unwrap();
     assert_eq!(
         assigned_b_after_del.project, None,
@@ -1485,10 +1505,17 @@ fn sqlite_metadata_tags_projects_deletions_memories_and_hub_vectors_sync() {
         vec!["incident"],
         "removed tag must propagate to peers via tombstone"
     );
+    let own_b_after_del = meta_store_b
+        .own_assignment(SourceKind::Claude, sid_a)
+        .unwrap();
+    assert_eq!(
+        own_b_after_del.project.as_deref(),
+        Some("mac-b-own-project"),
+        "Mac A clearing project must NEVER delete Mac B's own assignment (P0.12)"
+    );
     drop(meta_store_b);
 
-    // Re-adding a previously deleted tag gets a newer timestamp and beats the prior tombstone!
-    std::thread::sleep(Duration::from_millis(5));
+    // Re-adding a previously deleted tag gets a newer monotonic timestamp (zero sleep needed!)
     let meta_store_a = SessionMetaStore::open(&paths_a.state).unwrap();
     assert_eq!(
         meta_store_a
@@ -1519,7 +1546,7 @@ fn sqlite_metadata_tags_projects_deletions_memories_and_hub_vectors_sync() {
     );
     let meta_store_b = SessionMetaStore::open(&paths_b.state).unwrap();
     let assigned_b_readded = meta_store_b
-        .own_assignment(SourceKind::Claude, sid_a)
+        .assignment_for_machine(&mac_a_id, SourceKind::Claude, sid_a)
         .unwrap();
     assert_eq!(
         assigned_b_readded.tags,
@@ -2475,17 +2502,27 @@ fn pass4_hardening_hub_replica_metadata_and_crash_recovery() {
         let meta_readded = export_session_meta(&paths_a).unwrap();
         merge_session_meta(&paths_b, &meta_readded).unwrap();
 
-        let exported_b = export_session_meta(&paths_b).unwrap();
-        let tags_b: Vec<String> = exported_b
-            .tags
-            .into_iter()
-            .filter(|t| t.session_id == sid)
-            .map(|t| t.tag)
-            .collect();
+        let store_b = SessionMetaStore::open(&paths_b.state).unwrap();
+        let live_b = store_b.own_assignment(SourceKind::Claude, sid).unwrap();
         assert_eq!(
-            tags_b,
+            live_b.tags,
             vec!["rapid".to_string()],
-            "same-ms tag re-add must strictly supersede prior tombstone on replica"
+            "same-ms tag re-add must strictly supersede prior tombstone as a LIVE tag on replica"
+        );
+        let exported_b = export_session_meta(&paths_b).unwrap();
+        assert!(
+            exported_b
+                .tags
+                .iter()
+                .any(|t| t.session_id == sid && t.tag == "rapid" && !t.deleted),
+            "exported replica metadata must show `rapid` with deleted=false"
+        );
+        assert!(
+            !exported_b
+                .tags
+                .iter()
+                .any(|t| t.session_id == sid && t.tag == "rapid" && t.deleted),
+            "no stale tombstone for `rapid` may survive after same-ms re-add"
         );
     }
 
@@ -2703,12 +2740,23 @@ fn pass4_hardening_hub_replica_metadata_and_crash_recovery() {
         "turn B appended before --no-index MUST be indexed on subsequent normal push (P0.6)"
     );
 
-    // P0.8 + P0.7: lowercase replica `sb_case_1` pulls `SB_CASE_1`'s [full A, append B] in ONE page!
+    // P0.8 + P0.7: lowercase replica `sb_case_1` (using real `machine-id` JSON!) pulls
+    // `SB_CASE_1`'s [full A, append B] in ONE page!
     let rep_dir = tempfile::tempdir().unwrap();
     let rep_root = rep_dir.path().join("memex");
     let rep_paths = Paths::new(Some(rep_root.clone())).unwrap();
     rep_paths.ensure_dirs().unwrap();
-    fs::write(rep_paths.root.join("machine_id"), "sb_case_1\n").unwrap();
+    fs::write(
+        rep_paths.root.join("machine-id"),
+        serde_json::json!({ "format": 1, "uuid": "sb_case_1", "label": "rep-case" }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        memex::machine_identity::MachineIdentity::resolve(&rep_paths, false, None)
+            .unwrap()
+            .uuid,
+        "sb_case_1"
+    );
     let pull_first = pull_replica(&rep_paths, &client, false, Some("rep-case")).unwrap();
     assert!(
         pull_first.records_applied >= 3,
@@ -2745,6 +2793,25 @@ fn pass4_hardening_hub_replica_metadata_and_crash_recovery() {
         "incremental append B must survive crashed-page replay!"
     );
     drop(rep_idx);
+    // Exact SQL `message_count` in analytics.sqlite MUST stay 3 (NOT double-counted to 4 or 6!)
+    {
+        let conn = rusqlite::Connection::open_with_flags(
+            memex::analytics::analytics_path(&rep_paths.state),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let msg_count: i64 = conn
+            .query_row(
+                "SELECT message_count FROM sessions WHERE session_id = ?1",
+                rusqlite::params![sid_p6],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            msg_count, 3,
+            "transactional analytics cursor must prevent double-counting message_count on replay (P0.3)"
+        );
+    }
 
     // P0.4: Simulate lost ack on A -> B, then revert local transcript back to A!
     // Server has B (revision > 1), while client's push-state.json thinks it's still at A (revision 1).
@@ -3209,5 +3276,359 @@ fn pass4_hardening_cloudflare_worker_adversarial_probes() {
         hits_after_repush.hits.len(),
         1,
         "publisher must re-upload full baseline to Cloudflare after remote prune (P0.5)"
+    );
+}
+
+#[test]
+fn pass5_hardening_gc_tombstones_analytics_and_multitarget_replica() {
+    use memex::config::Paths;
+    use memex::sync::client::HubClient;
+    use memex::sync::hub::{HubPruneRequest, HubPushRequest};
+    use memex::sync::replica::pull_replica;
+
+    // 1. Multi-target replica epoch reset isolation (P0.8):
+    //    Replicate Hub A and Hub B into the SAME laptop root (even using the SAME machine_id!).
+    //    Replace Hub A with a brand-new server (new server_epoch, same URL) -> pull Hub A ->
+    //    Hub A's old docs are purged & replaced while Hub B's docs remain 100% intact!
+    let mut hub_a = TestHub::start(None);
+    let hub_b = TestHub::start(None);
+    let client_a = HubClient::new(&hub_a.url, Some(hub_a.admin_token.clone())).unwrap();
+    let client_b = HubClient::new(&hub_b.url, Some(hub_b.admin_token.clone())).unwrap();
+
+    let sid_a = "aaaa8888-1111-2222-3333-444444444444";
+    let sid_b = "bbbb8888-1111-2222-3333-444444444444";
+    for (hub_url, token, sid, text) in [
+        (&hub_a.url, &hub_a.admin_token, sid_a, "hub_a_epoch1_needle"),
+        (
+            &hub_b.url,
+            &hub_b.admin_token,
+            sid_b,
+            "hub_b_survivor_needle",
+        ),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path().join("memex");
+        let c = d.path().join("claude");
+        let x = d.path().join("codex");
+        write_claude_session(&c, "-Users-dev-mt", sid, "/Users/dev/mt", text, "ok");
+        run_ok(
+            memex_cmd(d.path(), &c, &x)
+                .env("MEMEX_SYNC_URL", hub_url)
+                .env("MEMEX_SYNC_TOKEN", token)
+                .env("MEMEX_SYNC_MACHINE_ID", "shared-publisher-id")
+                .env("MEMEX_SYNC_LABEL", "shared-pub")
+                .args(["sync", "push", "--root", r.to_str().unwrap(), "--json"]),
+        );
+    }
+
+    let laptop = tempfile::tempdir().unwrap();
+    let laptop_paths = Paths::new(Some(laptop.path().join("memex"))).unwrap();
+    laptop_paths.ensure_dirs().unwrap();
+    let p_a = pull_replica(&laptop_paths, &client_a, false, Some("laptop")).unwrap();
+    let p_b = pull_replica(&laptop_paths, &client_b, false, Some("laptop")).unwrap();
+    assert_eq!(p_a.records_applied, 2);
+    assert_eq!(p_b.records_applied, 2);
+
+    // Replace Hub A with a wiped root on the SAME address (simulating server replacement / new epoch).
+    hub_a.stop();
+    let _ = fs::remove_dir_all(&hub_a.root);
+    let new_tok_json: Value = serde_json::from_str(&run_ok(
+        memex_cmd(hub_a._home.path(), &hub_a.claude, &hub_a.codex).args([
+            "sync",
+            "token",
+            "create",
+            "--name",
+            "admin2",
+            "--role",
+            "admin",
+            "--root",
+            hub_a.root.to_str().unwrap(),
+            "--json",
+        ]),
+    ))
+    .unwrap();
+    hub_a.admin_token = new_tok_json["secret"].as_str().unwrap().to_string();
+    hub_a.spawn();
+    let client_a2 = HubClient::new(&hub_a.url, Some(hub_a.admin_token.clone())).unwrap();
+
+    // Pull from wiped Hub A2 (new server_epoch, empty) -> Hub A's old docs MUST be purged,
+    // while Hub B's docs MUST survive intact in BOTH Tantivy AND Analytics!
+    pull_replica(&laptop_paths, &client_a2, false, Some("laptop")).unwrap();
+    let idx = memex::index::SearchIndex::open_or_create(&laptop_paths.index).unwrap();
+    assert!(
+        idx.records_by_session_id(sid_a).unwrap().is_empty(),
+        "epoch reset on Hub A must purge Hub A's old-epoch docs"
+    );
+    assert_eq!(
+        idx.records_by_session_id(sid_b).unwrap().len(),
+        2,
+        "epoch reset on Hub A must NEVER delete Hub B's replicated docs (P0.8)"
+    );
+    drop(idx);
+    // And Hub B stays idle (does NOT report false wipe or lose analytics rows).
+    let p_b_idle = pull_replica(&laptop_paths, &client_b, false, Some("laptop")).unwrap();
+    assert!(p_b_idle.up_to_date && p_b_idle.records_applied == 0);
+
+    // 2. Hub `serve.lock` exclusivity + catalog-only token commands (P0.4):
+    //    While Hub B is live, `memex sync token list` succeeds without touching projections,
+    //    and a second `memex sync serve` on the same `--root` fails cleanly!
+    run_ok(
+        memex_cmd(hub_b._home.path(), &hub_b.claude, &hub_b.codex).args([
+            "sync",
+            "token",
+            "list",
+            "--root",
+            hub_b.root.to_str().unwrap(),
+            "--json",
+        ]),
+    );
+    let second_serve = memex_cmd(hub_b._home.path(), &hub_b.claude, &hub_b.codex)
+        .args([
+            "sync",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--root",
+            hub_b.root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !second_serve.status.success(),
+        "second `memex sync serve` on an already-served root must fail acquiring serve.lock (P0.4)"
+    );
+
+    // 3. Hub blank/whitespace `op_id` rejected + competing initial creates (409) + pruned tombstone (409)!
+    let blank_prune_err = client_b
+        .prune(&HubPruneRequest {
+            op_id: Some("   ".to_string()),
+            machine: Some("shared-publisher-id".to_string()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        blank_prune_err.to_string().contains("blank or whitespace"),
+        "blank op_id on prune must be rejected before sending: {blank_prune_err}"
+    );
+    let competing_create = client_b
+        .push(&HubPushRequest {
+            op_id: Some("op_competing_create_1".to_string()),
+            machine_id: "shared-publisher-id".to_string(),
+            label: "shared-pub".to_string(),
+            group: None,
+            ephemeral: false,
+            expected_incarnation: None,
+            expected_revision: Some(0),
+            sessions: Vec::new(),
+            session_records: Vec::new(),
+            metadata: None,
+            vector_shard: None,
+        })
+        .unwrap_err();
+    assert!(
+        competing_create.to_string().contains("HTTP 409"),
+        "competing initial create (expected_revision=0) on existing machine must return 409: {competing_create}"
+    );
+
+    // 4. Real TypeScript Cloudflare Worker adversarial probes (executing deploy/cloudflare/src/index.ts
+    //    directly via Node 26 `node:sqlite` + in-memory R2) covering ALL Pass-4 reproduced failures!
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let worker_ts = repo_root.join("deploy/cloudflare/src/index.ts");
+    let probe_script = format!(
+        r#"
+import {{ DatabaseSync }} from "node:sqlite";
+import assert from "node:assert/strict";
+import workerMod, {{ MemexHubDO }} from {worker_url};
+
+class SqlStorageAdapter {{
+  constructor() {{ this.db = new DatabaseSync(":memory:"); }}
+  exec(query, ...bindings) {{
+    const trimmed = query.trim();
+    const isSelect = /^(SELECT|PRAGMA|WITH)\b/i.test(trimmed);
+    if (!isSelect && bindings.length === 0 && trimmed.includes(";")) {{
+      this.db.exec(query);
+      return {{ toArray: () => [], one: () => undefined, rowsWritten: 0 }};
+    }}
+    const stmt = this.db.prepare(query);
+    if (isSelect) {{
+      const rows = stmt.all(...bindings);
+      return {{ toArray: () => rows, one: () => rows[0], rowsWritten: 0 }};
+    }}
+    const res = stmt.run(...bindings);
+    return {{ toArray: () => [], one: () => undefined, rowsWritten: Number(res.changes ?? 0) }};
+  }}
+}}
+
+class MemoryR2 {{
+  constructor() {{ this.map = new Map(); this.deleteHook = null; this.putHook = null; }}
+  async head(key) {{
+    const v = this.map.get(key);
+    return v ? {{ key, size: v.bytes.byteLength, httpEtag: v.etag, uploaded: v.uploaded }} : null;
+  }}
+  async get(key) {{
+    const v = this.map.get(key);
+    if (!v) return null;
+    return {{
+      key,
+      size: v.bytes.byteLength,
+      httpEtag: v.etag,
+      uploaded: v.uploaded,
+      body: v.bytes,
+      async text() {{ return new TextDecoder().decode(v.bytes); }},
+    }};
+  }}
+  async put(key, value) {{
+    if (this.putHook) await this.putHook(key, value);
+    const bytes = value instanceof Uint8Array ? value : typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
+    this.map.set(key, {{ bytes, etag: '"e"', uploaded: new Date(Date.now() - 3600_000) }});
+  }}
+  async delete(keys) {{
+    if (this.deleteHook) await this.deleteHook(keys);
+    const list = Array.isArray(keys) ? keys : [keys];
+    for (const k of list) this.map.delete(k);
+  }}
+  async list({{ prefix = "" }} = {{}}) {{
+    const objects = [];
+    for (const [key, v] of this.map.entries()) {{
+      if (key.startsWith(prefix)) objects.push({{ key, size: v.bytes.byteLength, httpEtag: v.etag, uploaded: v.uploaded }});
+    }}
+    return {{ objects, truncated: false }};
+  }}
+}}
+
+const token = "adm_tok_pass5";
+const r2 = new MemoryR2();
+const sqlAdapter = new SqlStorageAdapter();
+let doInst = null;
+const env = {{
+  BOOTSTRAP_ADMIN_TOKEN: token,
+  MEMEX_R2: r2,
+  MEMEX_HUB: {{
+    idFromName: (n) => n,
+    get: () => {{
+      if (!doInst) doInst = new MemexHubDO({{ storage: {{ sql: sqlAdapter }} }}, env);
+      return doInst;
+    }},
+  }},
+}};
+const ctx = {{ waitUntil: () => {{}} }};
+const call = (method, path, body, extraHeaders = {{}}) =>
+  workerMod.fetch(
+    new Request(`http://local${{path}}`, {{
+      method,
+      headers: {{ Authorization: `Bearer ${{token}}`, ...(body !== undefined ? {{ "Content-Type": "application/json" }} : {{}}), ...extraHeaders }},
+      body: body !== undefined ? (typeof body === "string" ? body : JSON.stringify(body)) : undefined,
+    }}),
+    env,
+    ctx,
+  );
+
+// Probe 1 (P0.1 Failure A): Reservation expires mid-push while uploading spill -> GC deletes blob -> push MUST return 409!
+const sha1 = "1".repeat(64);
+await r2.put(`tenants/default/blobs/${{sha1}}.zst`, new Uint8Array([1, 2, 3]));
+r2.putHook = async (key) => {{
+  if (key.includes("/records/")) {{
+    // Simulate reservation expiring while spill uploads, then GC sweeping!
+    sqlAdapter.exec("UPDATE blob_reservations SET expires_ms = 0");
+    const sw = await call("POST", "/v1/prune", {{ op_id: "sw_a", sweep_orphans: true }});
+    assert.equal(sw.status, 200);
+    r2.putHook = null;
+  }}
+}};
+const bigText = "x".repeat(600 * 1024);
+const pushExp = await call("POST", "/v1/cloud/push", {{
+  op_id: "op_exp_1",
+  machine_id: "m_gc_a",
+  label: "m_gc_a",
+  expected_revision: 0,
+  sessions: [{{ source: "claude", session_id: "s1", files: [{{ origin_path: "/a", sha256: sha1, raw_size: 3 }}] }}],
+  session_records: [{{ source: "claude", session_id: "s1", fingerprint: "fp1", records: [{{ text: bigText }}] }}],
+}});
+assert.equal(pushExp.status, 409, "push whose reservation expired & swept mid-spill MUST return 409");
+
+// Probe 2 (P0.1 Failure B): Overlapping orphan sweeps -> Sweep B MUST return 409 while Sweep A holds gc_locks!
+const sha2 = "2".repeat(64);
+await r2.put(`tenants/default/blobs/${{sha2}}.zst`, new Uint8Array([4, 5, 6]));
+let sweepBStatus = 0;
+r2.deleteHook = async () => {{
+  r2.deleteHook = null;
+  const swB = await call("POST", "/v1/prune", {{ op_id: "sw_b", sweep_orphans: true }});
+  sweepBStatus = swB.status;
+}};
+const swA = await call("POST", "/v1/prune", {{ op_id: "sw_a2", sweep_orphans: true }});
+assert.equal(swA.status, 200);
+assert.equal(sweepBStatus, 409, "overlapping sweep B MUST be rejected with 409");
+
+// Probe 3 (P0.2): Publish s1, prune, zero-grace compact away s1, replay original initial push s1 -> MUST return 409!
+const sha3 = "3".repeat(64);
+await r2.put(`tenants/default/blobs/${{sha3}}.zst`, new Uint8Array([7, 8, 9]));
+await r2.put("tenants/default/index/segments/seg1/data.bin", new Uint8Array([1]));
+await r2.put("tenants/default/index/segments/seg1/hotcache.bin", new Uint8Array([2]));
+const initBody = {{
+  op_id: "op_init_s1",
+  machine_id: "m_resurrect",
+  label: "m_resurrect",
+  expected_revision: 0,
+  schema_fingerprint: "sf_v1",
+  sessions: [{{ source: "claude", session_id: "s1", files: [{{ origin_path: "/a", sha256: sha3, raw_size: 3 }}] }}],
+  session_records: [{{ source: "claude", session_id: "s1", fingerprint: "fp1", records: [{{ text: "hello" }}] }}],
+  segment: {{ segment_id: "seg1", segment_meta: {{}}, max_doc: 1, total_bytes: 10, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/segments/seg1/hotcache.bin", hotcache_bytes: 1 }},
+}};
+const p1 = await call("POST", "/v1/cloud/push", initBody);
+assert.equal(p1.status, 200);
+// Competing initial push (expected_revision=0, different op_id) MUST return 409!
+const pCompeting = await call("POST", "/v1/cloud/push", {{ ...initBody, op_id: "op_competing_init" }});
+assert.equal(pCompeting.status, 409, "competing initial push MUST return 409");
+// Prune m_resurrect + zero-grace compact away seg1!
+const pr = await call("POST", "/v1/prune", {{ op_id: "pr_res", machine: "m_resurrect" }});
+assert.equal(pr.status, 200);
+const idxNow = await (await call("GET", "/v1/cloud/index")).json();
+const comp = await call("POST", "/v1/cloud/compact/commit", {{
+  base_generation: idxNow.generation,
+  schema_fingerprint: "sf_v1",
+  peer_ids: ["seg1"],
+  merged_segment: null,
+  gc_grace_ms: 0,
+}});
+assert.equal(comp.status, 200);
+// Replaying an initial push with a new op_id after prune+compact MUST return 409 (NOT resurrect seg1!)
+const pReplay = await call("POST", "/v1/cloud/push", {{ ...initBody, op_id: "op_delayed_replay_s1" }});
+assert.equal(pReplay.status, 409, "delayed initial push after prune+compact MUST return 409");
+const idxAfter = await (await call("GET", "/v1/cloud/index")).json();
+assert.equal(idxAfter.segments.length, 0, "compacted seg1 must NOT reappear in live manifest");
+
+// Probe 4 (4.1): Whitespace op_id on prune MUST return 400!
+const wsPrune = await call("POST", "/v1/prune", {{ op_id: "   ", machine: "m_resurrect" }});
+assert.equal(wsPrune.status, 400, "whitespace op_id on prune MUST return 400");
+
+// Probe 5 (P0.13): Legacy upgraded record_log spill (records_sha256 IS NULL) replaced with [] MUST return 500!
+await r2.put("tenants/default/records/legacy-spill.json", "[]");
+sqlAdapter.exec(
+  "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_json, records_r2_key, records_sha256, records_count, created_ms) VALUES ('m_leg', 'claude', 's_leg', NULL, 0, 0, '[]', 'records/legacy-spill.json', NULL, NULL, 1000)"
+);
+const recResp = await call("GET", "/v1/records?since=0&limit=64");
+assert.equal(recResp.status, 500, "empty legacy record spill [] MUST return 500");
+
+// Probe 6 (P0.13): Legacy unprefixed R2 object read under a NAMED tenant MUST return 200 (not 404)!
+await r2.put(`blobs/${{"9".repeat(64)}}.zst`, new Uint8Array([42]));
+const namedGet = await call("GET", `/v1/blobs/${{"9".repeat(64)}}?tenant=acme`);
+assert.equal(namedGet.status, 200, "legacy unprefixed R2 blob under named tenant must be readable");
+console.log("ALL_PASS5_WORKER_PROBES_OK");
+"#,
+        worker_url = serde_json::to_string(&format!("file://{}", worker_ts.display())).unwrap()
+    );
+    let node_out = Command::new("node")
+        .args(["--input-type=module", "-e", &probe_script])
+        .output()
+        .expect("run node Pass-5 Worker adversarial probes");
+    assert!(
+        node_out.status.success(),
+        "Node Pass-5 Worker adversarial probes failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&node_out.stdout).contains("ALL_PASS5_WORKER_PROBES_OK"),
+        "expected ALL_PASS5_WORKER_PROBES_OK marker"
     );
 }

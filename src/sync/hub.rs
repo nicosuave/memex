@@ -97,18 +97,28 @@ pub struct CloudPushRequest {
     pub vector_shard: Option<VectorShardRef>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Authoritative publisher state returned by `GET /v1/push/state`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PushStateResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_epoch: Option<String>,
     pub exists: bool,
+    /// `true` when this machine previously existed and was pruned (tombstoned); re-creating it
+    /// requires passing the tombstone's `incarnation` and `revision` as preconditions.
+    #[serde(default)]
+    pub deleted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incarnation: Option<String>,
     #[serde(default)]
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_applied: Option<HubPushResponse>,
+    #[serde(default = "default_true")]
+    pub projections_caught_up: bool,
 }
 
 /// Request payload for `POST /v1/cloud/compact/commit`.
@@ -414,7 +424,7 @@ pub fn open_hub_db(paths: &Paths) -> Result<Connection> {
     let db_path = hub_db_path(paths);
     let conn = Connection::open(&db_path).with_context(|| format!("open {}", db_path.display()))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     init_hub_schema(&conn)?;
     Ok(conn)
@@ -434,6 +444,8 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
             ephemeral INTEGER NOT NULL DEFAULT 0,
             incarnation TEXT NOT NULL DEFAULT '',
             revision INTEGER NOT NULL DEFAULT 0,
+            deleted INTEGER NOT NULL DEFAULT 0,
+            deleted_at_ms INTEGER,
             updated_ms INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS sessions (
@@ -451,6 +463,7 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
             raw_bytes INTEGER NOT NULL DEFAULT 0,
             files_json TEXT NOT NULL,
             record_fingerprint TEXT,
+            indexed_paths_json TEXT NOT NULL DEFAULT '[]',
             PRIMARY KEY (machine_id, source, session_id)
         );
         CREATE INDEX IF NOT EXISTS idx_sessions_last_at ON sessions(last_at DESC);
@@ -463,25 +476,28 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
             cwd TEXT,
             incremental INTEGER NOT NULL DEFAULT 0,
             deleted INTEGER NOT NULL DEFAULT 0,
+            previous_paths_json TEXT NOT NULL DEFAULT '[]',
             records_zst BLOB NOT NULL,
             created_ms INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_record_log_machine ON record_log(machine_id);
         CREATE TABLE IF NOT EXISTS session_projects (
+            machine_id TEXT NOT NULL DEFAULT '',
             source TEXT NOT NULL,
             session_id TEXT NOT NULL,
             project TEXT NOT NULL,
             updated_at INTEGER NOT NULL,
             deleted INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (source, session_id)
+            PRIMARY KEY (machine_id, source, session_id)
         );
         CREATE TABLE IF NOT EXISTS session_tags (
+            machine_id TEXT NOT NULL DEFAULT '',
             source TEXT NOT NULL,
             session_id TEXT NOT NULL,
             tag TEXT NOT NULL,
             created_at INTEGER NOT NULL,
             deleted INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (source, session_id, tag)
+            PRIMARY KEY (machine_id, source, session_id, tag)
         );
         CREATE TABLE IF NOT EXISTS usage_rollups (
             machine_id TEXT NOT NULL,
@@ -511,6 +527,7 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
         );
         CREATE TABLE IF NOT EXISTS applied_ops (
             op_id TEXT PRIMARY KEY,
+            op_kind TEXT NOT NULL DEFAULT 'push',
             machine_id TEXT,
             response_json TEXT NOT NULL,
             created_ms INTEGER NOT NULL
@@ -537,9 +554,26 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
         "ALTER TABLE machines ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    let _ = conn.execute(
+        "ALTER TABLE machines ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute("ALTER TABLE machines ADD COLUMN deleted_at_ms INTEGER", []);
+    let _ = conn.execute(
+        "ALTER TABLE sessions ADD COLUMN indexed_paths_json TEXT NOT NULL DEFAULT '[]'",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE applied_ops ADD COLUMN op_kind TEXT NOT NULL DEFAULT 'push'",
+        [],
+    );
     let _ = conn.execute("ALTER TABLE applied_ops ADD COLUMN machine_id TEXT", []);
     let _ = conn.execute(
         "ALTER TABLE record_log ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE record_log ADD COLUMN previous_paths_json TEXT NOT NULL DEFAULT '[]'",
         [],
     );
     let _ = conn.execute(
@@ -550,6 +584,51 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
         "ALTER TABLE session_tags ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    // Migrate legacy session_projects / session_tags without `machine_id` PK column.
+    let has_sp_machine: bool = conn
+        .prepare("PRAGMA table_info(session_projects)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|c| c == "machine_id");
+    if !has_sp_machine {
+        conn.execute_batch(
+            "CREATE TABLE session_projects_v2 (
+                machine_id TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                project TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (machine_id, source, session_id)
+            );
+            INSERT INTO session_projects_v2(machine_id, source, session_id, project, updated_at, deleted)
+            SELECT '', source, session_id, project, updated_at, deleted FROM session_projects;
+            DROP TABLE session_projects;
+            ALTER TABLE session_projects_v2 RENAME TO session_projects;",
+        )?;
+    }
+    let has_st_machine: bool = conn
+        .prepare("PRAGMA table_info(session_tags)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|c| c == "machine_id");
+    if !has_st_machine {
+        conn.execute_batch(
+            "CREATE TABLE session_tags_v2 (
+                machine_id TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                tag TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (machine_id, source, session_id, tag)
+            );
+            INSERT INTO session_tags_v2(machine_id, source, session_id, tag, created_at, deleted)
+            SELECT '', source, session_id, tag, created_at, deleted FROM session_tags;
+            DROP TABLE session_tags;
+            ALTER TABLE session_tags_v2 RENAME TO session_tags;",
+        )?;
+    }
     // Backfill incarnations on legacy machines rows.
     let legacy_ids: Vec<String> = {
         let mut stmt = conn.prepare("SELECT machine_id FROM machines WHERE incarnation = ''")?;
@@ -584,8 +663,9 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
 pub struct Hub {
     inner: Arc<HubInner>,
     /// Held outside `HubInner` so dropping all `Hub` handles closes the channel and exits
-    /// the background writer thread cleanly without an `Arc` reference cycle.
-    push_tx: std::sync::mpsc::SyncSender<PushJob>,
+    /// the background writer thread cleanly without an `Arc` reference cycle. `None` when
+    /// opened in catalog-only mode (`Hub::open_catalog_only`) for token CLI commands.
+    push_tx: Option<std::sync::mpsc::SyncSender<PushJob>>,
 }
 
 struct PushJob {
@@ -602,6 +682,10 @@ struct HubInner {
     write_lock: Mutex<()>,
     auth_enabled: bool,
     mirror: Option<RemoteStore>,
+    /// Exclusive cross-process writer lock (`<hub_dir>/serve.lock`), acquired BEFORE opening
+    /// mutable projections or replaying `record_log`, and held until BOTH the HTTP server and
+    /// background commit worker thread have exited and dropped their last `Arc<HubInner>`.
+    _serve_lock: Option<fs::File>,
 }
 
 /// Deterministic non-zero `doc_id` derived from `(record_log.seq, record_idx)` so replaying
@@ -670,11 +754,16 @@ impl HubInner {
     }
 
     /// Replay any committed `record_log` entries not yet reflected in Tantivy and/or Analytics.
-    /// SQLite `record_log` is the single authoritative commit journal; Tantivy and Analytics
-    /// maintain independent durable checkpoints (`tantivy_applied_seq`, `analytics_applied_seq`)
-    /// so crashes at ANY boundary recover cleanly on startup or retry!
+    /// SQLite `record_log` is the single authoritative commit journal:
+    /// - Analytics stores its own `hub_analytics_applied_seq` INSIDE `analytics.sqlite`'s `meta`
+    ///   table committed atomically in the exact same SQLite transaction as all deletes & upserts
+    ///   (giving strict exactly-once `message_count` semantics across arbitrary crashes!).
+    /// - Tantivy validates that its index was not externally wiped before trusting
+    ///   `tantivy_applied_seq`, and rebuilds from `record_log` if wiped.
+    ///
     /// Caller MUST hold `self.write_lock`.
     fn catch_up_projections_locked(&self) -> Result<bool, ApiError> {
+        let analytics_db = analytics_path(&self.hub_paths.state);
         let mut tantivy_seq: i64 = {
             let conn = self.db.lock().expect("hub db");
             conn.query_row(
@@ -687,18 +776,52 @@ impl HubInner {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
         };
-        let mut analytics_seq: i64 = {
-            let conn = self.db.lock().expect("hub db");
-            conn.query_row(
-                "SELECT value FROM hub_meta WHERE key = 'analytics_applied_seq'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|e| ApiError::internal(e.into()))?
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-        };
+        // Read analytics progress directly from `analytics.sqlite` (the same DB whose transaction
+        // commits session rows!) so a crash after analytics commit NEVER double-counts!
+        let mut analytics_seq: i64 =
+            AnalyticsStore::meta_i64(&analytics_db, "hub_analytics_applied_seq").unwrap_or(0);
+
+        // If Tantivy index was wiped/recreated externally while `tantivy_applied_seq > 0` and the
+        // journal still has live sessions, reset `tantivy_seq = 0` to rebuild from `record_log`!
+        if tantivy_seq > 0 {
+            let has_live_sessions: bool = {
+                let conn = self.db.lock().expect("hub db");
+                conn.query_row(
+                    "SELECT 1 FROM sessions s JOIN machines m ON m.machine_id = s.machine_id
+                     WHERE m.deleted = 0 AND s.record_fingerprint IS NOT NULL LIMIT 1",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|e| ApiError::internal(e.into()))?
+                .is_some()
+            };
+            if has_live_sessions {
+                let empty_index = !SearchIndex::exists(&self.index_dir)
+                    || SearchIndex::open_existing(&self.index_dir)
+                        .and_then(|idx| idx.doc_count())
+                        .unwrap_or(0)
+                        == 0;
+                if empty_index {
+                    tantivy_seq = 0;
+                    let conn = self.db.lock().expect("hub db");
+                    conn.execute(
+                        "INSERT INTO hub_meta(key, value) VALUES ('tantivy_applied_seq', '0')
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        [],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                }
+            }
+        }
+
+        // Ensure even a fresh empty or raw-only Hub has an initialized complete analytics catalog.
+        if !AnalyticsStore::is_complete(&analytics_db) {
+            let mut analytics = AnalyticsWriter::open(&analytics_db).map_err(ApiError::internal)?;
+            analytics.set_meta("hub_analytics_applied_seq", analytics_seq.to_string());
+            analytics.mark_complete_on_flush();
+            analytics.flush().map_err(ApiError::internal)?;
+        }
 
         let mut published_any_tantivy = false;
         loop {
@@ -711,13 +834,14 @@ impl HubInner {
                 cwd: Option<String>,
                 incremental: bool,
                 deleted: bool,
+                previous_paths_json: String,
                 records_zst: Vec<u8>,
             }
             let batch: Vec<LogRow> = {
                 let conn = self.db.lock().expect("hub db");
                 let mut stmt = conn
                     .prepare(
-                        "SELECT seq, machine_id, source, session_id, cwd, incremental, deleted, records_zst
+                        "SELECT seq, machine_id, source, session_id, cwd, incremental, deleted, previous_paths_json, records_zst
                          FROM record_log WHERE seq > ?1 ORDER BY seq ASC LIMIT 128",
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
@@ -731,7 +855,8 @@ impl HubInner {
                             cwd: row.get(4)?,
                             incremental: row.get::<_, i64>(5)? != 0,
                             deleted: row.get::<_, i64>(6)? != 0,
-                            records_zst: row.get(7)?,
+                            previous_paths_json: row.get(7)?,
+                            records_zst: row.get(8)?,
                         })
                     })
                     .map_err(|e| ApiError::internal(e.into()))?;
@@ -761,7 +886,9 @@ impl HubInner {
                 let index = SearchIndex::open_or_create_for_continuous_ingest(&self.index_dir)
                     .map_err(ApiError::internal)?;
                 let mut writer = index.writer().map_err(ApiError::internal)?;
-                let mut replaced_scopes: HashSet<(String, String, String)> = HashSet::new();
+                // Keyed by `(machine_id, source, session_id, hub_path)` so a full replacement at
+                // path X never masks an unrelated path Y's replay guard!
+                let mut replaced_scopes: HashSet<(String, String, String, String)> = HashSet::new();
 
                 for row in &batch {
                     if row.seq <= tantivy_seq {
@@ -781,6 +908,7 @@ impl HubInner {
                         for sp in paths_to_del {
                             index.delete_by_source_path(&mut writer, &sp);
                         }
+                        replaced_scopes.retain(|(m, _, _, _)| m != &row.machine_id);
                         continue;
                     }
                     if max_delete_by_machine
@@ -793,17 +921,19 @@ impl HubInner {
                         .map_err(|e| ApiError::internal(e.into()))?;
                     let records: Vec<Record> =
                         serde_json::from_slice(&json).map_err(|e| ApiError::internal(e.into()))?;
-                    let scope_key = (
-                        row.machine_id.clone(),
-                        row.source.clone(),
-                        row.session_id.clone(),
-                    );
                     if !row.incremental {
-                        let existing_paths: HashSet<String> = records
+                        let mut paths_to_clear: HashSet<String> = records
                             .iter()
                             .map(|r| encode_hub_path(&row.machine_id, &r.source_path))
                             .collect();
-                        for path in &existing_paths {
+                        if let Ok(prev) =
+                            serde_json::from_str::<Vec<String>>(&row.previous_paths_json)
+                        {
+                            for p in prev {
+                                paths_to_clear.insert(p);
+                            }
+                        }
+                        for path in &paths_to_clear {
                             let scope = crate::state::SessionScope {
                                 session_id: row.session_id.clone(),
                                 source_path: path.clone(),
@@ -811,12 +941,23 @@ impl HubInner {
                             index
                                 .delete_by_source_scope(&mut writer, &scope)
                                 .map_err(ApiError::internal)?;
+                            replaced_scopes.insert((
+                                row.machine_id.clone(),
+                                row.source.clone(),
+                                row.session_id.clone(),
+                                path.clone(),
+                            ));
                         }
-                        replaced_scopes.insert(scope_key.clone());
                     }
-                    let was_replaced_here = replaced_scopes.contains(&scope_key);
                     for (rec_idx, mut rec) in records.into_iter().enumerate() {
                         let doc_id = hub_record_doc_id(row.seq, rec_idx);
+                        let hub_path = encode_hub_path(&row.machine_id, &rec.source_path);
+                        let was_replaced_here = replaced_scopes.contains(&(
+                            row.machine_id.clone(),
+                            row.source.clone(),
+                            row.session_id.clone(),
+                            hub_path.clone(),
+                        ));
                         if row.incremental
                             && !was_replaced_here
                             && index
@@ -827,7 +968,7 @@ impl HubInner {
                             continue;
                         }
                         rec.doc_id = doc_id;
-                        rec.source_path = encode_hub_path(&row.machine_id, &rec.source_path);
+                        rec.source_path = hub_path;
                         index
                             .add_record_owned(&mut writer, rec)
                             .map_err(ApiError::internal)?;
@@ -847,10 +988,11 @@ impl HubInner {
                 tantivy_seq = batch_max_seq;
             }
 
-            // 2. Catch up Analytics projection independently.
+            // 2. Catch up Analytics projection independently in ONE atomic SQLite transaction
+            //    (staged deletes + session upserts + `hub_analytics_applied_seq` + `analytics_complete`)!
             if batch_max_seq > analytics_seq {
-                let mut analytics = AnalyticsWriter::open(analytics_path(&self.hub_paths.state))
-                    .map_err(ApiError::internal)?;
+                let mut analytics =
+                    AnalyticsWriter::open(&analytics_db).map_err(ApiError::internal)?;
                 for row in &batch {
                     if row.seq <= analytics_seq {
                         continue;
@@ -875,11 +1017,19 @@ impl HubInner {
                         .map_err(|e| ApiError::internal(e.into()))?;
                     let records: Vec<Record> =
                         serde_json::from_slice(&json).map_err(|e| ApiError::internal(e.into()))?;
-                    let existing_paths: HashSet<String> = records
+                    let mut paths_for_row: HashSet<String> = records
                         .iter()
                         .map(|r| encode_hub_path(&row.machine_id, &r.source_path))
                         .collect();
-                    for path in &existing_paths {
+                    if !row.incremental
+                        && let Ok(prev) =
+                            serde_json::from_str::<Vec<String>>(&row.previous_paths_json)
+                    {
+                        for p in prev {
+                            paths_for_row.insert(p);
+                        }
+                    }
+                    for path in &paths_for_row {
                         if !row.incremental {
                             let scope = crate::state::SessionScope {
                                 session_id: row.session_id.clone(),
@@ -899,10 +1049,9 @@ impl HubInner {
                         analytics.record(&rec).map_err(ApiError::internal)?;
                     }
                 }
+                analytics.set_meta("hub_analytics_applied_seq", batch_max_seq.to_string());
+                analytics.mark_complete_on_flush();
                 analytics.flush().map_err(ApiError::internal)?;
-                let store = AnalyticsStore::open(analytics_path(&self.hub_paths.state))
-                    .map_err(ApiError::internal)?;
-                store.mark_complete().map_err(ApiError::internal)?;
 
                 let conn = self.db.lock().expect("hub db");
                 conn.execute(
@@ -926,6 +1075,7 @@ impl HubInner {
             session_id: String,
             cwd: Option<String>,
             incremental: bool,
+            previous_paths_json: String,
             records_zst: Vec<u8>,
         }
 
@@ -934,6 +1084,7 @@ impl HubInner {
             raw_bytes: u64,
             files_json: String,
             new_fp: Option<String>,
+            indexed_paths_json: String,
         }
 
         struct PreparedPush {
@@ -959,8 +1110,13 @@ impl HubInner {
         let mut prepared: Vec<PreparedPush> = Vec::with_capacity(batch.len());
         let mut batch_op_ids: HashMap<String, usize> = HashMap::new();
         let mut superseded_shas: HashSet<String> = HashSet::new();
-        // Track updated incarnations/revisions within this coalesced batch for same machine_id.
-        let mut pending_machine_state: HashMap<String, (String, u64)> = HashMap::new();
+        // Track updated incarnations/revisions/deleted flag within this coalesced batch.
+        let mut pending_machine_state: HashMap<String, (String, u64, bool)> = HashMap::new();
+        type BatchSessionKey = (String, String, String);
+        type BatchSessionState = (Option<String>, Vec<String>);
+        // Track updated per-session fingerprints & indexed paths within this coalesced batch so
+        // two pushes for the same machine never read stale pre-batch session snapshots!
+        let mut pending_session_state: HashMap<BatchSessionKey, BatchSessionState> = HashMap::new();
 
         for job in batch {
             let HubPushRequest {
@@ -977,11 +1133,17 @@ impl HubInner {
                 vector_shard,
             } = job.req;
 
-            let normalized_op_id = op_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+            // Reject explicitly provided blank/whitespace `op_id` (400 Bad Request).
+            let normalized_op_id = match op_id {
+                Some(ref raw) if raw.trim().is_empty() => {
+                    let _ = job.reply.send(Err(ApiError::bad_request(anyhow!(
+                        "op_id cannot be blank or whitespace"
+                    ))));
+                    continue;
+                }
+                Some(raw) => Some(raw.trim().to_string()),
+                None => None,
+            };
             if let Some(ref oid) = normalized_op_id {
                 if let Some(&existing_idx) = batch_op_ids.get(oid) {
                     prepared[existing_idx].replies.push(job.reply);
@@ -990,7 +1152,7 @@ impl HubInner {
                 let cached: Option<String> = {
                     let conn = self.db.lock().expect("hub db");
                     conn.query_row(
-                        "SELECT response_json FROM applied_ops WHERE op_id = ?1",
+                        "SELECT response_json FROM applied_ops WHERE op_id = ?1 AND op_kind = 'push'",
                         params![oid],
                         |row| row.get(0),
                     )
@@ -1034,26 +1196,29 @@ impl HubInner {
                 continue;
             }
 
-            // 2. Validate publisher incarnation/revision and prepare session writes + record_log.
-            let plan_res: Result<PreparedPush, ApiError> = (|| {
+            // 2. Validate publisher incarnation/revision (including conditional initial create and
+            //    pruned-machine tombstone transitions!) and prepare session writes + record_log.
+            type SessionFpUpdate = (BatchSessionKey, Option<String>, Vec<String>);
+            let plan_res: Result<(PreparedPush, Vec<SessionFpUpdate>), ApiError> = (|| {
                 let conn = self.db.lock().expect("hub db");
 
-                let current_machine: Option<(String, u64)> =
+                let current_machine: Option<(String, u64, bool)> =
                     if let Some(m) = pending_machine_state.get(&machine_id) {
                         Some(m.clone())
                     } else {
                         conn.query_row(
-                            "SELECT incarnation, revision FROM machines WHERE machine_id = ?1",
-                            params![machine_id],
-                            |row| {
-                                Ok((
-                                    row.get::<_, String>(0)?,
-                                    row.get::<_, i64>(1)?.max(0) as u64,
-                                ))
-                            },
-                        )
-                        .optional()
-                        .map_err(|e| ApiError::internal(e.into()))?
+                        "SELECT incarnation, revision, deleted FROM machines WHERE machine_id = ?1",
+                        params![machine_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, i64>(1)?.max(0) as u64,
+                                row.get::<_, i64>(2)? != 0,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(|e| ApiError::internal(e.into()))?
                     };
 
                 let exp_inc = expected_incarnation
@@ -1064,17 +1229,53 @@ impl HubInner {
                     None => {
                         if let Some(ei) = exp_inc {
                             return Err(ApiError::conflict(format!(
-                                "machine {machine_id} no longer exists (expected incarnation {ei}); re-sync full baseline"
+                                "machine {machine_id} does not exist (expected incarnation {ei}); reconcile push state"
+                            )));
+                        }
+                        if let Some(er) = expected_revision
+                            && er != 0
+                        {
+                            return Err(ApiError::conflict(format!(
+                                "machine {machine_id} does not exist (expected revision {er}, remote 0)"
                             )));
                         }
                         if session_records.iter().any(|b| b.incremental) {
                             return Err(ApiError::conflict(format!(
-                                "cannot accept incremental session_records for unknown/pruned machine {machine_id}; send full baseline"
+                                "cannot accept incremental session_records for unknown machine {machine_id}; send full baseline"
                             )));
                         }
                         (format!("inc_{}", uuid::Uuid::new_v4().simple()), 1u64)
                     }
-                    Some((cur_inc, cur_rev)) => {
+                    Some((cur_inc, cur_rev, true)) => {
+                        // Pruned machine tombstone: MUST explicitly reference the tombstone's
+                        // incarnation & revision AND send a full baseline (never resurrect via
+                        // a delayed initial create or stale incarnation!).
+                        if exp_inc != Some(cur_inc.as_str()) || expected_revision != Some(cur_rev) {
+                            return Err(ApiError::conflict(format!(
+                                "machine {machine_id} was pruned at incarnation {cur_inc} revision {cur_rev}; reconcile push state and send full baseline"
+                            )));
+                        }
+                        if session_records.iter().any(|b| b.incremental) {
+                            return Err(ApiError::conflict(format!(
+                                "cannot accept incremental session_records while recreating pruned machine {machine_id}; send full baseline"
+                            )));
+                        }
+                        (
+                            format!("inc_{}", uuid::Uuid::new_v4().simple()),
+                            cur_rev.saturating_add(1),
+                        )
+                    }
+                    Some((cur_inc, cur_rev, false)) => {
+                        if expected_revision == Some(0) {
+                            return Err(ApiError::conflict(format!(
+                                "machine {machine_id} already exists at revision {cur_rev} (conditional create expected revision 0)"
+                            )));
+                        }
+                        if exp_inc.is_none() && expected_revision.is_none() {
+                            return Err(ApiError::conflict(format!(
+                                "machine {machine_id} already exists at incarnation {cur_inc} revision {cur_rev}; explicit predecessor precondition required"
+                            )));
+                        }
                         if let Some(ei) = exp_inc
                             && cur_inc != ei
                         {
@@ -1108,9 +1309,11 @@ impl HubInner {
                 let mut log_entries = Vec::new();
                 let mut indexed_records = 0usize;
                 let mut indexed_sessions = 0usize;
+                let mut updated_session_fps = Vec::new();
 
                 struct ExistingSessionRow {
                     record_fingerprint: Option<String>,
+                    indexed_paths: Vec<String>,
                     files_json: String,
                     last_at: i64,
                     message_count: i64,
@@ -1118,33 +1321,65 @@ impl HubInner {
                     project: Option<String>,
                 }
                 for session in &sessions {
-                    let existing_row: Option<ExistingSessionRow> = conn
+                    let mut existing_row: Option<ExistingSessionRow> = conn
                         .query_row(
-                            "SELECT record_fingerprint, files_json, last_at, message_count, title, project FROM sessions
+                            "SELECT record_fingerprint, indexed_paths_json, files_json, last_at, message_count, title, project FROM sessions
                              WHERE machine_id = ?1 AND source = ?2 AND session_id = ?3",
                             params![machine_id, session.source, session.session_id],
                             |row| {
+                                let paths_json: String = row.get(1)?;
                                 Ok(ExistingSessionRow {
                                     record_fingerprint: row.get(0)?,
-                                    files_json: row.get(1)?,
-                                    last_at: row.get(2)?,
-                                    message_count: row.get(3)?,
-                                    title: row.get(4)?,
-                                    project: row.get(5)?,
+                                    indexed_paths: serde_json::from_str(&paths_json)
+                                        .unwrap_or_default(),
+                                    files_json: row.get(2)?,
+                                    last_at: row.get(3)?,
+                                    message_count: row.get(4)?,
+                                    title: row.get(5)?,
+                                    project: row.get(6)?,
                                 })
                             },
                         )
                         .optional()
                         .map_err(|e| ApiError::internal(e.into()))?;
 
+                    let batch_sess_key = (
+                        machine_id.clone(),
+                        session.source.clone(),
+                        session.session_id.clone(),
+                    );
+                    if let Some((batch_fp, batch_paths)) =
+                        pending_session_state.get(&batch_sess_key)
+                    {
+                        if let Some(ref mut row) = existing_row {
+                            row.record_fingerprint = batch_fp.clone();
+                            row.indexed_paths = batch_paths.clone();
+                        } else {
+                            existing_row = Some(ExistingSessionRow {
+                                record_fingerprint: batch_fp.clone(),
+                                indexed_paths: batch_paths.clone(),
+                                files_json: String::new(),
+                                last_at: 0,
+                                message_count: 0,
+                                title: None,
+                                project: None,
+                            });
+                        }
+                    }
+
                     let existing_fp = existing_row
                         .as_ref()
                         .and_then(|r| r.record_fingerprint.clone());
+                    let existing_paths = existing_row
+                        .as_ref()
+                        .map(|r| r.indexed_paths.clone())
+                        .unwrap_or_default();
                     let raw_bytes: u64 = session.files.iter().map(|f| f.raw_size).sum();
                     let files_json = serde_json::to_string(&session.files)
                         .map_err(|e| ApiError::internal(e.into()))?;
 
                     if let Some(old) = &existing_row
+                        && !old.files_json.is_empty()
                         && old.files_json != files_json
                         && let Ok(old_files) =
                             serde_json::from_str::<Vec<ArchivedFile>>(&old.files_json)
@@ -1164,10 +1399,12 @@ impl HubInner {
                     }
 
                     let key = (session.source.clone(), session.session_id.clone());
-                    let new_fp = if let Some(rec_batch) = records_by_session.remove(&key) {
+                    let (new_fp, new_indexed_paths) = if let Some(rec_batch) =
+                        records_by_session.remove(&key)
+                    {
                         if existing_fp.as_deref() == Some(rec_batch.fingerprint.as_str()) {
                             unchanged += 1;
-                            existing_fp
+                            (existing_fp, existing_paths)
                         } else {
                             let fp = rec_batch.fingerprint.clone();
                             let incremental = rec_batch.incremental && existing_fp.is_some();
@@ -1179,31 +1416,59 @@ impl HubInner {
                                     deduped.push(rec);
                                 }
                             }
-                            if !deduped.is_empty() {
+                            let mut next_paths: HashSet<String> = if incremental {
+                                existing_paths.iter().cloned().collect()
+                            } else {
+                                HashSet::new()
+                            };
+                            for rec in &deduped {
+                                next_paths.insert(encode_hub_path(&machine_id, &rec.source_path));
+                            }
+                            let mut next_paths_vec: Vec<String> = next_paths.into_iter().collect();
+                            next_paths_vec.sort();
+                            let should_log =
+                                !deduped.is_empty() || (!incremental && !existing_paths.is_empty());
+                            if should_log {
                                 indexed_records += deduped.len();
                                 indexed_sessions += 1;
                                 let raw_json = serde_json::to_vec(&deduped)
                                     .map_err(|e| ApiError::internal(e.into()))?;
                                 let zst = zstd::encode_all(raw_json.as_slice(), 3)
                                     .map_err(|e| ApiError::internal(e.into()))?;
+                                let previous_paths_json = if !incremental {
+                                    serde_json::to_string(&existing_paths)
+                                        .unwrap_or_else(|_| "[]".to_string())
+                                } else {
+                                    "[]".to_string()
+                                };
                                 log_entries.push(PendingLogEntry {
                                     machine_id: machine_id.clone(),
                                     source: session.source.clone(),
                                     session_id: session.session_id.clone(),
                                     cwd: rec_batch.cwd.or_else(|| session.cwd.clone()),
                                     incremental,
+                                    previous_paths_json,
                                     records_zst: zst,
                                 });
                             }
-                            Some(fp)
+                            (Some(fp), next_paths_vec)
                         }
                     } else {
                         unchanged += 1;
-                        existing_fp
+                        (existing_fp, existing_paths)
                     };
+
+                    updated_session_fps.push((
+                        batch_sess_key,
+                        new_fp.clone(),
+                        new_indexed_paths.clone(),
+                    ));
+                    let indexed_paths_json = serde_json::to_string(&new_indexed_paths)
+                        .unwrap_or_else(|_| "[]".to_string());
 
                     if let Some(old) = &existing_row
                         && old.record_fingerprint == new_fp
+                        && old.indexed_paths == new_indexed_paths
                         && old.files_json == files_json
                         && old.last_at == session.last_at as i64
                         && old.message_count == session.message_count as i64
@@ -1218,36 +1483,43 @@ impl HubInner {
                         raw_bytes,
                         files_json,
                         new_fp,
+                        indexed_paths_json,
                     });
                 }
 
-                Ok(PreparedPush {
-                    op_id: normalized_op_id.clone(),
-                    machine_id: machine_id.clone(),
-                    label,
-                    group,
-                    ephemeral,
-                    incarnation: next_incarnation,
-                    revision: next_revision,
-                    sessions,
-                    session_writes,
-                    metadata,
-                    vector_shard,
-                    log_entries,
-                    indexed_records,
-                    indexed_sessions,
-                    unchanged,
-                    replies: Vec::new(),
-                })
+                Ok((
+                    PreparedPush {
+                        op_id: normalized_op_id.clone(),
+                        machine_id: machine_id.clone(),
+                        label,
+                        group,
+                        ephemeral,
+                        incarnation: next_incarnation,
+                        revision: next_revision,
+                        sessions,
+                        session_writes,
+                        metadata,
+                        vector_shard,
+                        log_entries,
+                        indexed_records,
+                        indexed_sessions,
+                        unchanged,
+                        replies: Vec::new(),
+                    },
+                    updated_session_fps,
+                ))
             })();
 
             match plan_res {
-                Ok(mut prep) => {
+                Ok((mut prep, updated_fps)) => {
                     prep.replies.push(job.reply);
                     pending_machine_state.insert(
                         prep.machine_id.clone(),
-                        (prep.incarnation.clone(), prep.revision),
+                        (prep.incarnation.clone(), prep.revision, false),
                     );
+                    for (sk, fp, paths) in updated_fps {
+                        pending_session_state.insert(sk, (fp, paths));
+                    }
                     if let Some(ref oid) = prep.op_id {
                         batch_op_ids.insert(oid.clone(), prepared.len());
                     }
@@ -1271,14 +1543,16 @@ impl HubInner {
                 .map_err(|e| ApiError::internal(e.into()))?;
             for item in &prepared {
                 tx.execute(
-                    "INSERT INTO machines (machine_id, label, group_name, ephemeral, incarnation, revision, updated_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    "INSERT INTO machines (machine_id, label, group_name, ephemeral, incarnation, revision, deleted, deleted_at_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL, ?7)
                      ON CONFLICT(machine_id) DO UPDATE SET
                        label = excluded.label,
                        group_name = excluded.group_name,
                        ephemeral = excluded.ephemeral,
                        incarnation = excluded.incarnation,
                        revision = excluded.revision,
+                       deleted = 0,
+                       deleted_at_ms = NULL,
                        updated_ms = excluded.updated_ms",
                     params![
                         item.machine_id,
@@ -1297,8 +1571,8 @@ impl HubInner {
                         "INSERT INTO sessions (
                             machine_id, source, session_id, title, project, cwd,
                             conversation_kind, parent_session_id, started_at, last_at,
-                            message_count, raw_bytes, files_json, record_fingerprint
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                            message_count, raw_bytes, files_json, record_fingerprint, indexed_paths_json
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                          ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
                             title = excluded.title,
                             project = excluded.project,
@@ -1310,7 +1584,8 @@ impl HubInner {
                             message_count = excluded.message_count,
                             raw_bytes = excluded.raw_bytes,
                             files_json = excluded.files_json,
-                            record_fingerprint = excluded.record_fingerprint",
+                            record_fingerprint = excluded.record_fingerprint,
+                            indexed_paths_json = excluded.indexed_paths_json",
                         params![
                             item.machine_id,
                             sw.session.source,
@@ -1326,6 +1601,7 @@ impl HubInner {
                             sw.raw_bytes as i64,
                             sw.files_json,
                             sw.new_fp,
+                            sw.indexed_paths_json,
                         ],
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
@@ -1333,10 +1609,15 @@ impl HubInner {
 
                 if let Some(meta) = &item.metadata {
                     for p in &meta.session_meta.projects {
+                        let m_owner = if p.machine_id.trim().is_empty() {
+                            item.machine_id.as_str()
+                        } else {
+                            p.machine_id.trim()
+                        };
                         tx.execute(
-                            "INSERT INTO session_projects(source, session_id, project, updated_at, deleted)
-                             VALUES(?1, ?2, ?3, ?4, ?5)
-                             ON CONFLICT(source, session_id) DO UPDATE SET
+                            "INSERT INTO session_projects(machine_id, source, session_id, project, updated_at, deleted)
+                             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                             ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
                                 project = excluded.project,
                                 updated_at = excluded.updated_at,
                                 deleted = excluded.deleted
@@ -1346,6 +1627,7 @@ impl HubInner {
                                          OR (excluded.deleted = session_projects.deleted
                                              AND excluded.project > session_projects.project)))",
                             params![
+                                m_owner,
                                 p.source,
                                 p.session_id,
                                 p.project,
@@ -1356,16 +1638,22 @@ impl HubInner {
                         .map_err(|e| ApiError::internal(e.into()))?;
                     }
                     for t in &meta.session_meta.tags {
+                        let m_owner = if t.machine_id.trim().is_empty() {
+                            item.machine_id.as_str()
+                        } else {
+                            t.machine_id.trim()
+                        };
                         tx.execute(
-                            "INSERT INTO session_tags(source, session_id, tag, created_at, deleted)
-                             VALUES(?1, ?2, ?3, ?4, ?5)
-                             ON CONFLICT(source, session_id, tag) DO UPDATE SET
+                            "INSERT INTO session_tags(machine_id, source, session_id, tag, created_at, deleted)
+                             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                             ON CONFLICT(machine_id, source, session_id, tag) DO UPDATE SET
                                 created_at = excluded.created_at,
                                 deleted = excluded.deleted
                              WHERE excluded.created_at > session_tags.created_at
                                 OR (excluded.created_at = session_tags.created_at
                                     AND excluded.deleted > session_tags.deleted)",
                             params![
+                                m_owner,
                                 t.source,
                                 t.session_id,
                                 t.tag,
@@ -1463,14 +1751,15 @@ impl HubInner {
 
                 for entry in &item.log_entries {
                     tx.execute(
-                        "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_zst, created_ms)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
+                        "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, previous_paths_json, records_zst, created_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
                         params![
                             entry.machine_id,
                             entry.source,
                             entry.session_id,
                             entry.cwd,
                             i64::from(entry.incremental),
+                            entry.previous_paths_json,
                             entry.records_zst,
                             now
                         ],
@@ -1491,8 +1780,8 @@ impl HubInner {
                     let resp_json = serde_json::to_string(&resp_obj)
                         .map_err(|e| ApiError::internal(e.into()))?;
                     tx.execute(
-                        "INSERT OR REPLACE INTO applied_ops(op_id, machine_id, response_json, created_ms)
-                         VALUES(?1, ?2, ?3, ?4)",
+                        "INSERT OR REPLACE INTO applied_ops(op_id, op_kind, machine_id, response_json, created_ms)
+                         VALUES(?1, 'push', ?2, ?3, ?4)",
                         params![oid, item.machine_id, resp_json, now],
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
@@ -1605,10 +1894,56 @@ impl HubInner {
 }
 
 impl Hub {
+    /// Open ONLY the SQLite token/catalog store without acquiring `serve.lock`, opening Tantivy
+    /// or Analytics projections, replaying `record_log`, or spawning the commit worker. Used by
+    /// `memex sync token create|list|revoke` so token management never races a live serving hub!
+    pub fn open_catalog_only(paths: &Paths, auth_enabled: bool) -> Result<Self> {
+        let dir = hub_dir(paths);
+        let hub_paths = Paths::new(Some(dir.clone()))?;
+        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        let blobs_dir = dir.join("blobs");
+        let vectors_dir = dir.join("vectors");
+        let conn = open_hub_db(paths)?;
+        let inner = Arc::new(HubInner {
+            index_dir: hub_paths.index.clone(),
+            hub_paths,
+            blobs_dir,
+            vectors_dir,
+            db: Mutex::new(conn),
+            write_lock: Mutex::new(()),
+            auth_enabled,
+            mirror: None,
+            _serve_lock: None,
+        });
+        Ok(Self {
+            inner,
+            push_tx: None,
+        })
+    }
+
+    /// Open a full serving Hub: acquires the exclusive cross-process `<hub_dir>/serve.lock`
+    /// FIRST before touching mutable projections, replaying `record_log`, or spawning the commit
+    /// worker. The lock stays held on `HubInner` until BOTH the HTTP server and commit worker
+    /// have completely exited.
     pub fn open(paths: &Paths, auth_enabled: bool, mirror: Option<RemoteStore>) -> Result<Self> {
         let dir = hub_dir(paths);
         let hub_paths = Paths::new(Some(dir.clone()))?;
         hub_paths.ensure_dirs()?;
+        let lock_path = hub_paths.root.join("serve.lock");
+        let serve_lock = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("open {}", lock_path.display()))?;
+        serve_lock.try_lock().with_context(|| {
+            format!(
+                "another `memex sync serve` instance is already holding {}",
+                lock_path.display()
+            )
+        })?;
+
         let blobs_dir = dir.join("blobs");
         fs::create_dir_all(&blobs_dir)?;
         let vectors_dir = dir.join("vectors");
@@ -1625,10 +1960,11 @@ impl Hub {
             write_lock: Mutex::new(()),
             auth_enabled,
             mirror,
+            _serve_lock: Some(serve_lock),
         });
 
         // Recover any committed SQLite journal entries that crashed before Tantivy/Analytics
-        // finished publishing!
+        // finished publishing — strictly under the acquired exclusive `serve.lock`!
         {
             let _guard = inner.write_lock.lock().expect("hub write lock");
             inner
@@ -1654,25 +1990,10 @@ impl Hub {
             })
             .context("spawn hub commit worker")?;
 
-        Ok(Self { inner, push_tx })
-    }
-
-    fn acquire_serve_lock(&self) -> Result<fs::File> {
-        let lock_path = self.inner.hub_paths.root.join("serve.lock");
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| format!("open {}", lock_path.display()))?;
-        file.try_lock().with_context(|| {
-            format!(
-                "another `memex sync serve` instance is already holding {}",
-                lock_path.display()
-            )
-        })?;
-        Ok(file)
+        Ok(Self {
+            inner,
+            push_tx: Some(push_tx),
+        })
     }
 
     /// Ensure at least one active token exists when auth is enabled, returning a newly
@@ -1859,6 +2180,41 @@ impl Hub {
         op_id: Option<&str>,
     ) -> Result<PushStateResponse, ApiError> {
         crate::machine_identity::validate_machine_id(machine_id).map_err(ApiError::bad_request)?;
+        // Check if projections lag behind the committed SQLite journal; if so, drain backlog
+        // before returning a receipt so `/v1/push/state` never conceals a failed projection!
+        let (max_seq, tantivy_seq, analytics_seq) = {
+            let conn = self.inner.db.lock().expect("hub db");
+            let max_s: i64 = conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM record_log", [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(0);
+            let t_s: i64 = conn
+                .query_row(
+                    "SELECT value FROM hub_meta WHERE key = 'tantivy_applied_seq'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let a_s = AnalyticsStore::meta_i64(
+                analytics_path(&self.inner.hub_paths.state),
+                "hub_analytics_applied_seq",
+            )
+            .unwrap_or(0);
+            (max_s, t_s, a_s)
+        };
+        let mut projections_caught_up = tantivy_seq >= max_seq && analytics_seq >= max_seq;
+        if !projections_caught_up && self.inner._serve_lock.is_some() {
+            let _guard = self.inner.write_lock.lock().expect("hub write lock");
+            if self.inner.catch_up_projections_locked().is_ok() {
+                projections_caught_up = true;
+            }
+        }
+
         let conn = self.inner.db.lock().expect("hub db");
         let server_epoch: Option<String> = conn
             .query_row(
@@ -1868,14 +2224,15 @@ impl Hub {
             )
             .optional()
             .map_err(|e| ApiError::internal(e.into()))?;
-        let machine: Option<(String, u64)> = conn
+        let machine: Option<(String, u64, bool)> = conn
             .query_row(
-                "SELECT incarnation, revision FROM machines WHERE machine_id = ?1",
+                "SELECT incarnation, revision, deleted FROM machines WHERE machine_id = ?1",
                 params![machine_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, i64>(1)?.max(0) as u64,
+                        row.get::<_, i64>(2)? != 0,
                     ))
                 },
             )
@@ -1883,7 +2240,7 @@ impl Hub {
             .map_err(|e| ApiError::internal(e.into()))?;
         let op_applied = if let Some(oid) = op_id.map(str::trim).filter(|s| !s.is_empty()) {
             conn.query_row(
-                "SELECT response_json FROM applied_ops WHERE op_id = ?1",
+                "SELECT response_json FROM applied_ops WHERE op_id = ?1 AND op_kind = 'push'",
                 params![oid],
                 |row| row.get::<_, String>(0),
             )
@@ -1893,12 +2250,16 @@ impl Hub {
         } else {
             None
         };
+        let exists = machine.as_ref().is_some_and(|(_, _, del)| !*del);
+        let deleted = machine.as_ref().is_some_and(|(_, _, del)| *del);
         Ok(PushStateResponse {
             server_epoch,
-            exists: machine.is_some(),
-            incarnation: machine.as_ref().map(|(inc, _)| inc.clone()),
-            revision: machine.map(|(_, rev)| rev).unwrap_or(0),
+            exists,
+            deleted,
+            incarnation: machine.as_ref().map(|(inc, _, _)| inc.clone()),
+            revision: machine.map(|(_, rev, _)| rev).unwrap_or(0),
             op_applied,
+            projections_caught_up,
         })
     }
 
@@ -2013,8 +2374,12 @@ impl Hub {
     async fn enqueue_push(&self, req: HubPushRequest) -> Result<HubPushResponse, ApiError> {
         crate::machine_identity::validate_machine_id(&req.machine_id)
             .map_err(ApiError::bad_request)?;
+        let tx_chan = self
+            .push_tx
+            .as_ref()
+            .ok_or_else(|| ApiError::internal(anyhow!("hub opened in catalog-only mode")))?;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.push_tx
+        tx_chan
             .send(PushJob { req, reply: tx })
             .map_err(|_| ApiError::internal(anyhow!("hub commit worker stopped")))?;
         rx.await
@@ -2038,7 +2403,7 @@ impl Hub {
         {
             let conn = self.inner.db.lock().expect("hub db");
             let mut stmt = conn
-                .prepare("SELECT machine_id, label, group_name FROM machines")
+                .prepare("SELECT machine_id, label, group_name FROM machines WHERE deleted = 0")
                 .map_err(|e| ApiError::internal(e.into()))?;
             let rows = stmt
                 .query_map([], |row| {
@@ -2194,6 +2559,7 @@ impl Hub {
                         s.started_at, s.last_at, s.message_count, s.raw_bytes, s.files_json
                  FROM sessions s
                  JOIN machines m ON m.machine_id = s.machine_id
+                 WHERE m.deleted = 0
                  ORDER BY s.last_at DESC, s.session_id ASC",
             )
             .map_err(|e| ApiError::internal(e.into()))?;
@@ -2273,6 +2639,7 @@ impl Hub {
                         COUNT(s.session_id), COALESCE(SUM(s.raw_bytes), 0)
                  FROM machines m
                  LEFT JOIN sessions s ON s.machine_id = m.machine_id
+                 WHERE m.deleted = 0
                  GROUP BY m.machine_id
                  ORDER BY m.updated_ms DESC",
             )
@@ -2350,7 +2717,8 @@ impl Hub {
                         s.conversation_kind, s.parent_session_id,
                         s.started_at, s.last_at, s.message_count, s.files_json
                  FROM sessions s
-                 JOIN machines m ON m.machine_id = s.machine_id",
+                 JOIN machines m ON m.machine_id = s.machine_id
+                 WHERE m.deleted = 0",
             )
             .map_err(|e| ApiError::internal(e.into()))?;
 
@@ -2420,19 +2788,22 @@ impl Hub {
         }
 
         let _write_guard = self.inner.write_lock.lock().expect("hub write lock");
-        let op_id = req
-            .op_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let op_id = match req.op_id {
+            Some(ref raw) if raw.trim().is_empty() => {
+                return Err(ApiError::bad_request(anyhow!(
+                    "op_id cannot be blank or whitespace"
+                )));
+            }
+            Some(raw) => Some(raw.trim().to_string()),
+            None => None,
+        };
         if let Some(ref oid) = op_id
             && !req.dry_run
         {
             let cached: Option<String> = {
                 let conn = self.inner.db.lock().expect("hub db");
                 conn.query_row(
-                    "SELECT response_json FROM applied_ops WHERE op_id = ?1",
+                    "SELECT response_json FROM applied_ops WHERE op_id = ?1 AND op_kind = 'prune'",
                     params![oid],
                     |r| r.get(0),
                 )
@@ -2524,8 +2895,8 @@ impl Hub {
                 let resp_json =
                     serde_json::to_string(&report).map_err(|e| ApiError::internal(e.into()))?;
                 conn.execute(
-                    "INSERT OR REPLACE INTO applied_ops(op_id, machine_id, response_json, created_ms)
-                     VALUES(?1, NULL, ?2, ?3)",
+                    "INSERT OR REPLACE INTO applied_ops(op_id, op_kind, machine_id, response_json, created_ms)
+                     VALUES(?1, 'prune', NULL, ?2, ?3)",
                     params![oid, resp_json, super::now_ms()],
                 )
                 .map_err(|e| ApiError::internal(e.into()))?;
@@ -2544,9 +2915,18 @@ impl Hub {
         }
 
         let now = super::now_ms();
-        let cutoff_ms = req
-            .older_than_days
-            .map(|days| now.saturating_sub((days as i64).saturating_mul(86_400_000)));
+        let cutoff_ms = match req.older_than_days {
+            Some(days) => {
+                let delta_ms = i64::try_from(days)
+                    .ok()
+                    .and_then(|d| d.checked_mul(86_400_000))
+                    .ok_or_else(|| {
+                        ApiError::bad_request(anyhow!("older_than_days value {days} overflows"))
+                    })?;
+                Some(now.saturating_sub(delta_ms))
+            }
+            None => None,
+        };
 
         struct MachineCandidate {
             id: String,
@@ -2580,7 +2960,7 @@ impl Hub {
             let conn = self.inner.db.lock().expect("hub db");
             let mut stmt = conn
                 .prepare(
-                    "SELECT machine_id, label, group_name, ephemeral, updated_ms FROM machines",
+                    "SELECT machine_id, label, group_name, ephemeral, updated_ms FROM machines WHERE deleted = 0",
                 )
                 .map_err(|e| ApiError::internal(e.into()))?;
             let mrows: Vec<MachineCandidate> = stmt
@@ -2667,13 +3047,18 @@ impl Hub {
                     .map_err(|e| ApiError::internal(e.into()))?;
                 for victim in &victims {
                     tx.execute(
-                        "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_zst, created_ms)
-                         VALUES (?1, '', '', NULL, 0, 1, ?2, ?3)",
+                        "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, previous_paths_json, records_zst, created_ms)
+                         VALUES (?1, '', '', NULL, 0, 1, '[]', ?2, ?3)",
                         params![victim.machine_id, empty_zst, now],
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
                     tx.execute(
-                        "DELETE FROM applied_ops WHERE machine_id = ?1",
+                        "DELETE FROM session_projects WHERE machine_id = ?1",
+                        params![victim.machine_id],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                    tx.execute(
+                        "DELETE FROM session_tags WHERE machine_id = ?1",
                         params![victim.machine_id],
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
@@ -2692,9 +3077,13 @@ impl Hub {
                         params![victim.machine_id],
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
+                    // Retain a durable machine deletion tombstone (advancing `revision`) and keep
+                    // historical `applied_ops` so delayed initial pushes can NEVER resurrect a
+                    // pruned machine!
                     tx.execute(
-                        "DELETE FROM machines WHERE machine_id = ?1",
-                        params![victim.machine_id],
+                        "UPDATE machines SET deleted = 1, revision = revision + 1, deleted_at_ms = ?1, updated_ms = ?1
+                         WHERE machine_id = ?2",
+                        params![now, victim.machine_id],
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
                 }
@@ -2702,8 +3091,8 @@ impl Hub {
                     let resp_json =
                         serde_json::to_string(&report).map_err(|e| ApiError::internal(e.into()))?;
                     tx.execute(
-                        "INSERT OR REPLACE INTO applied_ops(op_id, machine_id, response_json, created_ms)
-                         VALUES(?1, NULL, ?2, ?3)",
+                        "INSERT OR REPLACE INTO applied_ops(op_id, op_kind, machine_id, response_json, created_ms)
+                         VALUES(?1, 'prune', NULL, ?2, ?3)",
                         params![oid, resp_json, now],
                     )
                     .map_err(|e| ApiError::internal(e.into()))?;
@@ -2819,16 +3208,17 @@ impl Hub {
         let mut projects = Vec::new();
         {
             let mut stmt = conn
-                .prepare("SELECT source, session_id, project, updated_at, deleted FROM session_projects ORDER BY source, session_id")
+                .prepare("SELECT machine_id, source, session_id, project, updated_at, deleted FROM session_projects ORDER BY machine_id, source, session_id")
                 .map_err(|e| ApiError::internal(e.into()))?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok(SyncedProjectOverride {
-                        source: row.get(0)?,
-                        session_id: row.get(1)?,
-                        project: row.get(2)?,
-                        updated_at: row.get(3)?,
-                        deleted: row.get::<_, i64>(4)? != 0,
+                        machine_id: row.get(0)?,
+                        source: row.get(1)?,
+                        session_id: row.get(2)?,
+                        project: row.get(3)?,
+                        updated_at: row.get(4)?,
+                        deleted: row.get::<_, i64>(5)? != 0,
                     })
                 })
                 .map_err(|e| ApiError::internal(e.into()))?;
@@ -2839,16 +3229,17 @@ impl Hub {
         let mut tags = Vec::new();
         {
             let mut stmt = conn
-                .prepare("SELECT source, session_id, tag, created_at, deleted FROM session_tags ORDER BY source, session_id, tag")
+                .prepare("SELECT machine_id, source, session_id, tag, created_at, deleted FROM session_tags ORDER BY machine_id, source, session_id, tag")
                 .map_err(|e| ApiError::internal(e.into()))?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok(SyncedSessionTag {
-                        source: row.get(0)?,
-                        session_id: row.get(1)?,
-                        tag: row.get(2)?,
-                        created_at: row.get(3)?,
-                        deleted: row.get::<_, i64>(4)? != 0,
+                        machine_id: row.get(0)?,
+                        source: row.get(1)?,
+                        session_id: row.get(2)?,
+                        tag: row.get(3)?,
+                        created_at: row.get(4)?,
+                        deleted: row.get::<_, i64>(5)? != 0,
                     })
                 })
                 .map_err(|e| ApiError::internal(e.into()))?;
@@ -2931,7 +3322,11 @@ impl Hub {
     fn health(&self) -> Result<HubHealth, ApiError> {
         let conn = self.inner.db.lock().expect("hub db");
         let machines: i64 = conn
-            .query_row("SELECT COUNT(*) FROM machines", [], |row| row.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM machines WHERE deleted = 0",
+                [],
+                |row| row.get(0),
+            )
             .map_err(|e| ApiError::internal(e.into()))?;
         let sessions: i64 = conn
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
@@ -2993,7 +3388,6 @@ pub fn build_router(hub: Hub) -> Router {
 pub struct RunningHub {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<std::thread::JoinHandle<()>>,
-    _serve_lock: fs::File,
 }
 
 impl Drop for RunningHub {
@@ -3008,9 +3402,12 @@ impl Drop for RunningHub {
 }
 
 /// Spawn the hub HTTP server in a background thread (used by `memex daemon` when
-/// `[sync] serve_listen` is configured).
+/// `[sync] serve_listen` is configured). `hub` already owns `<hub_dir>/serve.lock` on
+/// `HubInner`, which stays held until both the server and commit worker thread exit.
 pub fn spawn_background(hub: Hub, listen: SocketAddr) -> Result<RunningHub> {
-    let serve_lock = hub.acquire_serve_lock()?;
+    if hub.inner._serve_lock.is_none() {
+        bail!("cannot serve a hub opened in catalog-only mode");
+    }
     let std_listener = std::net::TcpListener::bind(listen)
         .with_context(|| format!("bind sync hub on {listen}"))?;
     std_listener.set_nonblocking(true)?;
@@ -3034,13 +3431,15 @@ pub fn spawn_background(hub: Hub, listen: SocketAddr) -> Result<RunningHub> {
     Ok(RunningHub {
         shutdown: Some(tx),
         handle: Some(handle),
-        _serve_lock: serve_lock,
     })
 }
 
-/// Bind and serve the Memex Sync Hub until Ctrl-C / SIGTERM.
+/// Bind and serve the Memex Sync Hub until Ctrl-C / SIGTERM. `hub` already owns
+/// `<hub_dir>/serve.lock` on `HubInner`, which stays held until the server and commit worker exit.
 pub fn serve_blocking(hub: Hub, listen: SocketAddr) -> Result<()> {
-    let _serve_lock = hub.acquire_serve_lock()?;
+    if hub.inner._serve_lock.is_none() {
+        bail!("cannot serve a hub opened in catalog-only mode");
+    }
     super::store::block_on(async move {
         let listener = tokio::net::TcpListener::bind(listen)
             .await

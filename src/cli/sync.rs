@@ -601,7 +601,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
                 root,
             } => {
                 let paths = Paths::new(root)?;
-                let hub = Hub::open(&paths, true, None)?;
+                let hub = Hub::open_catalog_only(&paths, true)?;
                 let parsed_role = TokenRole::parse(&role)?;
                 let created =
                     hub.create_token(&name, parsed_role, group.as_deref(), machine_id.as_deref())?;
@@ -621,7 +621,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
             }
             SyncTokenCommand::List { json, root } => {
                 let paths = Paths::new(root)?;
-                let hub = Hub::open(&paths, true, None)?;
+                let hub = Hub::open_catalog_only(&paths, true)?;
                 let tokens = hub.list_tokens()?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&tokens)?);
@@ -654,7 +654,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
             }
             SyncTokenCommand::Revoke { target, json, root } => {
                 let paths = Paths::new(root)?;
-                let hub = Hub::open(&paths, true, None)?;
+                let hub = Hub::open_catalog_only(&paths, true)?;
                 let revoked = hub.revoke_token(&target)?;
                 if json {
                     println!(
@@ -753,10 +753,13 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
             let config = UserConfig::load(&paths)?;
             let url = resolve_hub_url(args.url.as_deref(), &config)?;
             let token = resolve_token(args.token, &config);
-            let grace_ms = args
-                .gc_grace_secs
-                .map(|s| (s as i64).saturating_mul(1000))
-                .unwrap_or(DEFAULT_GC_GRACE_MS);
+            let grace_ms = match args.gc_grace_secs {
+                Some(s) => i64::try_from(s)
+                    .ok()
+                    .and_then(|v| v.checked_mul(1000))
+                    .ok_or_else(|| anyhow!("--gc-grace-secs value {s} overflows"))?,
+                None => DEFAULT_GC_GRACE_MS,
+            };
             let client = HubClient::new(&url, token)?;
             if !client.is_cloud_backend()? {
                 bail!(

@@ -568,12 +568,18 @@ impl HubClient {
 
     pub fn prune(&self, req: &HubPruneRequest) -> Result<PruneReport> {
         let mut with_op = req.clone();
-        if !with_op.dry_run && with_op.op_id.is_none() {
+        if let Some(ref raw) = with_op.op_id {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("prune op_id cannot be blank or whitespace");
+            }
+            with_op.op_id = Some(trimmed.to_string());
+        } else if !with_op.dry_run {
             with_op.op_id = Some(format!("prune_{}", uuid::Uuid::now_v7().simple()));
         }
-        // Only allow automatic retries when a concrete idempotent `op_id` is attached;
-        // dry-run or callers explicitly clearing `op_id` never blindly retry destructive ops.
-        if with_op.op_id.is_some() {
+        // Only allow automatic retries when a concrete non-blank idempotent `op_id` is attached;
+        // dry-run requests never retry destructive operations.
+        if with_op.op_id.as_deref().is_some_and(|s| !s.is_empty()) {
             self.post_json("/v1/prune", &with_op)
         } else {
             self.post_json_once("/v1/prune", &with_op)

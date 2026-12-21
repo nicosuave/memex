@@ -20,6 +20,8 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedProjectOverride {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine_id: String,
     pub source: String,
     pub session_id: String,
     pub project: String,
@@ -30,6 +32,8 @@ pub struct SyncedProjectOverride {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedSessionTag {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine_id: String,
     pub source: String,
     pub session_id: String,
     pub tag: String,
@@ -100,6 +104,8 @@ impl MetadataSyncPayload {
     pub fn digest(&self) -> String {
         let mut hasher = Sha256::new();
         for p in &self.session_meta.projects {
+            hasher.update(p.machine_id.as_bytes());
+            hasher.update(b"@");
             hasher.update(p.source.as_bytes());
             hasher.update(b":");
             hasher.update(p.session_id.as_bytes());
@@ -109,6 +115,8 @@ impl MetadataSyncPayload {
             hasher.update([u8::from(p.deleted)]);
         }
         for t in &self.session_meta.tags {
+            hasher.update(t.machine_id.as_bytes());
+            hasher.update(b"@");
             hasher.update(t.source.as_bytes());
             hasher.update(b":");
             hasher.update(t.session_id.as_bytes());
@@ -151,6 +159,15 @@ impl MetadataSyncPayload {
 /// Export all user-owned `session-metadata.sqlite` project overrides, tags, and tombstones
 /// from ONE consistent read transaction snapshot.
 pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
+    export_session_meta_for_machine(paths, "")
+}
+
+/// Export local `session-metadata.sqlite` assignments stamped with the originating `machine_id`
+/// so remote stores and replicas preserve per-machine ownership without colliding across machines.
+pub fn export_session_meta_for_machine(
+    paths: &Paths,
+    machine_id: &str,
+) -> Result<SessionMetaBundle> {
     let db_path = session_meta_path(&paths.state);
     if !db_path.exists() {
         return Ok(SessionMetaBundle::default());
@@ -170,6 +187,7 @@ pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
     ) {
         let rows = stmt.query_map(params![LOCAL_MACHINE_ID], |row| {
             Ok(SyncedProjectOverride {
+                machine_id: machine_id.to_string(),
                 source: row.get(0)?,
                 session_id: row.get(1)?,
                 project: row.get(2)?,
@@ -191,6 +209,7 @@ pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
     ) {
         let rows = stmt.query_map(params![LOCAL_MACHINE_ID], |row| {
             Ok(SyncedSessionTag {
+                machine_id: machine_id.to_string(),
                 source: row.get(0)?,
                 session_id: row.get(1)?,
                 tag: row.get(2)?,
@@ -223,6 +242,7 @@ pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
             let (kind, source, session_id, tag, deleted_at) = r?;
             if kind == "project" {
                 projects.push(SyncedProjectOverride {
+                    machine_id: machine_id.to_string(),
                     source,
                     session_id,
                     project: String::new(),
@@ -231,6 +251,7 @@ pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
                 });
             } else if kind == "tag" {
                 tags.push(SyncedSessionTag {
+                    machine_id: machine_id.to_string(),
                     source,
                     session_id,
                     tag,
@@ -246,7 +267,9 @@ pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
 }
 
 /// Merge remote `session_projects` (LWW by `updated_at`) and `session_tags` (CRDT with
-/// deletion tombstones) directly into local `state/session-metadata.sqlite`.
+/// deletion tombstones) directly into local `state/session-metadata.sqlite`, preserving each
+/// entry's originating `machine_id` so assignments from different machines never collide or
+/// overwrite `LOCAL_MACHINE_ID`.
 /// Returns `(projects_merged, tags_merged)`.
 pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(usize, usize)> {
     if bundle.is_empty() {
@@ -263,17 +286,22 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
     let mut tags_merged = 0usize;
 
     for p in &bundle.projects {
+        let machine_key = if p.machine_id.trim().is_empty() {
+            LOCAL_MACHINE_ID
+        } else {
+            p.machine_id.trim()
+        };
         if p.deleted {
             let deleted = tx.execute(
                 "DELETE FROM session_projects
                  WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND updated_at <= ?4",
-                params![LOCAL_MACHINE_ID, p.source, p.session_id, p.updated_at],
+                params![machine_key, p.source, p.session_id, p.updated_at],
             )?;
             let still_live: bool = tx
                 .query_row(
                     "SELECT 1 FROM session_projects
                      WHERE machine = ?1 AND source = ?2 AND session_id = ?3",
-                    params![LOCAL_MACHINE_ID, p.source, p.session_id],
+                    params![machine_key, p.source, p.session_id],
                     |_| Ok(()),
                 )
                 .optional()?
@@ -284,7 +312,7 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
                      VALUES(?1, 'project', ?2, ?3, '', ?4)
                      ON CONFLICT(machine, kind, source, session_id, tag) DO UPDATE SET
                         deleted_at = MAX(session_meta_tombstones.deleted_at, excluded.deleted_at)",
-                    params![LOCAL_MACHINE_ID, p.source, p.session_id, p.updated_at],
+                    params![machine_key, p.source, p.session_id, p.updated_at],
                 )?;
             }
             projects_merged += deleted;
@@ -293,7 +321,7 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
                 .query_row(
                     "SELECT deleted_at FROM session_meta_tombstones
                      WHERE machine = ?1 AND kind = 'project' AND source = ?2 AND session_id = ?3 AND tag = ''",
-                    params![LOCAL_MACHINE_ID, p.source, p.session_id],
+                    params![machine_key, p.source, p.session_id],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -304,7 +332,7 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
                 tx.execute(
                     "DELETE FROM session_meta_tombstones
                      WHERE machine = ?1 AND kind = 'project' AND source = ?2 AND session_id = ?3 AND tag = ''",
-                    params![LOCAL_MACHINE_ID, p.source, p.session_id],
+                    params![machine_key, p.source, p.session_id],
                 )?;
             }
             let changed = tx.execute(
@@ -316,30 +344,29 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
                  WHERE excluded.updated_at > session_projects.updated_at
                     OR (excluded.updated_at = session_projects.updated_at
                         AND excluded.project > session_projects.project)",
-                params![
-                    LOCAL_MACHINE_ID,
-                    p.source,
-                    p.session_id,
-                    p.project,
-                    p.updated_at
-                ],
+                params![machine_key, p.source, p.session_id, p.project, p.updated_at],
             )?;
             projects_merged += changed;
         }
     }
 
     for t in &bundle.tags {
+        let machine_key = if t.machine_id.trim().is_empty() {
+            LOCAL_MACHINE_ID
+        } else {
+            t.machine_id.trim()
+        };
         if t.deleted {
             let deleted = tx.execute(
                 "DELETE FROM session_tags
                  WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND tag = ?4 AND created_at <= ?5",
-                params![LOCAL_MACHINE_ID, t.source, t.session_id, t.tag, t.created_at],
+                params![machine_key, t.source, t.session_id, t.tag, t.created_at],
             )?;
             let still_live: bool = tx
                 .query_row(
                     "SELECT 1 FROM session_tags
                      WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND tag = ?4",
-                    params![LOCAL_MACHINE_ID, t.source, t.session_id, t.tag],
+                    params![machine_key, t.source, t.session_id, t.tag],
                     |_| Ok(()),
                 )
                 .optional()?
@@ -350,7 +377,7 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
                      VALUES(?1, 'tag', ?2, ?3, ?4, ?5)
                      ON CONFLICT(machine, kind, source, session_id, tag) DO UPDATE SET
                         deleted_at = MAX(session_meta_tombstones.deleted_at, excluded.deleted_at)",
-                    params![LOCAL_MACHINE_ID, t.source, t.session_id, t.tag, t.created_at],
+                    params![machine_key, t.source, t.session_id, t.tag, t.created_at],
                 )?;
             }
             tags_merged += deleted;
@@ -359,7 +386,7 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
                 .query_row(
                     "SELECT deleted_at FROM session_meta_tombstones
                      WHERE machine = ?1 AND kind = 'tag' AND source = ?2 AND session_id = ?3 AND tag = ?4",
-                    params![LOCAL_MACHINE_ID, t.source, t.session_id, t.tag],
+                    params![machine_key, t.source, t.session_id, t.tag],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -370,7 +397,7 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
                 tx.execute(
                     "DELETE FROM session_meta_tombstones
                      WHERE machine = ?1 AND kind = 'tag' AND source = ?2 AND session_id = ?3 AND tag = ?4",
-                    params![LOCAL_MACHINE_ID, t.source, t.session_id, t.tag],
+                    params![machine_key, t.source, t.session_id, t.tag],
                 )?;
             }
             let changed = tx.execute(
@@ -379,13 +406,7 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
                  ON CONFLICT(machine, source, session_id, tag) DO UPDATE SET
                     created_at = excluded.created_at
                  WHERE excluded.created_at > session_tags.created_at",
-                params![
-                    LOCAL_MACHINE_ID,
-                    t.source,
-                    t.session_id,
-                    t.tag,
-                    t.created_at
-                ],
+                params![machine_key, t.source, t.session_id, t.tag, t.created_at],
             )?;
             tags_merged += changed;
         }
@@ -496,10 +517,11 @@ pub fn export_dream_snapshot(paths: &Paths) -> Option<SyncedArtifact> {
     })
 }
 
-/// Collect all local Memex SQLite metadata + memories + dreams for sync.
-pub fn collect_local_metadata(paths: &Paths) -> Result<MetadataSyncPayload> {
+/// Collect all local Memex SQLite metadata + memories + dreams for sync, stamping user
+/// session assignments with `machine_id` so multi-machine assignments stay isolated.
+pub fn collect_local_metadata(paths: &Paths, machine_id: &str) -> Result<MetadataSyncPayload> {
     Ok(MetadataSyncPayload {
-        session_meta: export_session_meta(paths)?,
+        session_meta: export_session_meta_for_machine(paths, machine_id)?,
         usage_rollups: export_usage_rollups(paths)?,
         memory_snapshot: export_memory_snapshot(paths),
         dream_snapshot: export_dream_snapshot(paths),
@@ -535,6 +557,7 @@ mod tests {
         let remote = SessionMetaBundle {
             projects: vec![
                 SyncedProjectOverride {
+                    machine_id: String::new(),
                     source: "claude".into(),
                     session_id: "s1".into(),
                     project: "stale-remote-proj".into(),
@@ -542,6 +565,7 @@ mod tests {
                     deleted: false,
                 },
                 SyncedProjectOverride {
+                    machine_id: String::new(),
                     source: "claude".into(),
                     session_id: "s2".into(),
                     project: "remote-proj".into(),
@@ -551,6 +575,7 @@ mod tests {
             ],
             tags: vec![
                 SyncedSessionTag {
+                    machine_id: String::new(),
                     source: "claude".into(),
                     session_id: "s1".into(),
                     tag: "remote-tag".into(),
@@ -558,6 +583,7 @@ mod tests {
                     deleted: false,
                 },
                 SyncedSessionTag {
+                    machine_id: String::new(),
                     source: "claude".into(),
                     session_id: "s1".into(),
                     tag: "local-tag".into(),
@@ -580,6 +606,7 @@ mod tests {
         // Newer remote project override DOES win over local-proj.
         let newer = SessionMetaBundle {
             projects: vec![SyncedProjectOverride {
+                machine_id: String::new(),
                 source: "claude".into(),
                 session_id: "s1".into(),
                 project: "newer-remote-proj".into(),
@@ -596,6 +623,7 @@ mod tests {
         // Explicit deletion tombstone removes the project override cleanly.
         let tomb = SessionMetaBundle {
             projects: vec![SyncedProjectOverride {
+                machine_id: String::new(),
                 source: "claude".into(),
                 session_id: "s1".into(),
                 project: String::new(),

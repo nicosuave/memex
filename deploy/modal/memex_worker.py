@@ -98,6 +98,10 @@ def _sync_url_for_tenant(tenant: str | None) -> str | None:
     base = os.environ.get("MEMEX_SYNC_URL", "").strip()
     if not base:
         return None
+    # Preserve any configured `?tenant=...` query param on MEMEX_SYNC_URL when scheduled jobs
+    # invoke `_sync_url_for_tenant(None)` without an explicit tenant override!
+    if tenant is None:
+        return base
     safe = _sanitize_tenant(tenant)
     parsed = urlparse(base)
     qs = dict(parse_qsl(parsed.query))

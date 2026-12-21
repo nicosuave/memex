@@ -153,7 +153,7 @@ async function handleEdgeR2(
           if (deletingSet.has(sha)) return sha;
           const rel = `blobs/${sha}.zst`;
           let head = await env.MEMEX_R2.head(tenantKey(tenant, rel));
-          if (!head && tenant === "default") {
+          if (!head) {
             head = await env.MEMEX_R2.head(rel);
           }
           return head ? null : sha;
@@ -219,7 +219,7 @@ async function handleEdgeR2(
 
   if (request.method === "HEAD") {
     let head = await env.MEMEX_R2.head(r2Key);
-    if (!head && tenant === "default") {
+    if (!head) {
       head = await env.MEMEX_R2.head(relKey);
     }
     if (!head) {
@@ -240,7 +240,7 @@ async function handleEdgeR2(
     if (rangeHeader) {
       let resolvedKey = r2Key;
       let head = await env.MEMEX_R2.head(r2Key);
-      if (!head && tenant === "default") {
+      if (!head) {
         head = await env.MEMEX_R2.head(relKey);
         if (head) resolvedKey = relKey;
       }
@@ -270,7 +270,7 @@ async function handleEdgeR2(
 
     // Plain un-ranged GET: single R2.get call (no redundant R2.head round-trip).
     let obj = await env.MEMEX_R2.get(r2Key);
-    if (!obj && tenant === "default") {
+    if (!obj) {
       obj = await env.MEMEX_R2.get(relKey);
     }
     if (!obj) {
@@ -315,6 +315,8 @@ export class MemexHubDO implements DurableObject {
         ephemeral INTEGER NOT NULL DEFAULT 0,
         incarnation TEXT NOT NULL DEFAULT '',
         revision INTEGER NOT NULL DEFAULT 0,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        deleted_at_ms INTEGER,
         updated_ms INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS sessions (
@@ -339,20 +341,22 @@ export class MemexHubDO implements DurableObject {
       );
       CREATE INDEX IF NOT EXISTS idx_sessions_last_at ON sessions(last_at DESC);
       CREATE TABLE IF NOT EXISTS session_projects (
+        machine_id TEXT NOT NULL DEFAULT '',
         source TEXT NOT NULL,
         session_id TEXT NOT NULL,
         project TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
         deleted INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (source, session_id)
+        PRIMARY KEY (machine_id, source, session_id)
       );
       CREATE TABLE IF NOT EXISTS session_tags (
+        machine_id TEXT NOT NULL DEFAULT '',
         source TEXT NOT NULL,
         session_id TEXT NOT NULL,
         tag TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         deleted INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (source, session_id, tag)
+        PRIMARY KEY (machine_id, source, session_id, tag)
       );
       CREATE TABLE IF NOT EXISTS usage_rollups (
         machine_id TEXT NOT NULL,
@@ -412,6 +416,10 @@ export class MemexHubDO implements DurableObject {
         hotcache_key TEXT NOT NULL,
         retired_ms INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS cas_purged_segments (
+        segment_id TEXT PRIMARY KEY,
+        purged_ms INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS vector_shards (
         shard_sha TEXT PRIMARY KEY,
         model TEXT NOT NULL,
@@ -422,6 +430,7 @@ export class MemexHubDO implements DurableObject {
       );
       CREATE TABLE IF NOT EXISTS applied_ops (
         op_id TEXT PRIMARY KEY,
+        op_kind TEXT NOT NULL DEFAULT 'push',
         machine_id TEXT,
         response_json TEXT NOT NULL,
         created_ms INTEGER NOT NULL
@@ -432,7 +441,14 @@ export class MemexHubDO implements DurableObject {
       );
       CREATE TABLE IF NOT EXISTS deleting_blobs (
         sha256 TEXT PRIMARY KEY,
+        sweep_id TEXT NOT NULL DEFAULT '',
         started_ms INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS gc_locks (
+        lock_key TEXT PRIMARY KEY,
+        sweep_id TEXT NOT NULL,
+        acquired_ms INTEGER NOT NULL,
+        expires_ms INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS record_log (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -453,7 +469,11 @@ export class MemexHubDO implements DurableObject {
     // Additive migrations for pre-existing Durable Object SQLite databases.
     this.ensureColumn("machines", "incarnation", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("machines", "revision", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("machines", "deleted", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("machines", "deleted_at_ms", "INTEGER");
+    this.ensureColumn("applied_ops", "op_kind", "TEXT NOT NULL DEFAULT 'push'");
     this.ensureColumn("applied_ops", "machine_id", "TEXT");
+    this.ensureColumn("deleting_blobs", "sweep_id", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("cas_meta", "memex_version", `TEXT NOT NULL DEFAULT '${DEFAULT_MEMEX_VERSION}'`);
     this.ensureColumn("cas_meta", "server_epoch", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("session_projects", "deleted", "INTEGER NOT NULL DEFAULT 0");
@@ -462,6 +482,44 @@ export class MemexHubDO implements DurableObject {
     this.ensureColumn("record_log", "records_r2_key", "TEXT");
     this.ensureColumn("record_log", "records_sha256", "TEXT");
     this.ensureColumn("record_log", "records_count", "INTEGER");
+
+    // Migrate legacy session_projects / session_tags without `machine_id` PK column.
+    const spCols = this.sql.exec<{ name: string }>("PRAGMA table_info(session_projects)").toArray();
+    if (!spCols.some((c) => c.name === "machine_id")) {
+      this.sql.exec(`
+        CREATE TABLE session_projects_v2 (
+          machine_id TEXT NOT NULL DEFAULT '',
+          source TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          project TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          deleted INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (machine_id, source, session_id)
+        );
+        INSERT INTO session_projects_v2 (machine_id, source, session_id, project, updated_at, deleted)
+        SELECT '', source, session_id, project, updated_at, deleted FROM session_projects;
+        DROP TABLE session_projects;
+        ALTER TABLE session_projects_v2 RENAME TO session_projects;
+      `);
+    }
+    const stCols = this.sql.exec<{ name: string }>("PRAGMA table_info(session_tags)").toArray();
+    if (!stCols.some((c) => c.name === "machine_id")) {
+      this.sql.exec(`
+        CREATE TABLE session_tags_v2 (
+          machine_id TEXT NOT NULL DEFAULT '',
+          source TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          tag TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          deleted INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (machine_id, source, session_id, tag)
+        );
+        INSERT INTO session_tags_v2 (machine_id, source, session_id, tag, created_at, deleted)
+        SELECT '', source, session_id, tag, created_at, deleted FROM session_tags;
+        DROP TABLE session_tags;
+        ALTER TABLE session_tags_v2 RENAME TO session_tags;
+      `);
+    }
 
     // Backfill incarnations for legacy machines rows so optimistic concurrency works immediately.
     const legacyMachines = this.sql
@@ -564,7 +622,7 @@ export class MemexHubDO implements DurableObject {
     const tenant = sanitizeTenant(request.headers.get("X-Memex-Tenant") ?? url.searchParams.get("tenant")) ?? "default";
 
     if (path === "/v1/health" && request.method === "GET") {
-      const machines = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM machines").one().c;
+      const machines = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM machines WHERE deleted = 0").one().c;
       const sessions = this.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM sessions").one().c;
       const seq = this.sql
         .exec<{ s: number }>("SELECT COALESCE(MAX(seq), 0) AS s FROM record_log")
@@ -610,6 +668,22 @@ export class MemexHubDO implements DurableObject {
       const now = Date.now();
       const expires = now + ORPHAN_UPLOAD_GRACE_MS;
       this.sql.exec("DELETE FROM blob_reservations WHERE expires_ms <= ?", now);
+      // Recover stranded `deleting_blobs` markers left behind by a crashed GC sweep whose lock
+      // has expired (> 120s old with no active `gc_locks` owner).
+      const activeLock = this.sql
+        .exec<{ sweep_id: string }>("SELECT sweep_id FROM gc_locks WHERE lock_key = 'orphan_sweep' AND expires_ms > ?", now)
+        .toArray();
+      const activeSweepId = activeLock.length > 0 ? activeLock[0].sweep_id : null;
+      if (activeSweepId) {
+        this.sql.exec(
+          "DELETE FROM deleting_blobs WHERE sweep_id != ? AND started_ms <= ?",
+          activeSweepId,
+          now - 120_000,
+        );
+      } else {
+        this.sql.exec("DELETE FROM deleting_blobs WHERE started_ms <= ?", now - 120_000);
+      }
+
       const deletingRows = this.sql
         .exec<{ sha256: string }>("SELECT sha256 FROM deleting_blobs")
         .toArray();
@@ -631,7 +705,7 @@ export class MemexHubDO implements DurableObject {
       return jsonResponse({ ok: true, deleting });
     }
 
-    // Authoritative publisher state (incarnation, revision, server_epoch, optional op_id receipt)
+    // Authoritative publisher state (incarnation, revision, deleted tombstone, server_epoch, optional op_id receipt)
     if (path === "/v1/push/state" && request.method === "GET") {
       const machineId = url.searchParams.get("machine_id")?.trim() ?? "";
       if (!machineId) {
@@ -642,15 +716,18 @@ export class MemexHubDO implements DurableObject {
         .exec<{ server_epoch: string }>("SELECT server_epoch FROM cas_meta WHERE id = 1")
         .one();
       const mrows = this.sql
-        .exec<{ incarnation: string; revision: number }>(
-          "SELECT incarnation, revision FROM machines WHERE machine_id = ?",
+        .exec<{ incarnation: string; revision: number; deleted: number }>(
+          "SELECT incarnation, revision, deleted FROM machines WHERE machine_id = ?",
           machineId,
         )
         .toArray();
       let opApplied: unknown = null;
       if (opId) {
         const prior = this.sql
-          .exec<{ response_json: string }>("SELECT response_json FROM applied_ops WHERE op_id = ?", opId)
+          .exec<{ response_json: string }>(
+            "SELECT response_json FROM applied_ops WHERE op_id = ? AND op_kind = 'push'",
+            opId,
+          )
           .toArray();
         if (prior.length > 0) {
           try {
@@ -660,12 +737,16 @@ export class MemexHubDO implements DurableObject {
           }
         }
       }
+      const hasRow = mrows.length > 0;
+      const isDeleted = hasRow && Boolean(mrows[0].deleted);
       return jsonResponse({
         server_epoch: meta.server_epoch,
-        exists: mrows.length > 0,
-        incarnation: mrows.length > 0 ? mrows[0].incarnation : null,
-        revision: mrows.length > 0 ? mrows[0].revision : 0,
+        exists: hasRow && !isDeleted,
+        deleted: isDeleted,
+        incarnation: hasRow ? mrows[0].incarnation : null,
+        revision: hasRow ? mrows[0].revision : 0,
         op_applied: opApplied,
+        projections_caught_up: true,
       });
     }
 
@@ -757,14 +838,20 @@ export class MemexHubDO implements DurableObject {
         }
       }
 
-      const opId: string | null = typeof req.op_id === "string" && req.op_id.trim() ? req.op_id.trim() : null;
+      if (typeof req.op_id === "string" && req.op_id.trim() === "") {
+        return jsonResponse({ error: "op_id cannot be blank or whitespace" }, 400);
+      }
+      const opId: string | null = typeof req.op_id === "string" ? req.op_id.trim() : null;
       const now = Date.now();
 
       // Fast pre-spill idempotency check: avoids uploading duplicate R2 spill objects on retries
       // of an already-committed operation. (Re-checked synchronously after awaits as well!)
       if (opId) {
         const prior = this.sql
-          .exec<{ response_json: string }>("SELECT response_json FROM applied_ops WHERE op_id = ?", opId)
+          .exec<{ response_json: string }>(
+            "SELECT response_json FROM applied_ops WHERE op_id = ? AND op_kind = 'push'",
+            opId,
+          )
           .toArray();
         if (prior.length > 0) {
           return new Response(prior[0].response_json, {
@@ -779,7 +866,9 @@ export class MemexHubDO implements DurableObject {
         return jsonResponse({ error: "schema_fingerprint is required when publishing a segment" }, 400);
       }
 
-      // Collect all referenced blob SHAs and verify they exist in R2 BEFORE committing metadata!
+      // Collect all referenced blob SHAs and reserve them synchronously BEFORE awaiting R2 HEAD!
+      // Any blob currently in `deleting_blobs` is immediately rejected with 409; and right before
+      // SQLite commit we verify EVERY referenced blob STILL holds an active unexpired reservation!
       const referencedShas = new Set<string>();
       for (const s of req.sessions ?? []) {
         for (const f of s.files ?? []) {
@@ -793,6 +882,26 @@ export class MemexHubDO implements DurableObject {
         }
       }
       if (referencedShas.size > 0) {
+        const deletingRows = this.sql
+          .exec<{ sha256: string }>("SELECT sha256 FROM deleting_blobs")
+          .toArray();
+        const deletingSet = new Set(deletingRows.map((r) => r.sha256));
+        const resExpires = now + ORPHAN_UPLOAD_GRACE_MS;
+        for (const sha of referencedShas) {
+          if (deletingSet.has(sha)) {
+            return jsonResponse(
+              { error: `referenced blob ${sha} is being reclaimed by GC; re-upload and retry` },
+              409,
+            );
+          }
+          this.sql.exec(
+            `INSERT INTO blob_reservations (sha256, expires_ms) VALUES (?, ?)
+             ON CONFLICT(sha256) DO UPDATE SET expires_ms = MAX(blob_reservations.expires_ms, excluded.expires_ms)`,
+            sha,
+            resExpires,
+          );
+        }
+
         const shaList = Array.from(referencedShas);
         const BATCH = 16;
         for (let i = 0; i < shaList.length; i += BATCH) {
@@ -801,7 +910,7 @@ export class MemexHubDO implements DurableObject {
             slice.map(async (sha) => {
               const rel = `blobs/${sha}.zst`;
               let head = await this.env.MEMEX_R2.head(tenantKey(tenant, rel));
-              if (!head && tenant === "default") {
+              if (!head) {
                 head = await this.env.MEMEX_R2.head(rel);
               }
               return head ? null : sha;
@@ -811,6 +920,41 @@ export class MemexHubDO implements DurableObject {
           if (missing) {
             return jsonResponse(
               { error: `referenced blob ${missing} is missing from storage; re-upload and retry` },
+              409,
+            );
+          }
+        }
+      }
+
+      // Verify segment R2 objects (hotcache + segment files) actually exist in R2 before commit
+      // so a delayed replay of a pruned+compacted segment can NEVER enter the live manifest!
+      if (req.segment) {
+        const seg = req.segment;
+        const segKeys: string[] = [];
+        if (typeof seg.hotcache_key === "string" && seg.hotcache_key) {
+          segKeys.push(seg.hotcache_key);
+        }
+        if (seg.files && typeof seg.files === "object") {
+          for (const fname of Object.keys(seg.files)) {
+            segKeys.push(`index/segments/${seg.segment_id}/${fname}`);
+          }
+        }
+        const BATCH = 16;
+        for (let i = 0; i < segKeys.length; i += BATCH) {
+          const slice = segKeys.slice(i, i + BATCH);
+          const checks = await Promise.all(
+            slice.map(async (rel) => {
+              let head = await this.env.MEMEX_R2.head(tenantKey(tenant, rel));
+              if (!head) {
+                head = await this.env.MEMEX_R2.head(rel);
+              }
+              return head ? null : rel;
+            }),
+          );
+          const missing = checks.find((k) => k !== null);
+          if (missing) {
+            return jsonResponse(
+              { error: `referenced segment object ${missing} is missing from storage; rebuild and retry` },
               409,
             );
           }
@@ -829,13 +973,14 @@ export class MemexHubDO implements DurableObject {
         records_count: number;
         count: number;
       }> = [];
+      const textEncoder = new TextEncoder();
       for (const batch of req.session_records ?? []) {
         if (!batch.records?.length) continue;
         const serialized = JSON.stringify(batch.records);
         const recSha = await sha256Hex(serialized);
         let recordsJson = serialized;
         let recordsR2Key: string | null = null;
-        if (serialized.length > RECORD_LOG_INLINE_MAX_BYTES) {
+        if (textEncoder.encode(serialized).byteLength > RECORD_LOG_INLINE_MAX_BYTES) {
           const spillRel = `records/${now}-${randomHex(8)}.json`;
           await this.env.MEMEX_R2.put(tenantKey(tenant, spillRel), serialized, {
             httpMetadata: { contentType: "application/json" },
@@ -857,9 +1002,13 @@ export class MemexHubDO implements DurableObject {
       }
 
       // --- Synchronous SQLite critical section (ZERO awaits below!) ---
+      const commitNow = Date.now();
       if (opId) {
         const prior = this.sql
-          .exec<{ response_json: string }>("SELECT response_json FROM applied_ops WHERE op_id = ?", opId)
+          .exec<{ response_json: string }>(
+            "SELECT response_json FROM applied_ops WHERE op_id = ? AND op_kind = 'push'",
+            opId,
+          )
           .toArray();
         if (prior.length > 0) {
           return new Response(prior[0].response_json, {
@@ -869,26 +1018,38 @@ export class MemexHubDO implements DurableObject {
         }
       }
 
-      // Reject commit if ANY referenced blob is actively being reclaimed by orphan GC!
+      // Verify EVERY referenced blob STILL has an active unexpired reservation AND is NOT in
+      // `deleting_blobs` right at commit time! If the reservation expired while paused on a large
+      // spill OR was revoked by a force-sweep, reject with 409 so a deleted blob is NEVER committed!
       if (referencedShas.size > 0) {
         const deletingRows = this.sql
           .exec<{ sha256: string }>("SELECT sha256 FROM deleting_blobs")
           .toArray();
-        for (const row of deletingRows) {
-          if (referencedShas.has(row.sha256)) {
+        const deletingSet = new Set(deletingRows.map((r) => r.sha256));
+        const activeResRows = this.sql
+          .exec<{ sha256: string }>(
+            "SELECT sha256 FROM blob_reservations WHERE expires_ms > ?",
+            commitNow,
+          )
+          .toArray();
+        const activeResSet = new Set(activeResRows.map((r) => r.sha256));
+        for (const sha of referencedShas) {
+          if (deletingSet.has(sha) || !activeResSet.has(sha)) {
             return jsonResponse(
-              { error: `referenced blob ${row.sha256} is being reclaimed by GC; re-upload and retry` },
+              {
+                error: `referenced blob ${sha} reservation expired or was reclaimed by GC; re-upload and retry`,
+              },
               409,
             );
           }
         }
       }
 
-      // Validate publisher incarnation & revision to prevent stale/pruned pushes from recreating
-      // a deleted machine with only an incremental suffix!
+      // Validate publisher incarnation & revision (including conditional initial create and
+      // pruned-machine tombstone transitions!).
       const existingMachine = this.sql
-        .exec<{ incarnation: string; revision: number }>(
-          "SELECT incarnation, revision FROM machines WHERE machine_id = ?",
+        .exec<{ incarnation: string; revision: number; deleted: number }>(
+          "SELECT incarnation, revision, deleted FROM machines WHERE machine_id = ?",
           req.machine_id,
         )
         .toArray();
@@ -905,7 +1066,15 @@ export class MemexHubDO implements DurableObject {
         if (expectedInc) {
           return jsonResponse(
             {
-              error: `machine ${req.machine_id} no longer exists (expected incarnation ${expectedInc}); re-sync full baseline`,
+              error: `machine ${req.machine_id} does not exist (expected incarnation ${expectedInc}); reconcile push state`,
+            },
+            409,
+          );
+        }
+        if (expectedRev !== null && expectedRev !== 0) {
+          return jsonResponse(
+            {
+              error: `machine ${req.machine_id} does not exist (expected revision ${expectedRev}, remote 0)`,
             },
             409,
           );
@@ -913,15 +1082,51 @@ export class MemexHubDO implements DurableObject {
         if ((req.session_records ?? []).some((b: any) => Boolean(b.incremental))) {
           return jsonResponse(
             {
-              error: `cannot accept incremental session_records for unknown/pruned machine ${req.machine_id}; send full baseline`,
+              error: `cannot accept incremental session_records for unknown machine ${req.machine_id}; send full baseline`,
             },
             409,
           );
         }
         nextIncarnation = `inc_${randomHex(12)}`;
         nextRevision = 1;
+      } else if (existingMachine[0].deleted) {
+        const cur = existingMachine[0];
+        if (expectedInc !== cur.incarnation || expectedRev !== cur.revision) {
+          return jsonResponse(
+            {
+              error: `machine ${req.machine_id} was pruned at incarnation ${cur.incarnation} revision ${cur.revision}; reconcile push state and send full baseline`,
+            },
+            409,
+          );
+        }
+        if ((req.session_records ?? []).some((b: any) => Boolean(b.incremental))) {
+          return jsonResponse(
+            {
+              error: `cannot accept incremental session_records while recreating pruned machine ${req.machine_id}; send full baseline`,
+            },
+            409,
+          );
+        }
+        nextIncarnation = `inc_${randomHex(12)}`;
+        nextRevision = cur.revision + 1;
       } else {
         const cur = existingMachine[0];
+        if (expectedRev === 0) {
+          return jsonResponse(
+            {
+              error: `machine ${req.machine_id} already exists at revision ${cur.revision} (conditional create expected revision 0)`,
+            },
+            409,
+          );
+        }
+        if (expectedInc === null && expectedRev === null) {
+          return jsonResponse(
+            {
+              error: `machine ${req.machine_id} already exists at incarnation ${cur.incarnation} revision ${cur.revision}; explicit predecessor precondition required`,
+            },
+            409,
+          );
+        }
         if (expectedInc && cur.incarnation !== expectedInc) {
           return jsonResponse(
             {
@@ -965,7 +1170,7 @@ export class MemexHubDO implements DurableObject {
         );
       }
 
-      // Reject retired segment reintroduction on delayed retries
+      // Reject retired OR previously compacted-and-purged segment reintroduction!
       if (req.segment?.segment_id) {
         const retiredHit = this.sql
           .exec<{ segment_id: string }>(
@@ -973,25 +1178,32 @@ export class MemexHubDO implements DurableObject {
             req.segment.segment_id,
           )
           .toArray();
-        if (retiredHit.length > 0) {
+        const purgedHit = this.sql
+          .exec<{ segment_id: string }>(
+            "SELECT segment_id FROM cas_purged_segments WHERE segment_id = ?",
+            req.segment.segment_id,
+          )
+          .toArray();
+        if (retiredHit.length > 0 || purgedHit.length > 0) {
           return jsonResponse({ error: `segment ${req.segment.segment_id} is already retired` }, 409);
         }
       }
 
       this.sql.exec(
-        `INSERT INTO machines (machine_id, label, group_name, ephemeral, incarnation, revision, updated_ms)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO machines (machine_id, label, group_name, ephemeral, incarnation, revision, deleted, deleted_at_ms, updated_ms)
+         VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?)
          ON CONFLICT(machine_id) DO UPDATE SET
            label = excluded.label, group_name = excluded.group_name,
            ephemeral = excluded.ephemeral, incarnation = excluded.incarnation,
-           revision = excluded.revision, updated_ms = excluded.updated_ms`,
+           revision = excluded.revision, deleted = 0, deleted_at_ms = NULL,
+           updated_ms = excluded.updated_ms`,
         req.machine_id,
         req.label,
         req.group ?? null,
         req.ephemeral ? 1 : 0,
         nextIncarnation,
         nextRevision,
-        now,
+        commitNow,
       );
 
       for (const s of req.sessions ?? []) {
@@ -1026,15 +1238,19 @@ export class MemexHubDO implements DurableObject {
         );
       }
 
-      // Merge SQLite metadata with deterministic LWW tie-breaking and explicit deletion support
+      // Merge SQLite metadata with origin-qualified machine_id + deterministic LWW tie-breaking
       const meta = req.metadata;
       if (meta) {
         for (const p of meta.session_meta?.projects ?? []) {
           const del = p.deleted ? 1 : 0;
+          const mOwner =
+            typeof p.machine_id === "string" && p.machine_id.trim()
+              ? p.machine_id.trim()
+              : req.machine_id;
           this.sql.exec(
-            `INSERT INTO session_projects (source, session_id, project, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(source, session_id) DO UPDATE SET
+            `INSERT INTO session_projects (machine_id, source, session_id, project, updated_at, deleted)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
                project = excluded.project,
                updated_at = excluded.updated_at,
                deleted = excluded.deleted
@@ -1042,6 +1258,7 @@ export class MemexHubDO implements DurableObject {
                 OR (excluded.updated_at = session_projects.updated_at
                     AND (excluded.deleted > session_projects.deleted
                          OR (excluded.deleted = session_projects.deleted AND excluded.project > session_projects.project)))`,
+            mOwner,
             p.source,
             p.session_id,
             p.project,
@@ -1051,14 +1268,19 @@ export class MemexHubDO implements DurableObject {
         }
         for (const t of meta.session_meta?.tags ?? []) {
           const del = t.deleted ? 1 : 0;
+          const mOwner =
+            typeof t.machine_id === "string" && t.machine_id.trim()
+              ? t.machine_id.trim()
+              : req.machine_id;
           this.sql.exec(
-            `INSERT INTO session_tags (source, session_id, tag, created_at, deleted)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(source, session_id, tag) DO UPDATE SET
+            `INSERT INTO session_tags (machine_id, source, session_id, tag, created_at, deleted)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(machine_id, source, session_id, tag) DO UPDATE SET
                created_at = excluded.created_at,
                deleted = excluded.deleted
              WHERE excluded.created_at > session_tags.created_at
                 OR (excluded.created_at = session_tags.created_at AND excluded.deleted > session_tags.deleted)`,
+            mOwner,
             t.source,
             t.session_id,
             t.tag,
@@ -1206,14 +1428,14 @@ export class MemexHubDO implements DurableObject {
       const payloadJson = JSON.stringify(payloadObj);
       if (opId) {
         this.sql.exec(
-          "INSERT OR REPLACE INTO applied_ops (op_id, machine_id, response_json, created_ms) VALUES (?, ?, ?, ?)",
+          "INSERT OR REPLACE INTO applied_ops (op_id, op_kind, machine_id, response_json, created_ms) VALUES (?, 'push', ?, ?, ?)",
           opId,
           req.machine_id,
           payloadJson,
-          now,
+          commitNow,
         );
       }
-      this.sql.exec("DELETE FROM blob_reservations WHERE expires_ms <= ?", now);
+      this.sql.exec("DELETE FROM blob_reservations WHERE expires_ms <= ?", commitNow);
 
       // Trigger compaction only when small segments (excluding the 3 largest) exceed threshold
       const segBytes = this.sql
@@ -1413,6 +1635,11 @@ export class MemexHubDO implements DurableObject {
         ];
         await this.env.MEMEX_R2.delete(keys);
         objectsDeleted += keys.length;
+        this.sql.exec(
+          "INSERT OR REPLACE INTO cas_purged_segments (segment_id, purged_ms) VALUES (?, ?)",
+          row.segment_id,
+          Date.now(),
+        );
         this.sql.exec("DELETE FROM cas_retired_segments WHERE segment_id = ?", row.segment_id);
       }
 
@@ -1426,10 +1653,11 @@ export class MemexHubDO implements DurableObject {
     if (path === "/v1/metadata" && request.method === "GET") {
       const projects = this.sql
         .exec<any>(
-          "SELECT source, session_id, project, updated_at, deleted FROM session_projects ORDER BY source, session_id",
+          "SELECT machine_id, source, session_id, project, updated_at, deleted FROM session_projects ORDER BY machine_id, source, session_id",
         )
         .toArray()
         .map((r) => ({
+          machine_id: r.machine_id ?? "",
           source: r.source,
           session_id: r.session_id,
           project: r.project,
@@ -1438,10 +1666,11 @@ export class MemexHubDO implements DurableObject {
         }));
       const tags = this.sql
         .exec<any>(
-          "SELECT source, session_id, tag, created_at, deleted FROM session_tags ORDER BY source, session_id, tag",
+          "SELECT machine_id, source, session_id, tag, created_at, deleted FROM session_tags ORDER BY machine_id, source, session_id, tag",
         )
         .toArray()
         .map((r) => ({
+          machine_id: r.machine_id ?? "",
           source: r.source,
           session_id: r.session_id,
           tag: r.tag,
@@ -1492,7 +1721,7 @@ export class MemexHubDO implements DurableObject {
         let recJson: string = r.records_json;
         if (r.records_r2_key) {
           let obj = await this.env.MEMEX_R2.get(tenantKey(tenant, r.records_r2_key));
-          if (!obj && tenant === "default") {
+          if (!obj) {
             obj = await this.env.MEMEX_R2.get(r.records_r2_key);
           }
           if (!obj) {
@@ -1517,11 +1746,12 @@ export class MemexHubDO implements DurableObject {
         const parsedRecords = JSON.parse(recJson);
         if (
           !Array.isArray(parsedRecords) ||
-          (typeof r.records_count === "number" && parsedRecords.length !== r.records_count)
+          (typeof r.records_count === "number" && parsedRecords.length !== r.records_count) ||
+          (r.records_r2_key && parsedRecords.length === 0)
         ) {
           return jsonResponse(
             {
-              error: `corrupted record_log entry seq=${r.seq}: record count mismatch`,
+              error: `corrupted record_log entry seq=${r.seq}: record count mismatch or empty spill`,
             },
             500,
           );
@@ -1558,6 +1788,7 @@ export class MemexHubDO implements DurableObject {
           `SELECT m.machine_id, m.label, m.group_name, m.ephemeral, m.updated_ms,
                   COUNT(s.session_id) AS sessions, COALESCE(SUM(s.raw_bytes), 0) AS raw_bytes
            FROM machines m LEFT JOIN sessions s ON s.machine_id = m.machine_id
+           WHERE m.deleted = 0
            GROUP BY m.machine_id ORDER BY m.updated_ms DESC`,
         )
         .toArray();
@@ -1608,7 +1839,8 @@ export class MemexHubDO implements DurableObject {
                   s.cwd, s.started_at, s.last_at, s.message_count, s.raw_bytes, s.files_json
            FROM sessions s
            JOIN machines m ON m.machine_id = s.machine_id
-           LEFT JOIN session_projects p ON p.source = s.source AND p.session_id = s.session_id
+           LEFT JOIN session_projects p ON (p.machine_id = s.machine_id OR p.machine_id = '') AND p.source = s.source AND p.session_id = s.session_id
+           WHERE m.deleted = 0
            ORDER BY s.last_at DESC`,
         )
         .toArray();
@@ -1686,7 +1918,8 @@ export class MemexHubDO implements DurableObject {
                   s.started_at, s.last_at, s.message_count, s.files_json
            FROM sessions s
            JOIN machines m ON m.machine_id = s.machine_id
-           LEFT JOIN session_projects p ON p.source = s.source AND p.session_id = s.session_id`,
+           LEFT JOIN session_projects p ON (p.machine_id = s.machine_id OR p.machine_id = '') AND p.source = s.source AND p.session_id = s.session_id
+           WHERE m.deleted = 0`,
         )
         .toArray();
       const matches = [];
@@ -1738,13 +1971,19 @@ export class MemexHubDO implements DurableObject {
         dry_run?: boolean;
       };
       const dryRun = Boolean(req.dry_run);
-      const opId = typeof req.op_id === "string" && req.op_id.trim() ? req.op_id.trim() : null;
+      if (typeof req.op_id === "string" && req.op_id.trim() === "") {
+        return jsonResponse({ error: "op_id cannot be blank or whitespace" }, 400);
+      }
+      const opId = typeof req.op_id === "string" ? req.op_id.trim() : null;
       const now = Date.now();
 
       // Idempotent prune receipt: retries of a lost-response prune NEVER delete another machine!
       if (opId && !dryRun) {
         const prior = this.sql
-          .exec<{ response_json: string }>("SELECT response_json FROM applied_ops WHERE op_id = ?", opId)
+          .exec<{ response_json: string }>(
+            "SELECT response_json FROM applied_ops WHERE op_id = ? AND op_kind = 'prune'",
+            opId,
+          )
           .toArray();
         if (prior.length > 0) {
           return new Response(prior[0].response_json, {
@@ -1765,58 +2004,137 @@ export class MemexHubDO implements DurableObject {
       if (req.sweep_orphans) {
         const graceMs = req.force_sweep ? 0 : ORPHAN_UPLOAD_GRACE_MS;
         const blobPrefix = tenantKey(tenant, "blobs/");
-        let cursor: string | undefined;
-        let deleted = 0;
-        do {
-          const listed = await this.env.MEMEX_R2.list({ prefix: blobPrefix, cursor });
-          // Synchronous SQLite fence: compute live + unexpired reserved SHAs and mark orphans as
-          // `deleting_blobs` BEFORE awaiting `R2.delete`, so no push can commit a ref to a blob
-          // mid-deletion!
-          const checkNow = Date.now();
-          this.sql.exec("DELETE FROM blob_reservations WHERE expires_ms <= ?", checkNow);
-          const liveShas = this.collectLiveBlobShas();
-          const reservedRows = this.sql
-            .exec<{ sha256: string }>("SELECT sha256 FROM blob_reservations WHERE expires_ms > ?", checkNow)
+        const sweepId = `sw_${randomHex(12)}`;
+        const lockTtlMs = 120_000;
+
+        // Exclusive single-owner GC lock: prevents overlapping sweeps from clobbering each
+        // other's `deleting_blobs` markers, and safely finishes/reclaims any stranded markers
+        // from a previously crashed sweep!
+        if (!dryRun) {
+          const existingLock = this.sql
+            .exec<{ sweep_id: string; expires_ms: number }>(
+              "SELECT sweep_id, expires_ms FROM gc_locks WHERE lock_key = 'orphan_sweep'",
+            )
             .toArray();
-          const reservedShas = new Set(reservedRows.map((r) => r.sha256));
+          if (existingLock.length > 0 && existingLock[0].expires_ms > now) {
+            return jsonResponse(
+              { error: "another orphan sweep is already in progress; retry later" },
+              409,
+            );
+          }
+          this.sql.exec(
+            "INSERT OR REPLACE INTO gc_locks (lock_key, sweep_id, acquired_ms, expires_ms) VALUES ('orphan_sweep', ?, ?, ?)",
+            sweepId,
+            now,
+            now + lockTtlMs,
+          );
+        }
 
-          const orphanEntries = listed.objects
-            .map((o) => ({
-              key: o.key,
-              sha: o.key.slice(blobPrefix.length).replace(/\.zst$/, ""),
-              uploadedMs: o.uploaded instanceof Date ? o.uploaded.getTime() : 0,
-            }))
-            .filter((o) => {
-              if (liveShas.has(o.sha)) return false;
-              if (!req.force_sweep && reservedShas.has(o.sha)) return false;
-              return graceMs === 0 || checkNow - o.uploadedMs >= graceMs;
-            });
-
-          if (!dryRun && orphanEntries.length > 0) {
-            for (const o of orphanEntries) {
-              this.sql.exec(
-                "INSERT OR REPLACE INTO deleting_blobs (sha256, started_ms) VALUES (?, ?)",
-                o.sha,
-                checkNow,
-              );
-            }
-            try {
-              await this.env.MEMEX_R2.delete(orphanEntries.map((o) => o.key));
-              deleted += orphanEntries.length;
-            } finally {
-              for (const o of orphanEntries) {
-                this.sql.exec("DELETE FROM deleting_blobs WHERE sha256 = ?", o.sha);
+        let deleted = 0;
+        try {
+          // Recover any stranded `deleting_blobs` left behind by a prior crashed sweep before
+          // clearing their markers (guaranteeing no half-deleted object resurrects!).
+          if (!dryRun) {
+            const stranded = this.sql
+              .exec<{ sha256: string; sweep_id: string }>(
+                "SELECT sha256, sweep_id FROM deleting_blobs WHERE sweep_id != ?",
+                sweepId,
+              )
+              .toArray();
+            if (stranded.length > 0) {
+              const liveNow = this.collectLiveBlobShas();
+              const toFinish = stranded.filter((s) => !liveNow.has(s.sha256));
+              if (toFinish.length > 0) {
+                await this.env.MEMEX_R2.delete(toFinish.map((s) => tenantKey(tenant, `blobs/${s.sha256}.zst`)));
+                deleted += toFinish.length;
+              }
+              for (const s of stranded) {
+                this.sql.exec(
+                  "DELETE FROM deleting_blobs WHERE sha256 = ? AND sweep_id = ?",
+                  s.sha256,
+                  s.sweep_id,
+                );
               }
             }
-          } else {
-            deleted += orphanEntries.length;
           }
-          cursor = listed.truncated ? listed.cursor : undefined;
-        } while (cursor);
+
+          let cursor: string | undefined;
+          do {
+            const listed = await this.env.MEMEX_R2.list({ prefix: blobPrefix, cursor });
+            const checkNow = Date.now();
+            if (!dryRun) {
+              // Refresh our exclusive GC lock lease across paginated listings.
+              this.sql.exec(
+                "UPDATE gc_locks SET expires_ms = ? WHERE lock_key = 'orphan_sweep' AND sweep_id = ?",
+                checkNow + lockTtlMs,
+                sweepId,
+              );
+            }
+            this.sql.exec("DELETE FROM blob_reservations WHERE expires_ms <= ?", checkNow);
+            const liveShas = this.collectLiveBlobShas();
+            const reservedRows = this.sql
+              .exec<{ sha256: string }>(
+                "SELECT sha256 FROM blob_reservations WHERE expires_ms > ?",
+                checkNow,
+              )
+              .toArray();
+            const reservedShas = new Set(reservedRows.map((r) => r.sha256));
+
+            const orphanEntries = listed.objects
+              .map((o) => ({
+                key: o.key,
+                sha: o.key.slice(blobPrefix.length).replace(/\.zst$/, ""),
+                uploadedMs: o.uploaded instanceof Date ? o.uploaded.getTime() : 0,
+              }))
+              .filter((o) => {
+                if (liveShas.has(o.sha)) return false;
+                if (!req.force_sweep && reservedShas.has(o.sha)) return false;
+                return graceMs === 0 || checkNow - o.uploadedMs >= graceMs;
+              });
+
+            if (!dryRun && orphanEntries.length > 0) {
+              for (const o of orphanEntries) {
+                // Under force_sweep, synchronously revoke any active reservation so an in-flight
+                // push sees its reservation gone at commit time and rejects with 409!
+                if (req.force_sweep) {
+                  this.sql.exec("DELETE FROM blob_reservations WHERE sha256 = ?", o.sha);
+                }
+                this.sql.exec(
+                  "INSERT OR REPLACE INTO deleting_blobs (sha256, sweep_id, started_ms) VALUES (?, ?, ?)",
+                  o.sha,
+                  sweepId,
+                  checkNow,
+                );
+              }
+              try {
+                await this.env.MEMEX_R2.delete(orphanEntries.map((o) => o.key));
+                deleted += orphanEntries.length;
+              } finally {
+                for (const o of orphanEntries) {
+                  this.sql.exec(
+                    "DELETE FROM deleting_blobs WHERE sha256 = ? AND sweep_id = ?",
+                    o.sha,
+                    sweepId,
+                  );
+                }
+              }
+            } else {
+              deleted += orphanEntries.length;
+            }
+            cursor = listed.truncated ? listed.cursor : undefined;
+          } while (cursor);
+        } finally {
+          if (!dryRun) {
+            this.sql.exec(
+              "DELETE FROM gc_locks WHERE lock_key = 'orphan_sweep' AND sweep_id = ?",
+              sweepId,
+            );
+          }
+        }
         const sweepResp = { dry_run: dryRun, machines_deleted: [], objects_deleted: deleted };
         if (opId && !dryRun) {
           this.sql.exec(
-            "INSERT OR REPLACE INTO applied_ops (op_id, machine_id, response_json, created_ms) VALUES (?, NULL, ?, ?)",
+            "INSERT OR REPLACE INTO applied_ops (op_id, op_kind, machine_id, response_json, created_ms) VALUES (?, 'prune', NULL, ?, ?)",
             opId,
             JSON.stringify(sweepResp),
             Date.now(),
@@ -1840,7 +2158,9 @@ export class MemexHubDO implements DurableObject {
       const cutoff =
         typeof req.older_than_days === "number" ? now - req.older_than_days * 86_400_000 : null;
       const mrows = this.sql
-        .exec<any>("SELECT machine_id, label, group_name, ephemeral, updated_ms FROM machines")
+        .exec<any>(
+          "SELECT machine_id, label, group_name, ephemeral, updated_ms FROM machines WHERE deleted = 0",
+        )
         .toArray();
       const passesFilters = (m: any) => {
         if (req.ephemeral_only && !m.ephemeral) return false;
@@ -1898,17 +2218,25 @@ export class MemexHubDO implements DurableObject {
             mid,
             now,
           );
-          this.sql.exec("DELETE FROM applied_ops WHERE machine_id = ?", mid);
+          this.sql.exec("DELETE FROM session_projects WHERE machine_id = ?", mid);
+          this.sql.exec("DELETE FROM session_tags WHERE machine_id = ?", mid);
           this.sql.exec("DELETE FROM usage_rollups WHERE machine_id = ?", mid);
           this.sql.exec("DELETE FROM artifacts WHERE machine_id = ?", mid);
           this.sql.exec("DELETE FROM sessions WHERE machine_id = ?", mid);
-          this.sql.exec("DELETE FROM machines WHERE machine_id = ?", mid);
+          // Retain durable machine deletion tombstone (advancing `revision`) and keep historical
+          // `applied_ops` so delayed initial pushes can NEVER resurrect a pruned machine!
+          this.sql.exec(
+            "UPDATE machines SET deleted = 1, revision = revision + 1, deleted_at_ms = ?, updated_ms = ? WHERE machine_id = ?",
+            now,
+            now,
+            mid,
+          );
         }
       }
       const respObj = { dry_run: dryRun, machines_deleted: victims, objects_deleted: victims.length };
       if (opId && !dryRun) {
         this.sql.exec(
-          "INSERT OR REPLACE INTO applied_ops (op_id, machine_id, response_json, created_ms) VALUES (?, NULL, ?, ?)",
+          "INSERT OR REPLACE INTO applied_ops (op_id, op_kind, machine_id, response_json, created_ms) VALUES (?, 'prune', NULL, ?, ?)",
           opId,
           JSON.stringify(respObj),
           now,

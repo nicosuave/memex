@@ -212,8 +212,28 @@ pub(super) struct TargetPushState {
 
 /// Reconcile local `TargetPushState` against authoritative remote `GET /v1/push/state` BEFORE
 /// checking idle digests or preparing deltas:
+/// Lightweight lexical index freshness watermark (reads `<index>/CURRENT` generation pointer
+/// when present, without opening Tantivy) so daemon ticks immediately notice newly ingested
+/// in-place rewrites even when session message counts and timestamps did not change.
+pub(super) fn local_index_watermark(paths: &Paths) -> String {
+    let current = paths.index.join("CURRENT");
+    if let Ok(text) = fs::read_to_string(&current) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let meta = paths.index.join("meta.json");
+    if let Ok(m) = fs::metadata(&meta) {
+        return format!("meta:{}:{}", m.len(), meta_mtime_ms(&m));
+    }
+    "none".to_string()
+}
+
+/// Reconcile local `push-state.json` against `GET /v1/push/state` BEFORE any idle short-circuit:
 /// - Resets cached state if `server_epoch` changed.
-/// - Reconciles any ambiguous `pending_op` (advancing local state if it actually committed!).
+/// - Reconciles any ambiguous `pending_op` ONLY when the applied receipt's `(incarnation, revision)`
+///   exactly matches the current remote head (never trusting superseded fingerprints!).
 /// - Detects remote machine prune / incarnation / revision mismatch and invalidates stale baselines!
 pub(super) fn reconcile_remote_push_state(
     paths: &Paths,
@@ -249,21 +269,30 @@ pub(super) fn reconcile_remote_push_state(
     }
 
     // 2. Reconcile any ambiguous `pending_op` (lost acknowledgement) BEFORE idle short-circuit!
+    //    Adopt pending fingerprints ONLY if the applied receipt's incarnation & revision EXACTLY
+    //    match the current live remote head and server projections are caught up. If another
+    //    writer advanced the machine or it was pruned, invalidate local baseline completely!
     if let Some(pending) = target.pending_op.clone() {
         if let Some(ref applied) = remote.op_applied {
-            target.last_hub_corpus_digest = Some(pending.corpus_digest);
-            for (k, fp, ids) in pending.new_fingerprints {
-                target.hub_session_fingerprints.insert(k.clone(), fp);
-                target.hub_session_pushed_ids.insert(k, ids);
+            let exact_head_match = remote.exists
+                && remote.projections_caught_up
+                && applied.incarnation.is_some()
+                && applied.incarnation == remote.incarnation
+                && applied.revision == remote.revision;
+            if exact_head_match {
+                target.last_hub_corpus_digest = Some(pending.corpus_digest);
+                for (k, fp, ids) in pending.new_fingerprints {
+                    target.hub_session_fingerprints.insert(k.clone(), fp);
+                    target.hub_session_pushed_ids.insert(k, ids);
+                }
+                target.machine_incarnation = remote.incarnation.clone();
+                target.machine_revision = remote.revision;
+            } else {
+                target.last_hub_corpus_digest = None;
+                target.hub_session_fingerprints.clear();
+                target.hub_session_pushed_ids.clear();
+                had_baseline_reset = true;
             }
-            if let Some(inc) = applied
-                .incarnation
-                .clone()
-                .or_else(|| remote.incarnation.clone())
-            {
-                target.machine_incarnation = Some(inc);
-            }
-            target.machine_revision = applied.revision.max(remote.revision);
             target.pending_op = None;
             state_dirty = true;
         } else if !remote.exists {
@@ -272,18 +301,25 @@ pub(super) fn reconcile_remote_push_state(
         }
     }
 
-    // 3. Detect remote prune or incarnation/revision drift!
+    // 3. Detect remote prune (including machine tombstone) or incarnation/revision drift!
     if !remote.exists {
-        if target.machine_incarnation.is_some()
-            || target.last_hub_corpus_digest.is_some()
+        let want_inc = if remote.deleted {
+            remote.incarnation.clone()
+        } else {
+            None
+        };
+        let want_rev = if remote.deleted { remote.revision } else { 0 };
+        if target.last_hub_corpus_digest.is_some()
             || !target.hub_session_fingerprints.is_empty()
+            || target.machine_incarnation != want_inc
+            || target.machine_revision != want_rev
         {
             target.last_hub_corpus_digest = None;
             target.pending_op = None;
             target.hub_session_fingerprints.clear();
             target.hub_session_pushed_ids.clear();
-            target.machine_incarnation = None;
-            target.machine_revision = 0;
+            target.machine_incarnation = want_inc;
+            target.machine_revision = want_rev;
             state_dirty = true;
             had_baseline_reset = true;
         }
@@ -912,14 +948,15 @@ pub fn push_to_hub(
         options.settle_secs,
         &mut report,
     )?;
-    let local_meta = super::meta::collect_local_metadata(paths)?;
+    let local_meta = super::meta::collect_local_metadata(paths, &identity.uuid)?;
     let meta_digest = local_meta.digest();
+    let idx_watermark = local_index_watermark(paths);
 
     let corpus_digest = compute_corpus_digest(
         &identity,
         options,
         &format!(
-            "{}:{}:{meta_digest}",
+            "{}:{}:{idx_watermark}:{meta_digest}",
             client.token_fingerprint(),
             target_state.server_epoch.as_deref().unwrap_or(""),
         ),
@@ -927,6 +964,7 @@ pub fn push_to_hub(
         &collected_files,
     );
     if remote_state.exists
+        && remote_state.projections_caught_up
         && target_state.last_hub_corpus_digest.as_deref() == Some(corpus_digest.as_str())
     {
         report.sessions_total = sessions_by_key.len();
@@ -974,10 +1012,18 @@ pub fn push_to_hub(
                 None
             };
 
-        let expected_incarnation = target_state.machine_incarnation.clone();
-        let expected_revision = expected_incarnation
-            .as_ref()
-            .map(|_| target_state.machine_revision);
+        // Always send an explicit predecessor precondition:
+        // - Brand-new machine: `expected_incarnation = None, expected_revision = Some(0)`
+        // - Pruned tombstone or live machine: exact `(incarnation, revision)` from `/v1/push/state`!
+        let (expected_incarnation, expected_revision) =
+            if remote_state.exists || remote_state.deleted {
+                (
+                    target_state.machine_incarnation.clone(),
+                    Some(target_state.machine_revision),
+                )
+            } else {
+                (None, Some(0))
+            };
         let op_id = next_or_reuse_op_id(
             target_state,
             &corpus_digest,
