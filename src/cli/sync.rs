@@ -666,6 +666,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
                 publish_index: config.sync.publish_index(),
                 raw_only: args.raw_only,
                 dry_run: args.dry_run,
+                settle_secs: 0,
             };
             let report = if is_hub_url(&url) {
                 let client = HubClient::new(&url, token)?;

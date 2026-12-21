@@ -1115,3 +1115,221 @@ fn hub_native_federation_and_concurrent_burst_sandboxes() {
     .unwrap();
     assert!(ctx_out.to_string().contains("cobalt_wave_token_5"));
 }
+
+#[test]
+fn hub_idle_push_writes_nothing_and_reclaims_superseded_blobs() {
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let hub_url = format!("http://{addr}");
+
+    let hub_home = tempfile::tempdir().unwrap();
+    let hub_root = hub_home.path().join("hub-memex");
+    let hub_claude = hub_home.path().join("claude");
+    let hub_codex = hub_home.path().join("codex");
+
+    let tok: Value = serde_json::from_str(&run_ok(
+        memex_cmd(hub_home.path(), &hub_claude, &hub_codex).args([
+            "sync",
+            "token",
+            "create",
+            "--name",
+            "ssd-check",
+            "--role",
+            "admin",
+            "--root",
+            hub_root.to_str().unwrap(),
+            "--json",
+        ]),
+    ))
+    .unwrap();
+    let secret = tok["secret"].as_str().unwrap().to_string();
+
+    let server = memex_cmd(hub_home.path(), &hub_claude, &hub_codex)
+        .args([
+            "sync",
+            "serve",
+            "--listen",
+            &addr.to_string(),
+            "--root",
+            hub_root.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn hub");
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = ChildGuard(server);
+
+    let client = memex::sync::client::HubClient::new(&hub_url, Some(secret.clone())).unwrap();
+    let mut ready = false;
+    for _ in 0..40 {
+        if client.health().is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "hub did not become healthy");
+
+    let mac_home = tempfile::tempdir().unwrap();
+    let mac_root = mac_home.path().join("memex");
+    let mac_claude = mac_home.path().join("claude");
+    let mac_codex = mac_home.path().join("codex");
+    let sid = "99999999-1111-2222-3333-444444444444";
+    let transcript = write_claude_session(
+        &mac_claude,
+        "-Users-dev-ssd",
+        sid,
+        "/Users/dev/ssd",
+        "Check initial_ssd_turn_alpha",
+        "Confirmed initial_ssd_turn_alpha ok.",
+    );
+
+    // 1. Initial push uploads 1 blob and indexes records.
+    let push1: Value = serde_json::from_str(&run_ok(
+        memex_cmd(mac_home.path(), &mac_claude, &mac_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &secret)
+            .env("MEMEX_SYNC_LABEL", "mac-ssd")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                mac_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(push1["files_uploaded"].as_u64(), Some(1));
+    assert!(push1["records_indexed"].as_u64().unwrap() >= 2);
+
+    let state_path = mac_root.join("sync").join("push-state.json");
+    let hub_db_path = hub_root.join("sync").join("hub").join("hub.sqlite");
+    let hub_wal_path = hub_root.join("sync").join("hub").join("hub.sqlite-wal");
+    let blobs_dir = hub_root.join("sync").join("hub").join("blobs");
+
+    fn list_blob_files(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    out.extend(list_blob_files(&p));
+                } else if p.extension().and_then(|e| e.to_str()) == Some("zst") {
+                    out.push(p);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    let blobs_before = list_blob_files(&blobs_dir);
+    assert_eq!(blobs_before.len(), 1, "expected exactly 1 blob after push1");
+    let old_blob = blobs_before[0].clone();
+
+    let state_mtime_before = fs::metadata(&state_path).unwrap().modified().unwrap();
+    let hub_db_mtime_before = fs::metadata(&hub_db_path).unwrap().modified().unwrap();
+    let hub_wal_mtime_before = fs::metadata(&hub_wal_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    std::thread::sleep(Duration::from_millis(50));
+
+    // 2. Idle second push must do 0 HTTP calls and 0 disk writes to push-state.json or hub.sqlite!
+    let push2: Value = serde_json::from_str(&run_ok(
+        memex_cmd(mac_home.path(), &mac_claude, &mac_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &secret)
+            .env("MEMEX_SYNC_LABEL", "mac-ssd")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                mac_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(push2["files_uploaded"].as_u64(), Some(0));
+    assert_eq!(push2["index_unchanged"].as_bool(), Some(true));
+    assert_eq!(
+        fs::metadata(&state_path).unwrap().modified().unwrap(),
+        state_mtime_before,
+        "idle push must not rewrite push-state.json"
+    );
+    assert_eq!(
+        fs::metadata(&hub_db_path).unwrap().modified().unwrap(),
+        hub_db_mtime_before,
+        "idle push must not write hub.sqlite"
+    );
+    assert_eq!(
+        fs::metadata(&hub_wal_path)
+            .ok()
+            .and_then(|m| m.modified().ok()),
+        hub_wal_mtime_before,
+        "idle push must not write hub.sqlite-wal"
+    );
+
+    // 3. Append a new turn to the transcript and push again: hub must auto-reclaim the old blob!
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("{sid}-u2"),
+                "sessionId": sid,
+                "cwd": "/Users/dev/ssd",
+                "timestamp": "2026-04-12T10:05:00Z",
+                "message": { "role": "user", "content": "Follow-up ssd_turn_beta" }
+            })
+        )
+        .unwrap();
+    }
+
+    let push3: Value = serde_json::from_str(&run_ok(
+        memex_cmd(mac_home.path(), &mac_claude, &mac_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &secret)
+            .env("MEMEX_SYNC_LABEL", "mac-ssd")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                mac_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(push3["files_uploaded"].as_u64(), Some(1));
+    assert!(push3["records_indexed"].as_u64().unwrap() >= 3);
+
+    let blobs_after = list_blob_files(&blobs_dir);
+    assert_eq!(
+        blobs_after.len(),
+        1,
+        "superseded blob must be auto-reclaimed on hub; found {blobs_after:?}"
+    );
+    assert_ne!(
+        blobs_after[0], old_blob,
+        "expected new blob to replace superseded blob"
+    );
+    assert!(!old_blob.exists(), "old blob file must be removed");
+}

@@ -46,6 +46,10 @@ pub struct PushOptions {
     pub publish_index: bool,
     pub raw_only: bool,
     pub dry_run: bool,
+    /// Defer actively-written files whose mtime is newer than `now - settle_secs` (used by
+    /// background daemon ticks to avoid re-uploading streaming transcripts every 30s).
+    /// Set to `0` for explicit CLI `memex sync push`.
+    pub settle_secs: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -85,12 +89,17 @@ struct TargetPushState {
     /// Cached `(filename -> (size, sha256))` for immutable Tantivy segment files.
     #[serde(default)]
     segment_hashes: HashMap<String, (u64, String)>,
-    /// Cached `(origin_path -> (raw_size, mtime_ms, sha256, compressed_size))` for raw files.
+    /// Cached `(origin_path -> (stat_size, stat_mtime_ms, sha256, compressed_size))` for raw files
+    /// (for SQLite files, `stat_size` and `stat_mtime_ms` combine main DB + `-wal` + `-shm`).
     #[serde(default)]
     raw_files: HashMap<String, (u64, i64, String, u64)>,
     /// Cached `("source:session_id" -> fingerprint)` last pushed to a hub.
     #[serde(default)]
     hub_session_fingerprints: HashMap<String, String>,
+    /// Digest of the last corpus + metadata pushed to this hub; when unchanged, idle ticks do
+    /// 0 HTTP calls and 0 disk writes to `push-state.json`.
+    #[serde(default)]
+    last_hub_corpus_digest: Option<String>,
 }
 
 struct PushLock {
@@ -143,11 +152,14 @@ struct CollectedFile {
     origin_path: String,
     rel_hint: Option<String>,
     raw_size: u64,
+    stat_size: u64,
     mtime_ms: i64,
     compressed_origin: bool,
     sha256: String,
     compressed: Option<Vec<u8>>,
     cached_compressed_size: Option<u64>,
+    pinned_streaming: bool,
+    snapshotted_sqlite: bool,
 }
 
 /// Push local sessions + parsed records to a running `memex sync serve` hub (`http://`/`https://`).
@@ -172,8 +184,28 @@ pub fn push_to_hub(
         ..Default::default()
     };
 
-    let (mut sessions_by_key, collected_files) =
-        collect_local_corpus(paths, config, target_state, &mut report)?;
+    let (mut sessions_by_key, collected_files) = collect_local_corpus(
+        paths,
+        config,
+        target_state,
+        options.settle_secs,
+        &mut report,
+    )?;
+
+    let corpus_digest = compute_corpus_digest(
+        &identity,
+        options,
+        &client.token_fingerprint(),
+        &sessions_by_key,
+        &collected_files,
+    );
+    if target_state.last_hub_corpus_digest.as_deref() == Some(corpus_digest.as_str()) {
+        report.sessions_total = sessions_by_key.len();
+        report.files_total = collected_files.len();
+        report.files_reused = collected_files.len();
+        report.index_unchanged = true;
+        return Ok(report);
+    }
 
     // Deduplicate blob checks with one POST /v1/blobs/check.
     let unique_shas: Vec<String> = {
@@ -234,7 +266,7 @@ pub fn push_to_hub(
         target_state.raw_files.insert(
             file.origin_path.clone(),
             (
-                file.raw_size,
+                file.stat_size,
                 file.mtime_ms,
                 file.sha256.clone(),
                 compressed_size,
@@ -308,6 +340,7 @@ pub fn push_to_hub(
         for (k, fp) in new_fingerprints {
             target_state.hub_session_fingerprints.insert(k, fp);
         }
+        target_state.last_hub_corpus_digest = Some(corpus_digest);
         save_push_state(paths, &state);
     }
 
@@ -354,8 +387,13 @@ pub fn push(
         ..Default::default()
     };
 
-    let (mut sessions_by_key, collected_files) =
-        collect_local_corpus(paths, config, target_state, &mut report)?;
+    let (mut sessions_by_key, collected_files) = collect_local_corpus(
+        paths,
+        config,
+        target_state,
+        options.settle_secs,
+        &mut report,
+    )?;
 
     // Check which distinct blob keys already exist in S3/file store concurrently.
     let mut unique_keys: Vec<String> = Vec::new();
@@ -427,7 +465,7 @@ pub fn push(
         target_state.raw_files.insert(
             file.origin_path.clone(),
             (
-                file.raw_size,
+                file.stat_size,
                 file.mtime_ms,
                 file.sha256.clone(),
                 compressed_size,
@@ -532,9 +570,6 @@ pub fn push(
         };
         let json = serde_json::to_vec_pretty(&manifest)?;
         store.put(&manifest_key(&manifest.machine_id), json)?;
-    }
-
-    if !options.dry_run {
         save_push_state(paths, &state);
     }
 
@@ -546,11 +581,95 @@ type CollectedCorpus = (
     Vec<CollectedFile>,
 );
 
+fn meta_mtime_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Combined stat stamp for a SQLite database including its `-wal` and `-shm` sidecar files.
+/// Whenever any of the three files grows or changes mtime, the stamp changes; when all three
+/// are untouched, we skip opening SQLite and avoid writing a `/tmp` online backup.
+fn sqlite_stat_stamp(db_path: &Path, main_meta: &fs::Metadata) -> (u64, i64) {
+    let mut total_size = main_meta.len();
+    let mut max_mtime = meta_mtime_ms(main_meta);
+    let base = db_path.as_os_str();
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = base.to_os_string();
+        sidecar.push(suffix);
+        if let Ok(meta) = fs::metadata(Path::new(&sidecar)) {
+            total_size = total_size.saturating_add(meta.len());
+            max_mtime = max_mtime.max(meta_mtime_ms(&meta));
+        }
+    }
+    (total_size, max_mtime)
+}
+
+/// Compute a deterministic digest of the exact payload that `push_to_hub` would send.
+/// If this equals `target_state.last_hub_corpus_digest`, an idle tick does 0 HTTP calls
+/// and 0 writes to `push-state.json`.
+fn compute_corpus_digest(
+    identity: &MachineIdentity,
+    options: &PushOptions,
+    token_fingerprint: &str,
+    sessions_by_key: &BTreeMap<(String, String), ArchivedSession>,
+    collected_files: &[CollectedFile],
+) -> String {
+    let mut files_by_session: HashMap<&(String, String), Vec<&CollectedFile>> = HashMap::new();
+    for f in collected_files {
+        files_by_session.entry(&f.session_key).or_default().push(f);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(identity.uuid.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(identity.label.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(options.group.as_deref().unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update([options.ephemeral as u8, options.raw_only as u8]);
+    hasher.update(token_fingerprint.as_bytes());
+    hasher.update(b"\n");
+
+    for (key, session) in sessions_by_key {
+        let mut files = files_by_session.remove(key).unwrap_or_default();
+        files.sort_by(|a, b| a.origin_path.cmp(&b.origin_path));
+        let any_pinned = files.iter().any(|f| f.pinned_streaming);
+
+        hasher.update(session.source.as_bytes());
+        hasher.update(b":");
+        hasher.update(session.session_id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(session.title.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"|");
+        hasher.update(session.project.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"|");
+        hasher.update(session.cwd.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"|");
+        if !any_pinned {
+            hasher.update(session.last_at.to_le_bytes());
+            hasher.update(session.message_count.to_le_bytes());
+        }
+        let fp_input: String = files
+            .iter()
+            .map(|f| format!("{}:{}", f.origin_path, f.sha256))
+            .collect::<Vec<_>>()
+            .join("|");
+        let fp = super::sha256_hex(fp_input.as_bytes());
+        hasher.update(fp.as_bytes());
+        hasher.update(b"\n");
+    }
+
+    format!("{:x}", hasher.finalize())
+}
+
 /// Collect local sessions and hash/snapshot changed files (including SQLite-backed sources!).
 fn collect_local_corpus(
     paths: &Paths,
     config: &UserConfig,
     target_state: &TargetPushState,
+    settle_secs: u64,
     report: &mut PushReport,
 ) -> Result<CollectedCorpus> {
     let expanded_excludes =
@@ -567,12 +686,16 @@ fn collect_local_corpus(
         disk_path: PathBuf,
         origin_path: String,
         is_sqlite: bool,
-        raw_size: u64,
+        stat_size: u64,
         mtime_ms: i64,
+        /// When a file is actively streaming within `settle_secs` and we already pushed an
+        /// older quiet snapshot, pin the cached entry so we don't churn uploads/hashes mid-turn.
+        pinned_cached: Option<(u64, i64, String, u64)>,
     }
 
+    let now_ms = super::now_ms();
+    let settle_ms = (settle_secs as i64).saturating_mul(1000);
     let mut pending = Vec::new();
-    let mut captured_dbs: HashSet<PathBuf> = HashSet::new();
 
     for row in rows {
         let source_path = Path::new(&row.source_path);
@@ -598,6 +721,28 @@ fn collect_local_corpus(
         let Ok(meta) = fs::metadata(&disk_path) else {
             report.non_file_sessions_skipped += 1;
             continue;
+        };
+
+        let (stat_size, mtime_ms) = if is_sqlite {
+            sqlite_stat_stamp(&disk_path, &meta)
+        } else {
+            (meta.len(), meta_mtime_ms(&meta))
+        };
+
+        let origin_str = disk_path.to_string_lossy().into_owned();
+        let cached_entry = target_state.raw_files.get(&origin_str).cloned();
+        let is_actively_streaming =
+            settle_ms > 0 && mtime_ms > 0 && now_ms.saturating_sub(mtime_ms) < settle_ms;
+
+        // If a brand-new transcript is actively streaming during a daemon tick, wait until it
+        // settles instead of pushing partial half-written turns every 30s.
+        if is_actively_streaming && cached_entry.is_none() {
+            continue;
+        }
+        let pinned_cached = if is_actively_streaming {
+            cached_entry
+        } else {
+            None
         };
 
         let source_label = row.source.storage_label().to_string();
@@ -646,7 +791,6 @@ fn collect_local_corpus(
             entry.message_count = entry.message_count.saturating_add(row.message_count);
         }
 
-        let origin_str = disk_path.to_string_lossy().into_owned();
         if !seen_paths
             .entry(session_key.clone())
             .or_default()
@@ -655,29 +799,20 @@ fn collect_local_corpus(
             continue;
         }
 
-        if is_sqlite && captured_dbs.insert(disk_path.clone()) {
-            report.sqlite_snapshots_captured += 1;
-        }
-
-        let mtime_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-
         pending.push(PendingFile {
             session_key,
             source: row.source,
             disk_path,
             origin_path: origin_str,
             is_sqlite,
-            raw_size: meta.len(),
+            stat_size,
             mtime_ms,
+            pinned_cached,
         });
     }
 
-    // Hash unchanged files from stat cache; hash/snapshot changed files in parallel!
+    // Hash unchanged files (including SQLite via main + -wal + -shm stamp!) from stat cache;
+    // hash/snapshot changed files in parallel!
     let collected: Result<Vec<CollectedFile>> = pending
         .into_par_iter()
         .map(|item| -> Result<CollectedFile> {
@@ -688,22 +823,41 @@ fn collect_local_corpus(
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("zst"));
             let rel_hint = compute_rel_hint(item.source, &item.disk_path);
 
-            if !item.is_sqlite
-                && let Some((cached_size, cached_mtime, cached_sha, cached_comp)) =
-                    target_state.raw_files.get(&item.origin_path)
-                && *cached_size == item.raw_size
+            if let Some((cached_size, cached_mtime, cached_sha, cached_comp)) = item.pinned_cached {
+                return Ok(CollectedFile {
+                    session_key: item.session_key,
+                    origin_path: item.origin_path,
+                    rel_hint,
+                    raw_size: cached_size,
+                    stat_size: cached_size,
+                    mtime_ms: cached_mtime,
+                    compressed_origin,
+                    sha256: cached_sha,
+                    compressed: None,
+                    cached_compressed_size: Some(cached_comp),
+                    pinned_streaming: true,
+                    snapshotted_sqlite: false,
+                });
+            }
+
+            if let Some((cached_size, cached_mtime, cached_sha, cached_comp)) =
+                target_state.raw_files.get(&item.origin_path)
+                && *cached_size == item.stat_size
                 && *cached_mtime == item.mtime_ms
             {
                 return Ok(CollectedFile {
                     session_key: item.session_key,
                     origin_path: item.origin_path,
                     rel_hint,
-                    raw_size: item.raw_size,
+                    raw_size: item.stat_size,
+                    stat_size: item.stat_size,
                     mtime_ms: item.mtime_ms,
                     compressed_origin,
                     sha256: cached_sha.clone(),
                     compressed: None,
                     cached_compressed_size: Some(*cached_comp),
+                    pinned_streaming: false,
+                    snapshotted_sqlite: false,
                 });
             }
 
@@ -720,16 +874,27 @@ fn collect_local_corpus(
                 origin_path: item.origin_path,
                 rel_hint,
                 raw_size,
+                stat_size: item.stat_size,
                 mtime_ms: item.mtime_ms,
                 compressed_origin,
                 sha256,
                 compressed: None,
                 cached_compressed_size: None,
+                pinned_streaming: false,
+                snapshotted_sqlite: item.is_sqlite,
             })
         })
         .collect();
+    let collected = collected?;
 
-    Ok((sessions_by_key, collected?))
+    let unique_snapshotted_dbs: HashSet<&str> = collected
+        .iter()
+        .filter(|f| f.snapshotted_sqlite)
+        .map(|f| f.origin_path.as_str())
+        .collect();
+    report.sqlite_snapshots_captured = unique_snapshotted_dbs.len();
+
+    Ok((sessions_by_key, collected))
 }
 
 fn read_or_snapshot_source(path: &Path) -> Result<Vec<u8>> {
@@ -1019,4 +1184,27 @@ fn compute_rel_hint(source: crate::types::SourceKind, path: &Path) -> Option<Str
     }
     path.file_name()
         .map(|name| PathBuf::from(name).to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_stat_stamp_tracks_wal_and_shm_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite");
+        fs::write(&db, b"SQLite format 3\0main").unwrap();
+        let meta = fs::metadata(&db).unwrap();
+        let stamp1 = sqlite_stat_stamp(&db, &meta);
+        let stamp2 = sqlite_stat_stamp(&db, &meta);
+        assert_eq!(stamp1, stamp2);
+
+        // Appending a -wal sidecar changes the combined stat stamp without touching main db.
+        let wal = dir.path().join("state.sqlite-wal");
+        fs::write(&wal, b"wal-frame-bytes-1234").unwrap();
+        let stamp3 = sqlite_stat_stamp(&db, &meta);
+        assert_ne!(stamp1, stamp3);
+        assert_eq!(stamp3.0, stamp1.0 + 20);
+    }
 }

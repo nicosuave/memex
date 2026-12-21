@@ -119,6 +119,7 @@ fn run_one_push(paths: &Paths, url: &str) -> Result<()> {
         publish_index: config.sync.publish_index(),
         raw_only: false,
         dry_run: false,
+        settle_secs: 60,
     };
     if is_hub_url(url) {
         let client = HubClient::new(url, config.sync.resolved_token())?;

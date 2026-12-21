@@ -4806,7 +4806,7 @@ mod tests {
         })
         .unwrap();
         let request: RpcRequest = serde_json::from_slice(&request).unwrap();
-        let response = handle_rpc(paths, config, request.request).unwrap();
+        let response = handle_rpc(paths, config, request.request, true).unwrap();
         let response = serde_json::to_vec(&RpcResponse {
             protocol: RPC_PROTOCOL,
             response,
@@ -5624,7 +5624,7 @@ mod tests {
             .unwrap();
             let decoded: RpcOperation = serde_json::from_slice(&encoded).unwrap();
             let RpcPayload::Sessions { sessions, .. } =
-                handle_rpc(&paths, &config, decoded).unwrap()
+                handle_rpc(&paths, &config, decoded, true).unwrap()
             else {
                 panic!("expected sessions metadata");
             };
@@ -5659,7 +5659,7 @@ mod tests {
         let paths = Paths::new(Some(root.into())).unwrap();
         let config = UserConfig::load(&paths).unwrap();
         let request: RpcRequest = serde_json::from_reader(std::io::stdin()).unwrap();
-        let response = handle_rpc(&paths, &config, request.request).unwrap_or_else(|error| {
+        let response = handle_rpc(&paths, &config, request.request, true).unwrap_or_else(|error| {
             RpcPayload::Error {
                 message: error.to_string(),
             }
@@ -5782,7 +5782,8 @@ mod tests {
             })
             .unwrap();
             let decoded = serde_json::from_slice(&encoded).unwrap();
-            let RpcPayload::SessionCount { count } = handle_rpc(&paths, &config, decoded).unwrap()
+            let RpcPayload::SessionCount { count } =
+                handle_rpc(&paths, &config, decoded, true).unwrap()
             else {
                 panic!("expected count");
             };

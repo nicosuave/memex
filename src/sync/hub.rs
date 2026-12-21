@@ -458,6 +458,8 @@ impl Hub {
         let now = super::now_ms();
         let mut prepared = Vec::with_capacity(batch.len());
 
+        let mut superseded_shas: HashSet<String> = HashSet::new();
+
         for job in batch {
             let HubPushRequest {
                 machine_id,
@@ -490,21 +492,57 @@ impl Hub {
                 )
                 .map_err(|e| ApiError::internal(e.into()))?;
 
+                struct ExistingSessionRow {
+                    record_fingerprint: Option<String>,
+                    files_json: String,
+                    last_at: i64,
+                    message_count: i64,
+                    title: Option<String>,
+                    project: Option<String>,
+                }
+
                 for session in &sessions {
-                    let existing_fp: Option<String> = conn
+                    let existing_row: Option<ExistingSessionRow> = conn
                         .query_row(
-                            "SELECT record_fingerprint FROM sessions
+                            "SELECT record_fingerprint, files_json, last_at, message_count, title, project FROM sessions
                              WHERE machine_id = ?1 AND source = ?2 AND session_id = ?3",
                             params![machine_id, session.source, session.session_id],
-                            |row| row.get(0),
+                            |row| {
+                                Ok(ExistingSessionRow {
+                                    record_fingerprint: row.get(0)?,
+                                    files_json: row.get(1)?,
+                                    last_at: row.get(2)?,
+                                    message_count: row.get(3)?,
+                                    title: row.get(4)?,
+                                    project: row.get(5)?,
+                                })
+                            },
                         )
                         .optional()
-                        .map_err(|e| ApiError::internal(e.into()))?
-                        .flatten();
+                        .map_err(|e| ApiError::internal(e.into()))?;
 
+                    let existing_fp = existing_row
+                        .as_ref()
+                        .and_then(|r| r.record_fingerprint.clone());
                     let raw_bytes: u64 = session.files.iter().map(|f| f.raw_size).sum();
                     let files_json = serde_json::to_string(&session.files)
                         .map_err(|e| ApiError::internal(e.into()))?;
+
+                    // Collect any blob sha256 superseded by this updated session push so we can
+                    // auto-reclaim unreferenced blobs without accumulating orphans on disk.
+                    if let Some(old) = &existing_row
+                        && old.files_json != files_json
+                        && let Ok(old_files) =
+                            serde_json::from_str::<Vec<ArchivedFile>>(&old.files_json)
+                    {
+                        let new_shas: HashSet<&str> =
+                            session.files.iter().map(|f| f.sha256.as_str()).collect();
+                        for old_file in old_files {
+                            if !new_shas.contains(old_file.sha256.as_str()) {
+                                superseded_shas.insert(old_file.sha256);
+                            }
+                        }
+                    }
 
                     let key = (session.source.clone(), session.session_id.clone());
                     let new_fp = if let Some(rec_batch) = records_by_session.remove(&key) {
@@ -525,6 +563,18 @@ impl Hub {
                         unchanged += 1;
                         existing_fp
                     };
+
+                    // Skip redundant SQLite writes when the session row is completely unchanged.
+                    if let Some(old) = &existing_row
+                        && old.record_fingerprint == new_fp
+                        && old.files_json == files_json
+                        && old.last_at == session.last_at as i64
+                        && old.message_count == session.message_count as i64
+                        && old.title == session.title
+                        && old.project == session.project
+                    {
+                        continue;
+                    }
 
                     conn.execute(
                         "INSERT INTO sessions (
@@ -597,8 +647,9 @@ impl Hub {
                     self.next_doc_id(&conn, total_records)
                         .map_err(ApiError::internal)?
                 };
-                let index = SearchIndex::open_or_create_for_ingest(&self.inner.index_dir)
-                    .map_err(ApiError::internal)?;
+                let index =
+                    SearchIndex::open_or_create_for_continuous_ingest(&self.inner.index_dir)
+                        .map_err(ApiError::internal)?;
                 let mut writer = index.writer().map_err(ApiError::internal)?;
                 let mut analytics =
                     AnalyticsWriter::open(analytics_path(&self.inner.hub_paths.state))
@@ -649,6 +700,19 @@ impl Hub {
                 }
                 writer.commit().map_err(|e| ApiError::internal(e.into()))?;
                 index.publish_generation().map_err(ApiError::internal)?;
+                // Tiered compaction: only fold small peer segments once > 8 accumulate, leaving
+                // the 3 largest segments untouched so SSD write amplification stays minimal.
+                if let Ok(live) = SearchIndex::open_existing(&self.inner.index_dir)
+                    && live.needs_compaction().unwrap_or(false)
+                    && let Ok(compact) =
+                        SearchIndex::open_or_create_for_continuous_ingest(&self.inner.index_dir)
+                    && compact
+                        .compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)
+                        .unwrap_or(0)
+                        > 0
+                {
+                    let _ = compact.publish_generation();
+                }
                 analytics.flush().map_err(ApiError::internal)?;
                 let store = AnalyticsStore::open(analytics_path(&self.inner.hub_paths.state))
                     .map_err(ApiError::internal)?;
@@ -658,6 +722,35 @@ impl Hub {
         } else {
             Ok(())
         };
+
+        // Reclaim any superseded blobs that no remaining session references.
+        if !superseded_shas.is_empty() {
+            let still_live: HashSet<String> = {
+                let conn = self.inner.db.lock().expect("hub db");
+                let mut set = HashSet::new();
+                if let Ok(mut stmt) = conn.prepare("SELECT files_json FROM sessions")
+                    && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+                {
+                    for json in rows.flatten() {
+                        if let Ok(files) = serde_json::from_str::<Vec<ArchivedFile>>(&json) {
+                            for file in files {
+                                if superseded_shas.contains(&file.sha256) {
+                                    set.insert(file.sha256);
+                                }
+                            }
+                        }
+                    }
+                }
+                set
+            };
+            for sha in superseded_shas {
+                if !still_live.contains(&sha)
+                    && let Ok(path) = self.blob_path(&sha)
+                {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
 
         for (p_idx, item) in prepared.into_iter().enumerate() {
             if let Err(err) = &index_res {

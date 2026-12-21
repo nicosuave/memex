@@ -46,6 +46,13 @@ impl HubClient {
         &self.base_url
     }
 
+    pub fn token_fingerprint(&self) -> String {
+        match &self.token {
+            Some(tok) => super::sha256_hex(tok.as_bytes()),
+            None => "none".to_string(),
+        }
+    }
+
     pub fn health(&self) -> Result<HubHealth> {
         self.get_json("/v1/health")
     }
