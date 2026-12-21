@@ -1,17 +1,12 @@
 //! Running Memex Sync Hub (`memex sync serve`): one lightweight process holding a single
-//! unified Tantivy search index, SQLite session/token catalog, and content-addressed zstd
-//! raw blob store — with optional S3/file mirroring.
+//! unified Tantivy search index, SQLite session/token catalog + append-only `record_log`, and
+//! content-addressed zstd chunk/blob store — with optional S3/`file://` backup mirroring.
 //!
-//! Hundreds of ephemeral sandboxes and workstations push directly to this process and search
-//! one global corpus in < 15 ms with per-sandbox revocable bearer tokens.
+//! Hundreds of ephemeral sandboxes push append-only byte/record deltas directly to this process
+//! and search one global corpus in < 15 ms with per-sandbox revocable bearer tokens; persistent
+//! workstations can additionally pull `GET /v1/records?since=<seq>` for offline search.
 
 use super::manifest::{ArchivedFile, ArchivedSession};
-use super::prune::PruneReport;
-use super::remote_dir::{RemoteIndexMode, RemoteReadStats};
-use super::search::{
-    GroupRow, MachineRow, MachineSearchSummary, MachinesReport, RemoteSearchHit,
-    RemoteSearchReport, RemoteSessionEntry,
-};
 use super::store::RemoteStore;
 use super::tokens::{
     CreatedToken, TokenRecord, TokenRole, authenticate_token, count_active_tokens, create_token,
@@ -39,7 +34,7 @@ use std::sync::{Arc, Mutex};
 
 /// Maximum HTTP request body size accepted by the hub (256 MiB for large compressed pushes/blobs).
 const MAX_HUB_BODY_BYTES: usize = 256 * 1024 * 1024;
-const HUB_PATH_PREFIX: &str = "hub://";
+pub(crate) const HUB_PATH_PREFIX: &str = "hub://";
 
 /// Shared wire types exchanged between `HubClient` and `memex sync serve`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +44,8 @@ pub struct HubHealth {
     pub machines: usize,
     pub sessions: usize,
     pub auth_enabled: bool,
+    #[serde(default)]
+    pub record_log_seq: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +77,10 @@ pub struct HubSessionRecords {
     pub source: String,
     pub session_id: String,
     pub fingerprint: String,
+    /// When `true`, `records` contains only newly appended turns since the last push; the hub
+    /// appends them to Tantivy + Analytics + `record_log` without deleting prior docs.
+    #[serde(default)]
+    pub incremental: bool,
     pub records: Vec<Record>,
 }
 
@@ -90,6 +91,118 @@ pub struct HubPushResponse {
     pub sessions_indexed: usize,
     pub records_indexed: usize,
     pub sessions_unchanged: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteSearchHit {
+    pub machine_id: String,
+    pub machine_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub score: f32,
+    pub record: Record,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineSearchSummary {
+    pub machine_id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub hits: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteSearchReport {
+    pub hits: Vec<RemoteSearchHit>,
+    pub machines: Vec<MachineSearchSummary>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteSessionEntry {
+    pub machine_id: String,
+    pub machine_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub ephemeral: bool,
+    pub source: String,
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub started_at: u64,
+    pub last_at: u64,
+    pub message_count: u64,
+    pub files: usize,
+    pub raw_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineRow {
+    pub machine_id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    pub ephemeral: bool,
+    pub updated_ms: i64,
+    pub sessions: usize,
+    pub raw_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupRow {
+    pub group: String,
+    pub machines: usize,
+    pub sessions: usize,
+    pub raw_bytes: u64,
+    pub newest_updated_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachinesReport {
+    pub machines: Vec<MachineRow>,
+    pub ephemeral_groups: Vec<GroupRow>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub dry_run: bool,
+    pub machines_deleted: Vec<String>,
+    pub objects_deleted: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HubRecordLogQuery {
+    #[serde(default)]
+    pub since: i64,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub exclude_machine: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubRecordLogEntry {
+    pub seq: i64,
+    pub machine_id: String,
+    pub source: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub incremental: bool,
+    pub records: Vec<Record>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubRecordLogResponse {
+    pub entries: Vec<HubRecordLogEntry>,
+    pub next_seq: i64,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,7 +333,18 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
             PRIMARY KEY (machine_id, source, session_id)
         );
         CREATE INDEX IF NOT EXISTS idx_sessions_last_at ON sessions(last_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_sessions_sid ON sessions(session_id);",
+        CREATE INDEX IF NOT EXISTS idx_sessions_sid ON sessions(session_id);
+        CREATE TABLE IF NOT EXISTS record_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            machine_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            cwd TEXT,
+            incremental INTEGER NOT NULL DEFAULT 0,
+            records_zst BLOB NOT NULL,
+            created_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_record_log_machine ON record_log(machine_id);",
     )?;
     Ok(())
 }
@@ -444,13 +568,21 @@ impl Hub {
     fn process_push_batch(&self, batch: Vec<PushJob>) {
         let _write_guard = self.inner.write_lock.lock().expect("hub write lock");
 
+        struct IndexItem {
+            source: String,
+            session_id: String,
+            cwd: Option<String>,
+            incremental: bool,
+            records: Vec<Record>,
+        }
+
         struct PreparedPush {
             machine_id: String,
             label: String,
             group: Option<String>,
             ephemeral: bool,
             sessions: Vec<ArchivedSession>,
-            to_index: Vec<(String, String, Option<String>, Vec<Record>)>,
+            to_index: Vec<IndexItem>,
             unchanged: usize,
             reply: tokio::sync::oneshot::Sender<Result<HubPushResponse, ApiError>>,
         }
@@ -528,18 +660,23 @@ impl Hub {
                     let files_json = serde_json::to_string(&session.files)
                         .map_err(|e| ApiError::internal(e.into()))?;
 
-                    // Collect any blob sha256 superseded by this updated session push so we can
-                    // auto-reclaim unreferenced blobs without accumulating orphans on disk.
+                    // Collect any blob/chunk sha256 superseded by this updated session push so we
+                    // can auto-reclaim unreferenced blobs without accumulating orphans on disk.
                     if let Some(old) = &existing_row
                         && old.files_json != files_json
                         && let Ok(old_files) =
                             serde_json::from_str::<Vec<ArchivedFile>>(&old.files_json)
                     {
-                        let new_shas: HashSet<&str> =
-                            session.files.iter().map(|f| f.sha256.as_str()).collect();
-                        for old_file in old_files {
-                            if !new_shas.contains(old_file.sha256.as_str()) {
-                                superseded_shas.insert(old_file.sha256);
+                        let new_shas: HashSet<&str> = session
+                            .files
+                            .iter()
+                            .flat_map(ArchivedFile::referenced_shas)
+                            .collect();
+                        for old_file in &old_files {
+                            for old_sha in old_file.referenced_shas() {
+                                if !new_shas.contains(old_sha) {
+                                    superseded_shas.insert(old_sha.to_string());
+                                }
                             }
                         }
                     }
@@ -551,12 +688,16 @@ impl Hub {
                             existing_fp
                         } else {
                             let fp = rec_batch.fingerprint.clone();
-                            to_index.push((
-                                session.source.clone(),
-                                session.session_id.clone(),
-                                session.cwd.clone(),
-                                rec_batch.records,
-                            ));
+                            // Only apply as incremental append when this session already exists on
+                            // the hub; otherwise perform a clean scope replacement.
+                            let incremental = rec_batch.incremental && existing_fp.is_some();
+                            to_index.push(IndexItem {
+                                source: session.source.clone(),
+                                session_id: session.session_id.clone(),
+                                cwd: session.cwd.clone(),
+                                incremental,
+                                records: rec_batch.records,
+                            });
                             Some(fp)
                         }
                     } else {
@@ -636,10 +777,19 @@ impl Hub {
         let total_records: u64 = prepared
             .iter()
             .flat_map(|p| p.to_index.iter())
-            .map(|(_, _, _, recs)| recs.len() as u64)
+            .map(|item| item.records.len() as u64)
             .sum();
 
         let mut indexed_counts: Vec<usize> = vec![0; prepared.len()];
+        struct PendingLogEntry {
+            machine_id: String,
+            source: String,
+            session_id: String,
+            cwd: Option<String>,
+            incremental: bool,
+            records_zst: Vec<u8>,
+        }
+        let mut log_entries: Vec<PendingLogEntry> = Vec::new();
         let index_res: Result<(), ApiError> = if total_records > 0 {
             (|| {
                 let mut next_doc_id = {
@@ -656,7 +806,14 @@ impl Hub {
                         .map_err(ApiError::internal)?;
 
                 for (p_idx, item) in prepared.iter_mut().enumerate() {
-                    for (source_label, session_id, cwd, records) in item.to_index.drain(..) {
+                    for IndexItem {
+                        source: source_label,
+                        session_id,
+                        cwd,
+                        incremental,
+                        records,
+                    } in item.to_index.drain(..)
+                    {
                         let Some(source_kind) = SourceKind::from_label(&source_label) else {
                             continue;
                         };
@@ -665,27 +822,31 @@ impl Hub {
                             .map(|r| encode_hub_path(&item.machine_id, &r.source_path))
                             .collect();
                         for path in &existing_paths {
-                            let scope = crate::state::SessionScope {
-                                session_id: session_id.clone(),
-                                source_path: path.clone(),
-                            };
-                            index
-                                .delete_by_source_scope(&mut writer, &scope)
-                                .map_err(ApiError::internal)?;
-                            analytics
-                                .delete_session_scope(&scope)
-                                .map_err(ApiError::internal)?;
+                            if !incremental {
+                                let scope = crate::state::SessionScope {
+                                    session_id: session_id.clone(),
+                                    source_path: path.clone(),
+                                };
+                                index
+                                    .delete_by_source_scope(&mut writer, &scope)
+                                    .map_err(ApiError::internal)?;
+                                analytics
+                                    .delete_session_scope(&scope)
+                                    .map_err(ApiError::internal)?;
+                            }
                             if let Some(cwd_str) = &cwd {
                                 analytics.set_session_cwd(source_kind, path, &session_id, cwd_str);
                             }
                         }
 
                         let mut seen_ids = HashSet::with_capacity(records.len());
+                        let mut deduped_for_log = Vec::with_capacity(records.len());
                         for mut record in records {
                             let cid = crate::retrieval::canonical_record_id(&record);
                             if !seen_ids.insert(cid) {
                                 continue;
                             }
+                            deduped_for_log.push(record.clone());
                             record.doc_id = next_doc_id;
                             next_doc_id += 1;
                             record.source_path =
@@ -695,6 +856,19 @@ impl Hub {
                                 .add_record_owned(&mut writer, record)
                                 .map_err(ApiError::internal)?;
                             indexed_counts[p_idx] += 1;
+                        }
+                        if !deduped_for_log.is_empty()
+                            && let Ok(raw_json) = serde_json::to_vec(&deduped_for_log)
+                            && let Ok(zst) = zstd::encode_all(raw_json.as_slice(), 3)
+                        {
+                            log_entries.push(PendingLogEntry {
+                                machine_id: item.machine_id.clone(),
+                                source: source_label,
+                                session_id,
+                                cwd,
+                                incremental,
+                                records_zst: zst,
+                            });
                         }
                     }
                 }
@@ -717,13 +891,31 @@ impl Hub {
                 let store = AnalyticsStore::open(analytics_path(&self.inner.hub_paths.state))
                     .map_err(ApiError::internal)?;
                 store.mark_complete().map_err(ApiError::internal)?;
+                if !log_entries.is_empty() {
+                    let conn = self.inner.db.lock().expect("hub db");
+                    for entry in log_entries {
+                        let _ = conn.execute(
+                            "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, records_zst, created_ms)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![
+                                entry.machine_id,
+                                entry.source,
+                                entry.session_id,
+                                entry.cwd,
+                                i64::from(entry.incremental),
+                                entry.records_zst,
+                                now
+                            ],
+                        );
+                    }
+                }
                 Ok(())
             })()
         } else {
             Ok(())
         };
 
-        // Reclaim any superseded blobs that no remaining session references.
+        // Reclaim any superseded blobs/chunks that no remaining session references.
         if !superseded_shas.is_empty() {
             let still_live: HashSet<String> = {
                 let conn = self.inner.db.lock().expect("hub db");
@@ -733,9 +925,11 @@ impl Hub {
                 {
                     for json in rows.flatten() {
                         if let Ok(files) = serde_json::from_str::<Vec<ArchivedFile>>(&json) {
-                            for file in files {
-                                if superseded_shas.contains(&file.sha256) {
-                                    set.insert(file.sha256);
+                            for file in &files {
+                                for sha in file.referenced_shas() {
+                                    if superseded_shas.contains(sha) {
+                                        set.insert(sha.to_string());
+                                    }
                                 }
                             }
                         }
@@ -770,7 +964,6 @@ impl Hub {
                     ephemeral: item.ephemeral,
                     updated_ms: now,
                     sessions: item.sessions.clone(),
-                    index: None,
                 };
                 if let Ok(json) = serde_json::to_vec(&mirror_manifest) {
                     let _ = mirror.put(&super::manifest::manifest_key(&item.machine_id), json);
@@ -936,13 +1129,7 @@ impl Hub {
                     machine_id,
                     label,
                     group,
-                    mode: RemoteIndexMode::Auto,
                     hits: count,
-                    stats: RemoteReadStats {
-                        requests: 1,
-                        bytes: 0,
-                        cache_hits: 0,
-                    },
                 }
             })
             .collect();
@@ -1083,7 +1270,6 @@ impl Hub {
                     machines: 0,
                     sessions: 0,
                     raw_bytes: 0,
-                    index_bytes: 0,
                     newest_updated_ms: 0,
                 });
                 entry.machines += 1;
@@ -1099,8 +1285,6 @@ impl Hub {
                     updated_ms,
                     sessions,
                     raw_bytes,
-                    index_bytes: None,
-                    index_generation: None,
                 });
             }
         }
@@ -1199,8 +1383,10 @@ impl Hub {
                 for row in rows {
                     let json = row.map_err(|e| ApiError::internal(e.into()))?;
                     let files: Vec<ArchivedFile> = serde_json::from_str(&json).unwrap_or_default();
-                    for file in files {
-                        set.insert(file.sha256);
+                    for file in &files {
+                        for sha in file.referenced_shas() {
+                            set.insert(sha.to_string());
+                        }
                     }
                 }
                 set
@@ -1343,6 +1529,11 @@ impl Hub {
                         .map_err(ApiError::internal)?;
                 }
                 conn.execute(
+                    "DELETE FROM record_log WHERE machine_id = ?1",
+                    params![victim.machine_id],
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+                conn.execute(
                     "DELETE FROM sessions WHERE machine_id = ?1",
                     params![victim.machine_id],
                 )
@@ -1365,6 +1556,76 @@ impl Hub {
         Ok(report)
     }
 
+    fn handle_records(&self, query: HubRecordLogQuery) -> Result<HubRecordLogResponse, ApiError> {
+        let limit = query.limit.unwrap_or(64).clamp(1, 256);
+        let conn = self.inner.db.lock().expect("hub db");
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, machine_id, source, session_id, cwd, incremental, records_zst
+                 FROM record_log
+                 WHERE seq > ?1
+                 ORDER BY seq ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| ApiError::internal(e.into()))?;
+
+        // Fetch limit + 1 to accurately report `has_more` without an extra COUNT query.
+        let rows = stmt
+            .query_map(params![query.since, (limit + 1) as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)? != 0,
+                    row.get::<_, Vec<u8>>(6)?,
+                ))
+            })
+            .map_err(|e| ApiError::internal(e.into()))?;
+
+        let mut raw_rows = Vec::new();
+        for row in rows {
+            raw_rows.push(row.map_err(|e| ApiError::internal(e.into()))?);
+        }
+        let has_more = raw_rows.len() > limit;
+        if has_more {
+            raw_rows.truncate(limit);
+        }
+
+        let mut next_seq = query.since;
+        let mut entries = Vec::with_capacity(raw_rows.len());
+        for (seq, machine_id, source, session_id, cwd, incremental, zst) in raw_rows {
+            next_seq = next_seq.max(seq);
+            if query
+                .exclude_machine
+                .as_deref()
+                .is_some_and(|ex| ex.eq_ignore_ascii_case(&machine_id))
+            {
+                continue;
+            }
+            let json_bytes =
+                zstd::decode_all(zst.as_slice()).map_err(|e| ApiError::internal(e.into()))?;
+            let records: Vec<Record> =
+                serde_json::from_slice(&json_bytes).map_err(|e| ApiError::internal(e.into()))?;
+            entries.push(HubRecordLogEntry {
+                seq,
+                machine_id,
+                source,
+                session_id,
+                cwd,
+                incremental,
+                records,
+            });
+        }
+
+        Ok(HubRecordLogResponse {
+            entries,
+            next_seq,
+            has_more,
+        })
+    }
+
     fn health(&self) -> Result<HubHealth, ApiError> {
         let conn = self.inner.db.lock().expect("hub db");
         let machines: i64 = conn
@@ -1373,12 +1634,18 @@ impl Hub {
         let sessions: i64 = conn
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .map_err(|e| ApiError::internal(e.into()))?;
+        let record_log_seq: i64 = conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM record_log", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| ApiError::internal(e.into()))?;
         Ok(HubHealth {
             ok: true,
             version: env!("CARGO_PKG_VERSION").to_string(),
             machines: machines.max(0) as usize,
             sessions: sessions.max(0) as usize,
             auth_enabled: self.inner.auth_enabled,
+            record_log_seq,
         })
     }
 }
@@ -1389,6 +1656,7 @@ pub fn build_router(hub: Hub) -> Router {
         .route("/v1/blobs/check", post(api_check_blobs))
         .route("/v1/blobs/{sha256}", put(api_put_blob).get(api_get_blob))
         .route("/v1/push", post(api_push))
+        .route("/v1/records", get(api_records))
         .route("/v1/rpc", post(api_rpc))
         .route("/v1/search", post(api_search))
         .route("/v1/sessions", get(api_sessions))
@@ -1589,6 +1857,15 @@ async fn api_push(
     Ok(Json(resp))
 }
 
+async fn api_records(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Query(query): Query<HubRecordLogQuery>,
+) -> Result<Json<HubRecordLogResponse>, ApiError> {
+    let _ = hub.auth(&headers)?;
+    Ok(Json(hub.handle_records(query)?))
+}
+
 async fn api_rpc(
     State(hub): State<Hub>,
     headers: HeaderMap,
@@ -1672,7 +1949,7 @@ fn validate_sha256(sha: &str) -> Result<()> {
     Ok(())
 }
 
-fn encode_hub_path(machine_id: &str, origin_path: &str) -> String {
+pub(crate) fn encode_hub_path(machine_id: &str, origin_path: &str) -> String {
     format!("{HUB_PATH_PREFIX}{machine_id}/{origin_path}")
 }
 

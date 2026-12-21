@@ -3,10 +3,9 @@
 
 use super::hub::{
     BlobCheckRequest, BlobCheckResponse, HubHealth, HubPruneRequest, HubPushRequest,
-    HubPushResponse, HubSearchRequest, HubSessionMatch,
+    HubPushResponse, HubRecordLogResponse, HubSearchRequest, HubSessionMatch, MachinesReport,
+    PruneReport, RemoteSearchReport, RemoteSessionEntry,
 };
-use super::prune::PruneReport;
-use super::search::{MachinesReport, RemoteSearchReport, RemoteSessionEntry};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -55,6 +54,24 @@ impl HubClient {
 
     pub fn health(&self) -> Result<HubHealth> {
         self.get_json("/v1/health")
+    }
+
+    pub fn records(
+        &self,
+        since: i64,
+        limit: usize,
+        exclude_machine: Option<&str>,
+    ) -> Result<HubRecordLogResponse> {
+        let mut url = url::Url::parse(&format!("{}/v1/records", self.base_url))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("since", &since.to_string());
+            pairs.append_pair("limit", &limit.to_string());
+            if let Some(m) = exclude_machine {
+                pairs.append_pair("exclude_machine", m);
+            }
+        }
+        self.get_json_url(url.as_str())
     }
 
     pub fn check_blobs(&self, sha256s: Vec<String>) -> Result<Vec<String>> {

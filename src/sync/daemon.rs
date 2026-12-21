@@ -1,13 +1,17 @@
 //! Background daemon sync worker and optional embedded hub server for `memex daemon`.
 //!
-//! When `[sync] url` (or `MEMEX_SYNC_URL`) is configured and `auto_push` is enabled, the
-//! daemon periodically runs incremental stat-cached pushes in a background thread without
-//! blocking indexing. When `[sync] serve_listen` is set, the daemon also hosts the sync hub
-//! directly inside the same running process.
+//! - When `[sync] serve_listen` is set, `memex daemon` hosts `memex sync serve` directly inside
+//!   the same running process (optionally mirroring blobs + manifests to `[sync] serve_mirror`).
+//! - When `[sync] url` (or `MEMEX_SYNC_URL`) points to a hub and `auto_push` is enabled, the
+//!   daemon periodically pushes incremental byte/record deltas (with a 60s settle window and
+//!   zero-write idle short-circuit).
+//! - When `[sync] pull_replica = true` (for persistent offline workstations), the same worker
+//!   also pulls new `GET /v1/records?since=<seq>` entries into the local index.
 
 use super::client::{HubClient, is_hub_url};
 use super::hub::{Hub, RunningHub, spawn_background};
-use super::push::{PushOptions, push, push_to_hub};
+use super::push::{PushOptions, push_to_hub};
+use super::replica::pull_replica;
 use super::store::RemoteStore;
 use crate::config::{Paths, UserConfig};
 use anyhow::{Context, Result};
@@ -18,12 +22,12 @@ use std::time::{Duration, Instant};
 
 pub struct SyncDaemonHandle {
     shutdown: Arc<AtomicBool>,
-    push_thread: Option<std::thread::JoinHandle<()>>,
+    sync_thread: Option<std::thread::JoinHandle<()>>,
     _hub: Option<RunningHub>,
 }
 
 impl SyncDaemonHandle {
-    /// Start optional embedded hub + background auto-push worker for `paths` based on
+    /// Start optional embedded hub + background sync worker for `paths` based on
     /// `config.toml` / env vars. Returns `None` when neither is configured.
     pub fn start(paths: &Paths) -> Result<Option<Self>> {
         let config = UserConfig::load(paths)?;
@@ -38,7 +42,15 @@ impl SyncDaemonHandle {
             let addr: SocketAddr = listen_raw
                 .parse()
                 .with_context(|| format!("invalid [sync] serve_listen address {listen_raw:?}"))?;
-            let hub = Hub::open(paths, true, None)?;
+            let mirror = config
+                .sync
+                .serve_mirror
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(RemoteStore::open)
+                .transpose()?;
+            let hub = Hub::open(paths, true, mirror)?;
             if let Some(created) = hub.ensure_bootstrap_token()? {
                 eprintln!(
                     "daemon: bootstrapped sync hub admin token ({}): export MEMEX_SYNC_TOKEN={}",
@@ -52,27 +64,26 @@ impl SyncDaemonHandle {
             None
         };
 
-        let auto_push_url = config
-            .sync
-            .auto_push()
+        let sync_url = (config.sync.auto_push() || config.sync.pull_replica())
             .then(|| config.sync.resolved_url())
-            .flatten();
+            .flatten()
+            .filter(|url| is_hub_url(url));
 
-        if running_hub.is_none() && auto_push_url.is_none() {
+        if running_hub.is_none() && sync_url.is_none() {
             return Ok(None);
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
-        let push_thread = if let Some(url) = auto_push_url {
+        let sync_thread = if let Some(url) = sync_url {
             let paths = paths.clone();
             let flag = Arc::clone(&shutdown);
             let interval = config.sync.push_interval();
             let handle = std::thread::Builder::new()
                 .name("memex-daemon-sync".to_string())
                 .spawn(move || {
-                    run_push_worker(&paths, &url, interval, &flag);
+                    run_sync_worker(&paths, &url, interval, &flag);
                 })
-                .context("spawn daemon sync push worker")?;
+                .context("spawn daemon sync worker")?;
             Some(handle)
         } else {
             None
@@ -80,7 +91,7 @@ impl SyncDaemonHandle {
 
         Ok(Some(Self {
             shutdown,
-            push_thread,
+            sync_thread,
             _hub: running_hub,
         }))
     }
@@ -89,20 +100,20 @@ impl SyncDaemonHandle {
 impl Drop for SyncDaemonHandle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.push_thread.take() {
+        if let Some(handle) = self.sync_thread.take() {
             let _ = handle.join();
         }
     }
 }
 
-fn run_push_worker(paths: &Paths, url: &str, interval: Duration, shutdown: &AtomicBool) {
+fn run_sync_worker(paths: &Paths, url: &str, interval: Duration, shutdown: &AtomicBool) {
     // Brief startup delay so the daemon's initial index pass can finish first.
     if !sleep_interruptible(Duration::from_secs(5).min(interval), shutdown) {
         return;
     }
     while !shutdown.load(Ordering::Relaxed) {
-        if let Err(error) = run_one_push(paths, url) {
-            eprintln!("daemon sync push failed: {error:#}");
+        if let Err(error) = run_one_cycle(paths, url) {
+            eprintln!("daemon sync cycle failed: {error:#}");
         }
         if !sleep_interruptible(interval, shutdown) {
             break;
@@ -110,24 +121,28 @@ fn run_push_worker(paths: &Paths, url: &str, interval: Duration, shutdown: &Atom
     }
 }
 
-fn run_one_push(paths: &Paths, url: &str) -> Result<()> {
+fn run_one_cycle(paths: &Paths, url: &str) -> Result<()> {
     let config = UserConfig::load(paths)?;
-    let options = PushOptions {
-        label: config.sync.resolved_label(),
-        group: config.sync.resolved_group(),
-        ephemeral: config.sync.is_ephemeral(),
-        publish_index: config.sync.publish_index(),
-        raw_only: false,
-        dry_run: false,
-        settle_secs: 60,
-    };
-    if is_hub_url(url) {
-        let client = HubClient::new(url, config.sync.resolved_token())?;
+    let client = HubClient::new(url, config.sync.resolved_token())?;
+    let label = config.sync.resolved_label();
+    let ephemeral = config.sync.is_ephemeral();
+
+    if config.sync.auto_push() {
+        let options = PushOptions {
+            label: label.clone(),
+            group: config.sync.resolved_group(),
+            ephemeral,
+            raw_only: false,
+            dry_run: false,
+            settle_secs: 60,
+        };
         let _ = push_to_hub(paths, &config, &client, &options)?;
-    } else {
-        let store = RemoteStore::open(url)?;
-        let _ = push(paths, &config, &store, &options)?;
     }
+
+    if config.sync.pull_replica() {
+        let _ = pull_replica(paths, &client, ephemeral, label.as_deref())?;
+    }
+
     Ok(())
 }
 

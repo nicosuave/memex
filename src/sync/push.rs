@@ -1,54 +1,54 @@
-//! Push local sessions and search data to either a running `memex sync serve` hub
-//! (`http://`/`https://`) or an object store (`s3://`/`file://`).
+//! Push local sessions and incremental parsed records to a running `memex sync serve` hub.
 //!
-//! Improvements over naive pushing:
+//! Efficiency & SSD hygiene:
 //! - Local advisory file lock (`<root>/sync/push.lock`) prevents concurrent push races.
-//! - Stat-cached local state (`<root>/sync/push-state.json`): unchanged index generations hash
-//!   zero bytes and bump nothing; unchanged sessions skip re-compression and re-indexing.
-//! - Parallel zstd compression and concurrent object/blob uploads.
-//! - Live SQLite database snapshot capture via `rusqlite::backup::Backup` for database-backed
-//!   sources (OpenCode, OpenClaw SQLite, Antigravity, Cursor, Bob, Hermes, Goose, ZCode, KiloCode).
-//! - Real recorded Tantivy hotcache (`RecordingDirectory`) for object-store range reads.
+//! - Zero-write, zero-HTTP idle ticks: when the local corpus + metadata digest matches
+//!   `last_hub_corpus_digest`, `push_to_hub` returns immediately without hitting the network or
+//!   rewriting `push-state.json`.
+//! - Append-only byte-chunk deltas for `.jsonl`/`.ndjson` transcripts: O(1) tail-hash check
+//!   verifies pure appends and uploads ONLY appended bytes as a new content-addressed chunk
+//!   (auto-compacting back to 1 blob after 64 chunks).
+//! - Incremental record deltas: when a session grows by pure append, only newly added parsed
+//!   records are sent (`incremental: true`) so the hub appends to Tantivy + Analytics without
+//!   deleting or re-indexing prior turns.
+//! - Stat-cached SQLite snapshots (`db + -wal + -shm`) via `rusqlite::backup::Backup`: untouched
+//!   SQLite databases perform 0 `/tmp` backups.
+//! - Daemon settle window (`settle_secs: 60` in `memex daemon`, `0` in explicit CLI pushes)
+//!   defers actively streaming transcripts until quiet.
 
 use super::client::HubClient;
-use super::hub::{HubPushRequest, HubSessionRecords};
-use super::manifest::{
-    ArchivedFile, ArchivedSession, ENCODING_ZSTD, HotcacheRef, IndexFileRef, MANIFEST_FORMAT,
-    MachineManifest, PublishedIndex, blob_key, fetch_manifest, hotcache_key, index_file_key,
-    manifest_key,
-};
-use super::remote_dir::{
-    CachedSlice, HOTCACHE_TAIL_BYTES, HOTCACHE_WHOLE_FILE_MAX, HotcacheBundle, RecordingDirectory,
-};
-use super::store::RemoteStore;
+use super::hub::{HUB_PATH_PREFIX, HubPushRequest, HubSessionRecords};
+use super::manifest::{ArchivedChunk, ArchivedFile, ArchivedSession};
 use crate::analytics::{AnalyticsStore, SessionKindFilter, analytics_path};
 use crate::config::{Paths, UserConfig};
 use crate::index::SearchIndex;
 use crate::ingest::PathExcluder;
 use crate::machine_identity::MachineIdentity;
-use anyhow::{Context, Result, anyhow};
-use bytes::Bytes;
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+/// Tail window hashed at `tracked_size` to verify a transcript grew by pure append in O(1).
+const TAIL_VERIFY_BYTES: usize = 4096;
+/// Compact an append-only file back into a single blob once it accumulates this many chunks.
+const MAX_APPEND_CHUNKS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct PushOptions {
     pub label: Option<String>,
     pub group: Option<String>,
     pub ephemeral: bool,
-    pub publish_index: bool,
     pub raw_only: bool,
     pub dry_run: bool,
     /// Defer actively-written files whose mtime is newer than `now - settle_secs` (used by
-    /// background daemon ticks to avoid re-uploading streaming transcripts every 30s).
-    /// Set to `0` for explicit CLI `memex sync push`.
+    /// background daemon ticks to avoid churning streaming transcripts). `0` for explicit CLI push.
     pub settle_secs: u64,
 }
 
@@ -64,40 +64,47 @@ pub struct PushReport {
     pub files_total: usize,
     pub files_uploaded: usize,
     pub files_reused: usize,
+    pub delta_chunks_uploaded: usize,
     pub bytes_uploaded: u64,
     pub sqlite_snapshots_captured: usize,
     pub non_file_sessions_skipped: usize,
     pub index_published: bool,
     pub index_unchanged: bool,
-    pub index_generation: Option<u64>,
-    pub index_files_uploaded: usize,
-    pub index_files_reused: usize,
-    pub index_bytes_uploaded: u64,
     pub records_indexed: usize,
+    pub incremental_sessions: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PushState {
-    /// Per destination URL, remember last published index snapshot version & file hashes.
     #[serde(default)]
     targets: HashMap<String, TargetPushState>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AppendFileState {
+    tracked_size: u64,
+    mtime_ms: i64,
+    tail_sha256: String,
+    chunks: Vec<ArchivedChunk>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct TargetPushState {
-    last_snapshot_version: Option<String>,
-    /// Cached `(filename -> (size, sha256))` for immutable Tantivy segment files.
-    #[serde(default)]
-    segment_hashes: HashMap<String, (u64, String)>,
-    /// Cached `(origin_path -> (stat_size, stat_mtime_ms, sha256, compressed_size))` for raw files
-    /// (for SQLite files, `stat_size` and `stat_mtime_ms` combine main DB + `-wal` + `-shm`).
+    /// Cached `(origin_path -> (stat_size, stat_mtime_ms, sha256, compressed_size))` for whole-file
+    /// and SQLite-backed sources (SQLite combines `db + -wal + -shm`).
     #[serde(default)]
     raw_files: HashMap<String, (u64, i64, String, u64)>,
-    /// Cached `("source:session_id" -> fingerprint)` last pushed to a hub.
+    /// Cached append-only chunk state for `.jsonl`/`.ndjson` transcripts.
+    #[serde(default)]
+    append_files: HashMap<String, AppendFileState>,
+    /// Cached `("source:session_id" -> fingerprint)` last pushed to the hub.
     #[serde(default)]
     hub_session_fingerprints: HashMap<String, String>,
+    /// Cached `("source:session_id" -> pushed canonical record IDs)` for incremental delta pushes.
+    #[serde(default)]
+    hub_session_pushed_ids: HashMap<String, Vec<String>>,
     /// Digest of the last corpus + metadata pushed to this hub; when unchanged, idle ticks do
-    /// 0 HTTP calls and 0 disk writes to `push-state.json`.
+    /// 0 HTTP calls and 0 writes to `push-state.json`.
     #[serde(default)]
     last_hub_corpus_digest: Option<String>,
 }
@@ -146,7 +153,7 @@ fn save_push_state(paths: &Paths, state: &PushState) {
     }
 }
 
-/// Prepared local transcript/database file ready for upload (either cached or freshly compressed).
+/// Prepared local transcript/database file ready for upload (cached, delta-chunked, or full).
 struct CollectedFile {
     session_key: (String, String),
     origin_path: String,
@@ -155,14 +162,23 @@ struct CollectedFile {
     stat_size: u64,
     mtime_ms: i64,
     compressed_origin: bool,
+    /// Whole-file SHA-256 (when `chunks` is empty) or chunk-chain digest (when chunked).
     sha256: String,
-    compressed: Option<Vec<u8>>,
+    /// Existing immutable chunks already committed for this file (for append-only transcripts).
+    existing_chunks: Vec<ArchivedChunk>,
+    /// Optional newly appended byte chunk `(chunk_sha256, raw_delta_bytes)` to upload.
+    new_delta: Option<(String, Vec<u8>)>,
+    /// Optional full raw payload already in memory (used for newly read / snapshotted files).
+    full_raw: Option<Vec<u8>>,
+    /// New tail hash at `raw_size` for append-only files so the next push can verify in O(1).
+    new_tail_sha256: Option<String>,
     cached_compressed_size: Option<u64>,
     pinned_streaming: bool,
     snapshotted_sqlite: bool,
+    is_append_only: bool,
 }
 
-/// Push local sessions + parsed records to a running `memex sync serve` hub (`http://`/`https://`).
+/// Push local sessions + incremental parsed records to a running `memex sync serve` hub.
 pub fn push_to_hub(
     paths: &Paths,
     config: &UserConfig,
@@ -207,43 +223,115 @@ pub fn push_to_hub(
         return Ok(report);
     }
 
-    // Deduplicate blob checks with one POST /v1/blobs/check.
-    let unique_shas: Vec<String> = {
-        let set: HashSet<String> = collected_files.iter().map(|f| f.sha256.clone()).collect();
-        set.into_iter().collect()
-    };
+    // Collect every blob/chunk SHA-256 we need on the hub and check existence in one batch.
+    let mut unique_shas: HashSet<String> = HashSet::new();
+    for file in &collected_files {
+        if let Some((delta_sha, _)) = &file.new_delta {
+            for c in &file.existing_chunks {
+                unique_shas.insert(c.sha256.clone());
+            }
+            unique_shas.insert(delta_sha.clone());
+        } else if !file.existing_chunks.is_empty() {
+            for c in &file.existing_chunks {
+                unique_shas.insert(c.sha256.clone());
+            }
+        } else {
+            unique_shas.insert(file.sha256.clone());
+        }
+    }
     let missing_set: HashSet<String> = if options.dry_run {
-        unique_shas.into_iter().collect()
+        unique_shas
     } else {
-        client.check_blobs(unique_shas)?.into_iter().collect()
+        client
+            .check_blobs(unique_shas.into_iter().collect())?
+            .into_iter()
+            .collect()
     };
 
-    // Compress & upload only missing blobs in parallel via rayon.
-    let mut blobs_to_upload: HashMap<String, (String, Option<Vec<u8>>)> = HashMap::new();
+    // Prepare missing blobs/chunks to compress & upload in parallel via rayon.
+    enum UploadSource {
+        InMemory(Vec<u8>),
+        ReadFile(String),
+    }
+    let mut blobs_to_upload: HashMap<String, UploadSource> = HashMap::new();
     for file in &collected_files {
-        if missing_set.contains(&file.sha256) {
+        if let Some((delta_sha, delta_bytes)) = &file.new_delta {
+            if missing_set.contains(delta_sha) {
+                blobs_to_upload
+                    .entry(delta_sha.clone())
+                    .or_insert_with(|| UploadSource::InMemory(delta_bytes.clone()));
+            }
+            // If the hub somehow lost an older chunk (e.g. wiped hub), fall back cleanly by
+            // re-reading the file as a whole blob below if any prior chunk is missing.
+        } else if file.existing_chunks.is_empty() && missing_set.contains(&file.sha256) {
             blobs_to_upload
                 .entry(file.sha256.clone())
-                .or_insert_with(|| (file.origin_path.clone(), file.compressed.clone()));
+                .or_insert_with(|| match &file.full_raw {
+                    Some(raw) => UploadSource::InMemory(raw.clone()),
+                    None => UploadSource::ReadFile(file.origin_path.clone()),
+                });
         }
     }
 
-    let upload_items: Vec<(String, String, Option<Vec<u8>>)> = blobs_to_upload
-        .into_iter()
-        .map(|(sha, (origin, pre))| (sha, origin, pre))
-        .collect();
+    // Check if any chunked file had a prior chunk missing on the hub (e.g. hub was wiped);
+    // if so, re-read the whole file cleanly instead of uploading a broken chunk chain.
+    let mut reupload_whole_paths: HashSet<String> = HashSet::new();
+    for file in &collected_files {
+        if file
+            .existing_chunks
+            .iter()
+            .any(|c| missing_set.contains(&c.sha256))
+        {
+            reupload_whole_paths.insert(file.origin_path.clone());
+        }
+    }
+    struct ReuploadedWhole {
+        origin: String,
+        sha: String,
+        raw_len: u64,
+        comp_len: u64,
+        tail_sha: String,
+    }
+    let mut reuploaded_whole: HashMap<String, ReuploadedWhole> = HashMap::new();
+    if !reupload_whole_paths.is_empty() {
+        let items: Vec<String> = reupload_whole_paths.into_iter().collect();
+        let rebuilt: Result<Vec<ReuploadedWhole>> = items
+            .into_par_iter()
+            .map(|origin| -> Result<ReuploadedWhole> {
+                let raw = read_or_snapshot_source(Path::new(&origin))?;
+                let raw_len = raw.len() as u64;
+                let sha = super::sha256_hex(&raw);
+                let tail_sha = tail_sha256_from_slice(&raw);
+                let compressed = zstd::encode_all(raw.as_slice(), 3)
+                    .with_context(|| format!("compress {origin}"))?;
+                let comp_len = compressed.len() as u64;
+                if !options.dry_run {
+                    client.put_blob(&sha, &compressed)?;
+                }
+                Ok(ReuploadedWhole {
+                    origin,
+                    sha,
+                    raw_len,
+                    comp_len,
+                    tail_sha,
+                })
+            })
+            .collect();
+        for item in rebuilt? {
+            reuploaded_whole.insert(item.origin.clone(), item);
+        }
+    }
 
+    let upload_items: Vec<(String, UploadSource)> = blobs_to_upload.into_iter().collect();
     let uploaded_sizes: Result<HashMap<String, u64>> = upload_items
         .into_par_iter()
-        .map(|(sha, origin, pre)| -> Result<(String, u64)> {
-            let compressed = match pre {
-                Some(bytes) => bytes,
-                None => {
-                    let raw = read_or_snapshot_source(Path::new(&origin))?;
-                    zstd::encode_all(raw.as_slice(), 3)
-                        .with_context(|| format!("compress {origin}"))?
-                }
+        .map(|(sha, src)| -> Result<(String, u64)> {
+            let raw = match src {
+                UploadSource::InMemory(bytes) => bytes,
+                UploadSource::ReadFile(origin) => read_or_snapshot_source(Path::new(&origin))?,
             };
+            let compressed =
+                zstd::encode_all(raw.as_slice(), 3).with_context(|| format!("compress {sha}"))?;
             let len = compressed.len() as u64;
             if !options.dry_run {
                 client.put_blob(&sha, &compressed)?;
@@ -255,6 +343,126 @@ pub fn push_to_hub(
 
     for file in collected_files {
         report.files_total += 1;
+
+        // Handle wiped-hub fallback where a chunked file had to be re-uploaded whole.
+        if let Some(reup) = reuploaded_whole.get(&file.origin_path) {
+            let (sha, raw_len, comp_len, tail_sha) =
+                (&reup.sha, reup.raw_len, reup.comp_len, &reup.tail_sha);
+            report.files_uploaded += 1;
+            report.bytes_uploaded += comp_len;
+            let chunk0 = ArchivedChunk {
+                blob_key: format!("blobs/{sha}.zst"),
+                sha256: sha.clone(),
+                raw_size: raw_len,
+                compressed_size: comp_len,
+            };
+            if file.is_append_only {
+                target_state.append_files.insert(
+                    file.origin_path.clone(),
+                    AppendFileState {
+                        tracked_size: raw_len,
+                        mtime_ms: file.mtime_ms,
+                        tail_sha256: tail_sha.clone(),
+                        chunks: vec![chunk0],
+                    },
+                );
+            }
+            target_state.raw_files.insert(
+                file.origin_path.clone(),
+                (file.stat_size, file.mtime_ms, sha.clone(), comp_len),
+            );
+            if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
+                session.files.push(ArchivedFile {
+                    origin_path: file.origin_path,
+                    rel_hint: file.rel_hint,
+                    blob_key: format!("blobs/{sha}.zst"),
+                    sha256: sha.clone(),
+                    raw_size: raw_len,
+                    compressed_size: comp_len,
+                    mtime_ms: file.mtime_ms,
+                    compressed_origin: file.compressed_origin,
+                    chunks: Vec::new(),
+                });
+            }
+            continue;
+        }
+
+        // Case 1: Pure append-only delta chunk!
+        if let Some((delta_sha, delta_bytes)) = file.new_delta {
+            let delta_comp_size = if let Some(&size) = uploaded_sizes.get(&delta_sha) {
+                report.files_uploaded += 1;
+                report.delta_chunks_uploaded += 1;
+                report.bytes_uploaded += size;
+                size
+            } else {
+                report.files_reused += 1;
+                delta_bytes.len() as u64
+            };
+            let mut chunks = file.existing_chunks;
+            chunks.push(ArchivedChunk {
+                blob_key: format!("blobs/{delta_sha}.zst"),
+                sha256: delta_sha,
+                raw_size: delta_bytes.len() as u64,
+                compressed_size: delta_comp_size,
+            });
+            let chain_sha = chunk_chain_digest(&chunks);
+            let total_comp: u64 = chunks.iter().map(|c| c.compressed_size).sum();
+            let tail_sha = file.new_tail_sha256.unwrap_or_default();
+            target_state.append_files.insert(
+                file.origin_path.clone(),
+                AppendFileState {
+                    tracked_size: file.raw_size,
+                    mtime_ms: file.mtime_ms,
+                    tail_sha256: tail_sha,
+                    chunks: chunks.clone(),
+                },
+            );
+            target_state.raw_files.insert(
+                file.origin_path.clone(),
+                (file.stat_size, file.mtime_ms, chain_sha.clone(), total_comp),
+            );
+            if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
+                session.files.push(ArchivedFile {
+                    origin_path: file.origin_path,
+                    rel_hint: file.rel_hint,
+                    blob_key: format!("blobs/{chain_sha}.zst"),
+                    sha256: chain_sha,
+                    raw_size: file.raw_size,
+                    compressed_size: total_comp,
+                    mtime_ms: file.mtime_ms,
+                    compressed_origin: file.compressed_origin,
+                    chunks,
+                });
+            }
+            continue;
+        }
+
+        // Case 2: Unchanged chunked file (0 bytes read, 0 uploaded).
+        if !file.existing_chunks.is_empty() {
+            report.files_reused += 1;
+            let total_comp: u64 = file.existing_chunks.iter().map(|c| c.compressed_size).sum();
+            let (blob_key, chunks) = if file.existing_chunks.len() == 1 {
+                (file.existing_chunks[0].blob_key.clone(), Vec::new())
+            } else {
+                (format!("blobs/{}.zst", file.sha256), file.existing_chunks)
+            };
+            if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
+                session.files.push(ArchivedFile {
+                    origin_path: file.origin_path,
+                    rel_hint: file.rel_hint,
+                    blob_key,
+                    sha256: file.sha256,
+                    raw_size: file.raw_size,
+                    compressed_size: total_comp,
+                    mtime_ms: file.mtime_ms,
+                    compressed_origin: file.compressed_origin,
+                    chunks,
+                });
+            }
+            continue;
+        }
+
+        // Case 3: Single-blob file (initial push, SQLite snapshot, compressed origin, or compacted rewrite).
         let compressed_size = if let Some(&size) = uploaded_sizes.get(&file.sha256) {
             report.files_uploaded += 1;
             report.bytes_uploaded += size;
@@ -272,6 +480,26 @@ pub fn push_to_hub(
                 compressed_size,
             ),
         );
+        if file.is_append_only
+            && let Some(tail_sha) = file.new_tail_sha256
+        {
+            target_state.append_files.insert(
+                file.origin_path.clone(),
+                AppendFileState {
+                    tracked_size: file.raw_size,
+                    mtime_ms: file.mtime_ms,
+                    tail_sha256: tail_sha,
+                    chunks: vec![ArchivedChunk {
+                        blob_key: format!("blobs/{}.zst", file.sha256),
+                        sha256: file.sha256.clone(),
+                        raw_size: file.raw_size,
+                        compressed_size,
+                    }],
+                },
+            );
+        } else {
+            target_state.append_files.remove(&file.origin_path);
+        }
         if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
             session.files.push(ArchivedFile {
                 origin_path: file.origin_path,
@@ -282,6 +510,7 @@ pub fn push_to_hub(
                 compressed_size,
                 mtime_ms: file.mtime_ms,
                 compressed_origin: file.compressed_origin,
+                chunks: Vec::new(),
             });
         }
     }
@@ -294,9 +523,10 @@ pub fn push_to_hub(
     });
     report.sessions_total = sessions.len();
 
-    // Extract parsed records from the local SearchIndex for changed sessions only.
+    // Extract parsed records from the local SearchIndex for changed sessions only, sending
+    // ONLY newly appended records (`incremental: true`) when prior records are intact.
     let mut session_records = Vec::new();
-    let mut new_fingerprints = Vec::new();
+    let mut new_fingerprints: Vec<(String, String, Vec<String>)> = Vec::new();
     if !options.raw_only && SearchIndex::exists(&paths.index) {
         let index = SearchIndex::open_existing(&paths.index)?;
         for session in &sessions {
@@ -312,15 +542,54 @@ pub fn push_to_hub(
                 continue;
             }
             let mut records = index.records_by_session_id(&session.session_id)?;
-            records.retain(|r| r.source.storage_label() == session.source);
-            if !records.is_empty() {
+            records.retain(|r| {
+                r.source.storage_label() == session.source
+                    && !r.source_path.starts_with(HUB_PATH_PREFIX)
+            });
+            if records.is_empty() {
+                continue;
+            }
+
+            let mut current_ids: Vec<String> = Vec::with_capacity(records.len());
+            let mut current_set: HashSet<String> = HashSet::with_capacity(records.len());
+            for rec in &records {
+                let cid = crate::retrieval::canonical_record_id(rec);
+                if current_set.insert(cid.clone()) {
+                    current_ids.push(cid);
+                }
+            }
+
+            let (incremental, records_to_send) = if let Some(prev_ids) =
+                target_state.hub_session_pushed_ids.get(&fp_key)
+                && !prev_ids.is_empty()
+                && prev_ids.iter().all(|id| current_set.contains(id))
+            {
+                let prev_set: HashSet<&str> = prev_ids.iter().map(String::as_str).collect();
+                let delta: Vec<_> = records
+                    .into_iter()
+                    .filter(|r| {
+                        !prev_set.contains(crate::retrieval::canonical_record_id(r).as_str())
+                    })
+                    .collect();
+                (true, delta)
+            } else {
+                (false, records)
+            };
+
+            if !records_to_send.is_empty() {
+                if incremental {
+                    report.incremental_sessions += 1;
+                }
                 session_records.push(HubSessionRecords {
                     source: session.source.clone(),
                     session_id: session.session_id.clone(),
                     fingerprint: fingerprint.clone(),
-                    records,
+                    incremental,
+                    records: records_to_send,
                 });
-                new_fingerprints.push((fp_key, fingerprint));
+                new_fingerprints.push((fp_key, fingerprint, current_ids));
+            } else {
+                new_fingerprints.push((fp_key, fingerprint, current_ids));
             }
         }
     }
@@ -337,239 +606,11 @@ pub fn push_to_hub(
         report.records_indexed = resp.records_indexed;
         report.index_published = resp.records_indexed > 0;
         report.index_unchanged = resp.records_indexed == 0 && resp.sessions_unchanged > 0;
-        for (k, fp) in new_fingerprints {
-            target_state.hub_session_fingerprints.insert(k, fp);
+        for (k, fp, ids) in new_fingerprints {
+            target_state.hub_session_fingerprints.insert(k.clone(), fp);
+            target_state.hub_session_pushed_ids.insert(k, ids);
         }
         target_state.last_hub_corpus_digest = Some(corpus_digest);
-        save_push_state(paths, &state);
-    }
-
-    Ok(report)
-}
-
-/// Push local sessions and (optionally) the Tantivy search index to an S3 or `file://` bucket.
-pub fn push(
-    paths: &Paths,
-    config: &UserConfig,
-    store: &RemoteStore,
-    options: &PushOptions,
-) -> Result<PushReport> {
-    let _lock = PushLock::acquire(paths)?;
-    let identity = MachineIdentity::resolve(paths, options.ephemeral, options.label.as_deref())?;
-    let previous = fetch_manifest(store, &identity.uuid)?;
-    let mut state = load_push_state(paths);
-    let target_key = format!("store:{}:{}", store.label(), identity.uuid);
-    let target_state = state.targets.entry(target_key).or_default();
-
-    // Seed raw_files cache from the previous remote manifest too (handles fresh cache dir).
-    if let Some(prev) = &previous {
-        for session in &prev.sessions {
-            for file in &session.files {
-                target_state
-                    .raw_files
-                    .entry(file.origin_path.clone())
-                    .or_insert((
-                        file.raw_size,
-                        file.mtime_ms,
-                        file.sha256.clone(),
-                        file.compressed_size,
-                    ));
-            }
-        }
-    }
-
-    let mut report = PushReport {
-        machine_id: identity.uuid.clone(),
-        label: identity.label.clone(),
-        group: options.group.clone(),
-        ephemeral: options.ephemeral,
-        dry_run: options.dry_run,
-        ..Default::default()
-    };
-
-    let (mut sessions_by_key, collected_files) = collect_local_corpus(
-        paths,
-        config,
-        target_state,
-        options.settle_secs,
-        &mut report,
-    )?;
-
-    // Check which distinct blob keys already exist in S3/file store concurrently.
-    let mut unique_keys: Vec<String> = Vec::new();
-    let mut seen_keys = HashSet::new();
-    for file in &collected_files {
-        let key = blob_key(&identity.uuid, &file.sha256);
-        if seen_keys.insert(key.clone()) {
-            unique_keys.push(key);
-        }
-    }
-    let existing_sizes = store.head_many_concurrent(unique_keys.clone(), 32)?;
-    let existing_map: HashMap<String, u64> = unique_keys
-        .into_iter()
-        .zip(existing_sizes)
-        .filter_map(|(k, sz)| sz.map(|s| (k, s)))
-        .collect();
-
-    // Compress missing blobs in parallel via rayon, then upload concurrently on Tokio runtime.
-    let mut missing_by_key: HashMap<String, (String, Option<Vec<u8>>)> = HashMap::new();
-    for file in &collected_files {
-        let key = blob_key(&identity.uuid, &file.sha256);
-        if !existing_map.contains_key(&key) {
-            missing_by_key
-                .entry(key)
-                .or_insert_with(|| (file.origin_path.clone(), file.compressed.clone()));
-        }
-    }
-
-    let compressed_uploads: Result<Vec<(String, Bytes)>> = missing_by_key
-        .into_par_iter()
-        .map(|(key, (origin, pre))| -> Result<(String, Bytes)> {
-            let bytes = match pre {
-                Some(data) => data,
-                None => {
-                    let raw = read_or_snapshot_source(Path::new(&origin))?;
-                    zstd::encode_all(raw.as_slice(), 3)
-                        .with_context(|| format!("compress {origin}"))?
-                }
-            };
-            Ok((key, Bytes::from(bytes)))
-        })
-        .collect();
-    let compressed_uploads = compressed_uploads?;
-
-    let uploaded_sizes: HashMap<String, u64> = compressed_uploads
-        .iter()
-        .map(|(k, b)| (k.clone(), b.len() as u64))
-        .collect();
-
-    if !options.dry_run && !compressed_uploads.is_empty() {
-        store.put_many_concurrent(compressed_uploads, 16)?;
-    }
-
-    for file in collected_files {
-        report.files_total += 1;
-        let key = blob_key(&identity.uuid, &file.sha256);
-        let compressed_size = if let Some(&size) = uploaded_sizes.get(&key) {
-            report.files_uploaded += 1;
-            report.bytes_uploaded += size;
-            size
-        } else {
-            report.files_reused += 1;
-            existing_map
-                .get(&key)
-                .copied()
-                .or(file.cached_compressed_size)
-                .unwrap_or(file.raw_size)
-        };
-        target_state.raw_files.insert(
-            file.origin_path.clone(),
-            (
-                file.stat_size,
-                file.mtime_ms,
-                file.sha256.clone(),
-                compressed_size,
-            ),
-        );
-        if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
-            session.files.push(ArchivedFile {
-                origin_path: file.origin_path,
-                rel_hint: file.rel_hint,
-                blob_key: key,
-                sha256: file.sha256,
-                raw_size: file.raw_size,
-                compressed_size,
-                mtime_ms: file.mtime_ms,
-                compressed_origin: file.compressed_origin,
-            });
-        }
-    }
-
-    let mut sessions: Vec<ArchivedSession> = sessions_by_key.into_values().collect();
-    sessions.sort_by(|a, b| {
-        b.last_at
-            .cmp(&a.last_at)
-            .then_with(|| a.session_id.cmp(&b.session_id))
-    });
-    report.sessions_total = sessions.len();
-
-    let mut index_changed = false;
-    let published_index =
-        if options.publish_index && !options.raw_only && SearchIndex::exists(&paths.index) {
-            let index = SearchIndex::open_existing(&paths.index)?;
-            let snapshot_ver = index.snapshot_version().to_string();
-
-            // Stat/generation short-circuit: if the sealed generation hasn't changed since our
-            // last publish and the remote manifest already points to it, hash 0 bytes and do 0 PUTs!
-            if target_state.last_snapshot_version.as_deref() == Some(snapshot_ver.as_str())
-                && let Some(prev_idx) = previous.as_ref().and_then(|m| m.index.clone())
-            {
-                report.index_published = true;
-                report.index_unchanged = true;
-                report.index_generation = Some(prev_idx.generation);
-                report.index_files_reused = prev_idx.files.len();
-                Some(prev_idx)
-            } else {
-                let prev_gen = previous
-                    .as_ref()
-                    .and_then(|manifest| manifest.index.as_ref())
-                    .map(|idx| idx.generation)
-                    .unwrap_or(0);
-                let prev_index_files: HashMap<String, IndexFileRef> = previous
-                    .as_ref()
-                    .and_then(|manifest| manifest.index.as_ref())
-                    .map(|idx| {
-                        idx.files
-                            .values()
-                            .map(|file| (file.sha256.clone(), file.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                let published = publish_search_index(
-                    &index,
-                    &identity.uuid,
-                    store,
-                    prev_gen + 1,
-                    &prev_index_files,
-                    target_state,
-                    options.dry_run,
-                    &mut report,
-                )?;
-                target_state.last_snapshot_version = Some(snapshot_ver);
-                index_changed = true;
-                report.index_published = true;
-                report.index_generation = Some(published.generation);
-                Some(published)
-            }
-        } else {
-            previous
-                .as_ref()
-                .and_then(|manifest| manifest.index.clone())
-        };
-
-    // Only write manifest.json if something changed or no remote manifest exists yet.
-    let manifest_changed = previous.is_none()
-        || report.files_uploaded > 0
-        || index_changed
-        || previous
-            .as_ref()
-            .is_some_and(|p| p.sessions.len() != sessions.len());
-
-    if manifest_changed && !options.dry_run {
-        let manifest = MachineManifest {
-            format: MANIFEST_FORMAT,
-            encoding: ENCODING_ZSTD.to_string(),
-            machine_id: identity.uuid,
-            label: identity.label,
-            group: options.group.clone(),
-            ephemeral: options.ephemeral,
-            updated_ms: super::now_ms(),
-            sessions,
-            index: published_index,
-        };
-        let json = serde_json::to_vec_pretty(&manifest)?;
-        store.put(&manifest_key(&manifest.machine_id), json)?;
         save_push_state(paths, &state);
     }
 
@@ -587,6 +628,70 @@ fn meta_mtime_ms(meta: &fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn is_append_only_transcript(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jsonl" | "ndjson" | "log"
+            )
+        })
+}
+
+fn chunk_chain_digest(chunks: &[ArchivedChunk]) -> String {
+    if chunks.len() == 1 {
+        return chunks[0].sha256.clone();
+    }
+    let mut hasher = Sha256::new();
+    for chunk in chunks {
+        hasher.update(chunk.sha256.as_bytes());
+        hasher.update(b":");
+        hasher.update(chunk.raw_size.to_le_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn tail_sha256_from_slice(bytes: &[u8]) -> String {
+    let start = bytes.len().saturating_sub(TAIL_VERIFY_BYTES);
+    super::sha256_hex(&bytes[start..])
+}
+
+/// Verify in O(1) whether `path` still has `prev.tail_sha256` immediately before `prev.tracked_size`,
+/// and if so read ONLY the newly appended bytes `[prev.tracked_size .. new_size]` plus the new tail hash.
+fn try_read_append_delta(
+    path: &Path,
+    new_size: u64,
+    prev: &AppendFileState,
+) -> Result<Option<(Vec<u8>, String)>> {
+    if new_size <= prev.tracked_size || prev.chunks.len() >= MAX_APPEND_CHUNKS {
+        return Ok(None);
+    }
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let verify_start = prev.tracked_size.saturating_sub(TAIL_VERIFY_BYTES as u64);
+    let verify_len = (prev.tracked_size - verify_start) as usize;
+    let mut verify_buf = vec![0u8; verify_len];
+    file.seek(SeekFrom::Start(verify_start))?;
+    file.read_exact(&mut verify_buf)?;
+    if super::sha256_hex(&verify_buf) != prev.tail_sha256 {
+        return Ok(None);
+    }
+
+    let delta_len = (new_size - prev.tracked_size) as usize;
+    let mut delta = vec![0u8; delta_len];
+    file.read_exact(&mut delta)?;
+
+    let new_tail_start = new_size.saturating_sub(TAIL_VERIFY_BYTES as u64);
+    let new_tail_len = (new_size - new_tail_start) as usize;
+    let mut new_tail = vec![0u8; new_tail_len];
+    file.seek(SeekFrom::Start(new_tail_start))?;
+    file.read_exact(&mut new_tail)?;
+    let new_tail_sha = super::sha256_hex(&new_tail);
+
+    Ok(Some((delta, new_tail_sha)))
 }
 
 /// Combined stat stamp for a SQLite database including its `-wal` and `-shm` sidecar files.
@@ -664,7 +769,7 @@ fn compute_corpus_digest(
     format!("{:x}", hasher.finalize())
 }
 
-/// Collect local sessions and hash/snapshot changed files (including SQLite-backed sources!).
+/// Collect local sessions and hash/delta/snapshot changed files (skipping replicated `hub://` rows).
 fn collect_local_corpus(
     paths: &Paths,
     config: &UserConfig,
@@ -688,9 +793,8 @@ fn collect_local_corpus(
         is_sqlite: bool,
         stat_size: u64,
         mtime_ms: i64,
-        /// When a file is actively streaming within `settle_secs` and we already pushed an
-        /// older quiet snapshot, pin the cached entry so we don't churn uploads/hashes mid-turn.
-        pinned_cached: Option<(u64, i64, String, u64)>,
+        pinned_append: Option<AppendFileState>,
+        pinned_raw: Option<(u64, i64, String, u64)>,
     }
 
     let now_ms = super::now_ms();
@@ -698,6 +802,10 @@ fn collect_local_corpus(
     let mut pending = Vec::new();
 
     for row in rows {
+        // Never re-push sessions pulled from the hub replica back to the hub!
+        if row.source_path.starts_with(HUB_PATH_PREFIX) {
+            continue;
+        }
         let source_path = Path::new(&row.source_path);
         if excluder.is_excluded(source_path) {
             continue;
@@ -730,19 +838,18 @@ fn collect_local_corpus(
         };
 
         let origin_str = disk_path.to_string_lossy().into_owned();
-        let cached_entry = target_state.raw_files.get(&origin_str).cloned();
+        let cached_append = target_state.append_files.get(&origin_str).cloned();
+        let cached_raw = target_state.raw_files.get(&origin_str).cloned();
         let is_actively_streaming =
             settle_ms > 0 && mtime_ms > 0 && now_ms.saturating_sub(mtime_ms) < settle_ms;
 
-        // If a brand-new transcript is actively streaming during a daemon tick, wait until it
-        // settles instead of pushing partial half-written turns every 30s.
-        if is_actively_streaming && cached_entry.is_none() {
+        if is_actively_streaming && cached_append.is_none() && cached_raw.is_none() {
             continue;
         }
-        let pinned_cached = if is_actively_streaming {
-            cached_entry
+        let (pinned_append, pinned_raw) = if is_actively_streaming {
+            (cached_append, cached_raw)
         } else {
-            None
+            (None, None)
         };
 
         let source_label = row.source.storage_label().to_string();
@@ -807,12 +914,11 @@ fn collect_local_corpus(
             is_sqlite,
             stat_size,
             mtime_ms,
-            pinned_cached,
+            pinned_append,
+            pinned_raw,
         });
     }
 
-    // Hash unchanged files (including SQLite via main + -wal + -shm stamp!) from stat cache;
-    // hash/snapshot changed files in parallel!
     let collected: Result<Vec<CollectedFile>> = pending
         .into_par_iter()
         .map(|item| -> Result<CollectedFile> {
@@ -821,9 +927,33 @@ fn collect_local_corpus(
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("zst"));
+            let is_append_only =
+                !item.is_sqlite && !compressed_origin && is_append_only_transcript(&item.disk_path);
             let rel_hint = compute_rel_hint(item.source, &item.disk_path);
 
-            if let Some((cached_size, cached_mtime, cached_sha, cached_comp)) = item.pinned_cached {
+            // Pinned streaming file (settle window active): reuse previous quiet state.
+            if let Some(prev) = item.pinned_append {
+                let sha256 = chunk_chain_digest(&prev.chunks);
+                return Ok(CollectedFile {
+                    session_key: item.session_key,
+                    origin_path: item.origin_path,
+                    rel_hint,
+                    raw_size: prev.tracked_size,
+                    stat_size: prev.tracked_size,
+                    mtime_ms: prev.mtime_ms,
+                    compressed_origin,
+                    sha256,
+                    existing_chunks: prev.chunks,
+                    new_delta: None,
+                    full_raw: None,
+                    new_tail_sha256: Some(prev.tail_sha256),
+                    cached_compressed_size: None,
+                    pinned_streaming: true,
+                    snapshotted_sqlite: false,
+                    is_append_only,
+                });
+            }
+            if let Some((cached_size, cached_mtime, cached_sha, cached_comp)) = item.pinned_raw {
                 return Ok(CollectedFile {
                     session_key: item.session_key,
                     origin_path: item.origin_path,
@@ -833,13 +963,75 @@ fn collect_local_corpus(
                     mtime_ms: cached_mtime,
                     compressed_origin,
                     sha256: cached_sha,
-                    compressed: None,
+                    existing_chunks: Vec::new(),
+                    new_delta: None,
+                    full_raw: None,
+                    new_tail_sha256: None,
                     cached_compressed_size: Some(cached_comp),
                     pinned_streaming: true,
                     snapshotted_sqlite: false,
+                    is_append_only,
                 });
             }
 
+            // Append-only transcript fast paths: unchanged OR O(1) pure-append delta!
+            if is_append_only && let Some(prev) = target_state.append_files.get(&item.origin_path) {
+                if prev.tracked_size == item.stat_size && prev.mtime_ms == item.mtime_ms {
+                    let sha256 = chunk_chain_digest(&prev.chunks);
+                    return Ok(CollectedFile {
+                        session_key: item.session_key,
+                        origin_path: item.origin_path,
+                        rel_hint,
+                        raw_size: prev.tracked_size,
+                        stat_size: item.stat_size,
+                        mtime_ms: item.mtime_ms,
+                        compressed_origin,
+                        sha256,
+                        existing_chunks: prev.chunks.clone(),
+                        new_delta: None,
+                        full_raw: None,
+                        new_tail_sha256: Some(prev.tail_sha256.clone()),
+                        cached_compressed_size: None,
+                        pinned_streaming: false,
+                        snapshotted_sqlite: false,
+                        is_append_only: true,
+                    });
+                }
+
+                if let Some((delta_bytes, new_tail_sha)) =
+                    try_read_append_delta(&item.disk_path, item.stat_size, prev)?
+                {
+                    let delta_sha = super::sha256_hex(&delta_bytes);
+                    let mut preview_chunks = prev.chunks.clone();
+                    preview_chunks.push(ArchivedChunk {
+                        blob_key: format!("blobs/{delta_sha}.zst"),
+                        sha256: delta_sha.clone(),
+                        raw_size: delta_bytes.len() as u64,
+                        compressed_size: 0,
+                    });
+                    let chain_sha = chunk_chain_digest(&preview_chunks);
+                    return Ok(CollectedFile {
+                        session_key: item.session_key,
+                        origin_path: item.origin_path,
+                        rel_hint,
+                        raw_size: item.stat_size,
+                        stat_size: item.stat_size,
+                        mtime_ms: item.mtime_ms,
+                        compressed_origin,
+                        sha256: chain_sha,
+                        existing_chunks: prev.chunks.clone(),
+                        new_delta: Some((delta_sha, delta_bytes)),
+                        full_raw: None,
+                        new_tail_sha256: Some(new_tail_sha),
+                        cached_compressed_size: None,
+                        pinned_streaming: false,
+                        snapshotted_sqlite: false,
+                        is_append_only: true,
+                    });
+                }
+            }
+
+            // Stat-cache hit for unchanged non-chunked files (including SQLite via main + -wal + -shm).
             if let Some((cached_size, cached_mtime, cached_sha, cached_comp)) =
                 target_state.raw_files.get(&item.origin_path)
                 && *cached_size == item.stat_size
@@ -854,13 +1046,18 @@ fn collect_local_corpus(
                     mtime_ms: item.mtime_ms,
                     compressed_origin,
                     sha256: cached_sha.clone(),
-                    compressed: None,
+                    existing_chunks: Vec::new(),
+                    new_delta: None,
+                    full_raw: None,
+                    new_tail_sha256: None,
                     cached_compressed_size: Some(*cached_comp),
                     pinned_streaming: false,
                     snapshotted_sqlite: false,
+                    is_append_only,
                 });
             }
 
+            // Full read / SQLite online backup snapshot.
             let raw = if item.is_sqlite {
                 snapshot_sqlite_bytes(&item.disk_path)?
             } else {
@@ -869,6 +1066,7 @@ fn collect_local_corpus(
             };
             let raw_size = raw.len() as u64;
             let sha256 = super::sha256_hex(&raw);
+            let new_tail_sha256 = is_append_only.then(|| tail_sha256_from_slice(&raw));
             Ok(CollectedFile {
                 session_key: item.session_key,
                 origin_path: item.origin_path,
@@ -878,10 +1076,14 @@ fn collect_local_corpus(
                 mtime_ms: item.mtime_ms,
                 compressed_origin,
                 sha256,
-                compressed: None,
+                existing_chunks: Vec::new(),
+                new_delta: None,
+                full_raw: Some(raw),
+                new_tail_sha256,
                 cached_compressed_size: None,
                 pinned_streaming: false,
                 snapshotted_sqlite: item.is_sqlite,
+                is_append_only,
             })
         })
         .collect();
@@ -915,7 +1117,6 @@ fn is_sqlite_file(path: &Path) -> bool {
         return true;
     }
     if let Ok(mut f) = File::open(path) {
-        use std::io::Read;
         let mut header = [0u8; 16];
         if f.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0" {
             return true;
@@ -980,190 +1181,6 @@ fn load_session_rows(paths: &Paths) -> Result<Vec<crate::analytics::SessionDetai
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn publish_search_index(
-    index: &SearchIndex,
-    machine_id: &str,
-    store: &RemoteStore,
-    generation: u64,
-    prev_files: &HashMap<String, IndexFileRef>,
-    target_state: &mut TargetPushState,
-    dry_run: bool,
-    report: &mut PushReport,
-) -> Result<PublishedIndex> {
-    let schema_fingerprint = index.schema_fingerprint()?;
-    let file_names = index.snapshot_file_names()?;
-
-    // Record exact byte slices Tantivy reads when opening this index + its segment readers.
-    let recorded_slices = record_tantivy_open_slices(index).unwrap_or_default();
-
-    let mut files = BTreeMap::new();
-    let mut hotcache = HotcacheBundle::default();
-    let mut total_bytes = 0u64;
-    let mut to_check: Vec<(String, u64, String, String)> = Vec::new();
-
-    for name in &file_names {
-        let file = index.snapshot_file(name)?;
-        let size = file.len() as u64;
-        total_bytes += size;
-
-        // Reuse cached SHA-256 for immutable segment files (anything except meta.json).
-        let sha256 = if name != "meta.json"
-            && let Some((cached_size, cached_sha)) = target_state.segment_hashes.get(name)
-            && *cached_size == size
-        {
-            cached_sha.clone()
-        } else {
-            let mut hasher = Sha256::new();
-            let mut offset = 0usize;
-            let len = file.len();
-            const HASH_CHUNK: usize = 4 * 1024 * 1024;
-            while offset < len {
-                let end = (offset + HASH_CHUNK).min(len);
-                let slice = file
-                    .read_range(offset..end)
-                    .with_context(|| format!("read {name} for hashing"))?;
-                hasher.update(&slice);
-                offset = end;
-            }
-            let digest = format!("{:x}", hasher.finalize());
-            if name != "meta.json" {
-                target_state
-                    .segment_hashes
-                    .insert(name.clone(), (size, digest.clone()));
-            }
-            digest
-        };
-
-        // Populate hotcache: small files whole, plus exact recorded Tantivy open slices + footer tail.
-        if size <= HOTCACHE_WHOLE_FILE_MAX {
-            let bytes = file
-                .read_range(0..file.len())
-                .with_context(|| format!("read {name} for hotcache"))?;
-            hotcache.whole_files.insert(name.clone(), bytes);
-        } else {
-            let mut slices = Vec::new();
-            if let Some(ranges) = recorded_slices.get(name) {
-                for r in ranges {
-                    let start = (r.start as usize).min(file.len());
-                    let end = (r.end as usize).min(file.len());
-                    if start < end {
-                        slices.push(CachedSlice {
-                            offset: start as u64,
-                            bytes: file.read_range(start..end)?,
-                        });
-                    }
-                }
-            }
-            let tail_len = HOTCACHE_TAIL_BYTES.min(size) as usize;
-            let tail_start = file.len() - tail_len;
-            slices.push(CachedSlice {
-                offset: tail_start as u64,
-                bytes: file.read_range(tail_start..file.len())?,
-            });
-            hotcache.slices.insert(name.clone(), slices);
-        }
-
-        let key = index_file_key(machine_id, &sha256);
-        to_check.push((name.clone(), size, sha256, key));
-    }
-
-    // Batch-check existence of any segment file not already listed in previous manifest.
-    let head_keys: Vec<String> = to_check
-        .iter()
-        .filter(|(_, size, sha, key)| {
-            !prev_files
-                .get(sha)
-                .is_some_and(|p| p.key == *key && p.size == *size)
-        })
-        .map(|(_, _, _, key)| key.clone())
-        .collect();
-    let head_results = store.head_many_concurrent(head_keys.clone(), 32)?;
-    let remote_sizes: HashMap<String, u64> = head_keys
-        .into_iter()
-        .zip(head_results)
-        .filter_map(|(k, s)| s.map(|sz| (k, sz)))
-        .collect();
-
-    for (name, size, sha256, key) in to_check {
-        let already_present = prev_files
-            .get(&sha256)
-            .is_some_and(|p| p.key == key && p.size == size)
-            || remote_sizes.get(&key) == Some(&size);
-
-        if already_present {
-            report.index_files_reused += 1;
-        } else {
-            if !dry_run {
-                let file = index.snapshot_file(&name)?;
-                store.put_stream(&key, size, |chunk_offset, chunk_len| {
-                    let start = chunk_offset as usize;
-                    let end = start + chunk_len;
-                    let slice = file
-                        .read_range(start..end)
-                        .with_context(|| format!("read {name} at {start}..{end}"))?;
-                    Ok(Bytes::from(slice))
-                })?;
-            }
-            report.index_files_uploaded += 1;
-            report.index_bytes_uploaded += size;
-        }
-
-        files.insert(name, IndexFileRef { key, size, sha256 });
-    }
-
-    let (compressed_hc, raw_hc_size) = hotcache.encode()?;
-    let hc_sha256 = super::sha256_hex(&compressed_hc);
-    let hc_key = hotcache_key(machine_id, &hc_sha256);
-    let hc_size = compressed_hc.len() as u64;
-    if store.head_size(&hc_key)? != Some(hc_size) {
-        if !dry_run {
-            store.put(&hc_key, compressed_hc)?;
-        }
-        report.index_bytes_uploaded += hc_size;
-    }
-
-    Ok(PublishedIndex {
-        generation,
-        published_ms: super::now_ms(),
-        memex_version: env!("CARGO_PKG_VERSION").to_string(),
-        schema_fingerprint,
-        total_bytes,
-        hotcache: Some(HotcacheRef {
-            key: hc_key,
-            sha256: hc_sha256,
-            compressed_size: hc_size,
-            raw_size: raw_hc_size,
-        }),
-        files,
-    })
-}
-
-/// Open the sealed snapshot through [`RecordingDirectory`] and touch every segment's
-/// inverted index, store reader, and fast fields so the exact byte ranges needed to open
-/// and initialize searches are captured into `HotcacheBundle`.
-fn record_tantivy_open_slices(
-    index: &SearchIndex,
-) -> Result<BTreeMap<String, Vec<std::ops::Range<u64>>>> {
-    let raw_dir = index
-        .raw_directory()
-        .ok_or_else(|| anyhow!("missing raw directory"))?;
-    let recorder = RecordingDirectory::new(raw_dir);
-    let probe = tantivy::Index::open(recorder.clone())?;
-    let reader = probe.reader()?;
-    let searcher = reader.searcher();
-    let text_field = probe.schema().get_field("text").ok();
-    for seg in searcher.segment_readers() {
-        let _ = seg.get_store_reader(0);
-        let _ = seg.fast_fields().u64("doc_id");
-        let _ = seg.fast_fields().u64("ts");
-        if let Some(field) = text_field {
-            let _ = seg.inverted_index(field);
-        }
-    }
-    Ok(recorder.coalesced_ranges())
-}
-
 fn compute_rel_hint(source: crate::types::SourceKind, path: &Path) -> Option<String> {
     let text = path.to_string_lossy();
     match source {
@@ -1206,5 +1223,47 @@ mod tests {
         let stamp3 = sqlite_stat_stamp(&db, &meta);
         assert_ne!(stamp1, stamp3);
         assert_eq!(stamp3.0, stamp1.0 + 20);
+    }
+
+    #[test]
+    fn append_delta_detects_pure_append_and_rejects_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let initial = b"{\"line\":1}\n{\"line\":2}\n";
+        fs::write(&path, initial).unwrap();
+        let prev = AppendFileState {
+            tracked_size: initial.len() as u64,
+            mtime_ms: 1,
+            tail_sha256: tail_sha256_from_slice(initial),
+            chunks: vec![ArchivedChunk {
+                blob_key: "blobs/a.zst".to_string(),
+                sha256: super::super::sha256_hex(initial),
+                raw_size: initial.len() as u64,
+                compressed_size: 10,
+            }],
+        };
+
+        // Pure append: returns ONLY the newly appended bytes!
+        let appended = b"{\"line\":3}\n";
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(appended).unwrap();
+        }
+        let new_size = fs::metadata(&path).unwrap().len();
+        let (delta, new_tail) = try_read_append_delta(&path, new_size, &prev)
+            .unwrap()
+            .expect("pure append must yield delta");
+        assert_eq!(delta, appended);
+        let full = fs::read(&path).unwrap();
+        assert_eq!(new_tail, tail_sha256_from_slice(&full));
+
+        // Rewrite of earlier bytes: tail hash mismatch returns None (triggers clean full upload).
+        fs::write(&path, b"{\"line\":9}\n{\"line\":2}\n{\"line\":3}\n").unwrap();
+        let rewritten_size = fs::metadata(&path).unwrap().len();
+        assert!(
+            try_read_append_delta(&path, rewritten_size, &prev)
+                .unwrap()
+                .is_none()
+        );
     }
 }

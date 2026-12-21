@@ -652,12 +652,10 @@ pub struct UserConfig {
     pub sync: SyncConfig,
 }
 
-/// `[sync]`: remote sync via a running `memex sync serve` hub (`http://` / `https://`)
-/// or an object store (`s3://bucket/prefix` / `file:///path`).
+/// `[sync]`: remote sync via a running `memex sync serve` hub (`http://` / `https://`).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SyncConfig {
-    /// Remote hub or object-store URL (`http://...`, `https://...`, `s3://bucket/prefix`, or
-    /// `file:///path`). Overridden by `MEMEX_SYNC_URL`.
+    /// Remote hub URL (`http://...` or `https://...`). Overridden by `MEMEX_SYNC_URL`.
     #[serde(alias = "repo")]
     pub url: Option<String>,
     /// Bearer token for authenticating with a `memex sync serve` hub.
@@ -671,25 +669,24 @@ pub struct SyncConfig {
     /// Mark this install as ephemeral (fresh UUID per push unless `MEMEX_SYNC_MACHINE_ID` is set).
     /// Overridden by `MEMEX_SYNC_EPHEMERAL`.
     pub ephemeral: Option<bool>,
-    /// Publish this machine's Tantivy search index during S3/file `memex sync push` (default true).
-    pub publish_index: Option<bool>,
-    /// Auto-download S3/file remote indexes up to this size in MiB; larger indexes open in
-    /// range-read mode (default 32 MiB).
-    pub auto_download_max_mib: Option<u64>,
-    /// Seconds to reuse cached S3/file remote manifests before re-listing (default 60).
-    pub manifest_cache_ttl_secs: Option<u64>,
     /// Automatically include an `http://`/`https://` sync hub as a federated remote machine
     /// (`"hub"`) in `memex search`, `memex sessions`, `memex session`, `memex show`, `memex context`,
-    /// and `memex mcp` (default true).
+    /// and `memex mcp` (default true, disabled automatically when `pull_replica = true`).
     pub auto_federate: Option<bool>,
+    /// Pull incremental remote records from the hub into the local index so this persistent
+    /// workstation can search the whole fleet offline with 0ms local latency (default false;
+    /// keep false on ephemeral sandboxes). Overridden by `MEMEX_SYNC_PULL_REPLICA`.
+    pub pull_replica: Option<bool>,
     /// Automatically push local changes from `memex daemon` on `push_interval_secs` (default true
     /// when `[sync] url` is configured).
     pub auto_push: Option<bool>,
-    /// Interval in seconds between background daemon sync pushes (default 300).
+    /// Interval in seconds between background daemon sync cycles (default 300).
     pub push_interval_secs: Option<u64>,
     /// Optional address (e.g. `"127.0.0.1:7742"`) to host `memex sync serve` directly inside
     /// `memex daemon`.
     pub serve_listen: Option<String>,
+    /// Optional S3 or `file://` backup mirror URL when hosting the embedded hub via `serve_listen`.
+    pub serve_mirror: Option<String>,
 }
 
 impl SyncConfig {
@@ -762,18 +759,17 @@ impl SyncConfig {
         self.ephemeral.unwrap_or(false)
     }
 
-    pub fn publish_index(&self) -> bool {
-        self.publish_index.unwrap_or(true)
-    }
-
-    pub fn auto_download_max_bytes(&self) -> u64 {
-        self.auto_download_max_mib
-            .unwrap_or(32)
-            .saturating_mul(1024 * 1024)
-    }
-
-    pub fn manifest_cache_ttl(&self) -> Duration {
-        Duration::from_secs(self.manifest_cache_ttl_secs.unwrap_or(60))
+    pub fn pull_replica(&self) -> bool {
+        if let Ok(value) = std::env::var("MEMEX_SYNC_PULL_REPLICA") {
+            let trimmed = value.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "1" | "true" | "yes" | "on") {
+                return true;
+            }
+            if matches!(trimmed.as_str(), "0" | "false" | "no" | "off") {
+                return false;
+            }
+        }
+        self.pull_replica.unwrap_or(false)
     }
 
     pub fn auto_federate(&self) -> bool {
@@ -785,6 +781,9 @@ impl SyncConfig {
             if matches!(trimmed.as_str(), "1" | "true" | "yes" | "on") {
                 return true;
             }
+        }
+        if self.pull_replica() {
+            return false;
         }
         self.auto_federate.unwrap_or(true)
     }

@@ -1,66 +1,33 @@
-//! Remote object-store sync (`s3://bucket/prefix` or `file:///path`) for durable raw session
-//! archives, instant cross-sandbox search, and session pull/restore.
+//! Hub-first remote sync (`memex sync serve` + optional S3/`file://` backup mirror).
 //!
-//! # Layout
-//!
-//! Every machine writes exclusively under its own prefix (`machines/<machine-id>/`), so
-//! hundreds of sandboxes can push concurrently with zero lock contention and per-sandbox
-//! IAM/R2 write credentials can be scoped to one prefix and revoked independently.
-//!
-//! ```text
-//! machines/<machine-id>/manifest.json                 machine metadata, session catalog, index pointer
-//! machines/<machine-id>/blobs/<sha256>.zst            zstd-compressed raw session files
-//! machines/<machine-id>/index/files/<sha256>          immutable Tantivy segment files
-//! machines/<machine-id>/index/hotcache/<sha256>.zst   single-GET zstd bundle of small index files
-//! ```
+//! Architecture:
+//! - One running `memex sync serve` hub per user/team (or embedded in `memex daemon` via
+//!   `[sync] serve_listen`): unified Tantivy index (continuous ingest + tiered compaction),
+//!   SQLite WAL catalog + monotonic `record_log`, content-addressed zstd chunk/blob store,
+//!   per-sandbox revocable bearer tokens, and optional `--mirror s3://...` backup.
+//! - Append-only byte-chunk + incremental record delta pushes (`push.rs`): long-running JSONL
+//!   sessions upload only appended bytes and index only new records; mutable SQLite sources use
+//!   `db + -wal + -shm` stat caching and online backup snapshots; idle ticks do 0 HTTP and 0 disk
+//!   writes.
+//! - Two client consumption modes:
+//!   1. **Thin/ephemeral sandboxes (default):** 0 bytes downloaded; `memex search`, `sessions`,
+//!      `session`, `show`, `context`, `mcp`, `web`, and `tui` natively federate to `"hub"` via
+//!      `POST /v1/rpc`.
+//!   2. **Persistent offline workstations (`pull_replica = true`):** pull incremental entries from
+//!      `GET /v1/records?since=<seq>` into the local index for instant 0ms offline search.
 
 pub mod client;
 pub mod daemon;
 pub mod hub;
 pub mod manifest;
-pub mod prune;
 pub mod push;
-pub mod remote_dir;
+pub mod replica;
 pub mod restore;
-pub mod search;
 pub mod store;
 pub mod tokens;
 
-use crate::config::Paths;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-/// Local cache directories under `<root>/sync/`.
-#[derive(Debug, Clone)]
-pub struct SyncCachePaths {
-    pub root: PathBuf,
-    pub manifests: PathBuf,
-    pub files: PathBuf,
-    pub hotcache: PathBuf,
-    pub pages: PathBuf,
-}
-
-impl SyncCachePaths {
-    pub fn new(paths: &Paths) -> Self {
-        let root = paths.root.join("sync").join("cache");
-        Self {
-            manifests: root.join("manifests"),
-            files: root.join("files"),
-            hotcache: root.join("hotcache"),
-            pages: root.join("pages"),
-            root,
-        }
-    }
-
-    pub fn ensure_dirs(&self) -> anyhow::Result<()> {
-        std::fs::create_dir_all(&self.manifests)?;
-        std::fs::create_dir_all(&self.files)?;
-        std::fs::create_dir_all(&self.hotcache)?;
-        std::fs::create_dir_all(&self.pages)?;
-        Ok(())
-    }
-}
 
 pub fn now_ms() -> i64 {
     SystemTime::now()

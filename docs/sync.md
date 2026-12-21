@@ -1,94 +1,89 @@
-# Remote sync (`memex sync`)
+# Memex Remote Sync (`memex sync`)
 
-`memex sync` gives your workstations and ephemeral sandboxes one shared, searchable session archive — **no external database (no Postgres/Neon/Supabase) required**.
+Memex syncs sessions across workstations and ephemeral cloud sandboxes through one lightweight, self-hosted **`memex sync serve`** hub process (zero external database) with an optional `--mirror s3://...` backup mirror.
 
-Run one **`memex sync serve`** process on a Mac, home server, or VM (backed by Memex's own Tantivy + SQLite + zstd blob store, with optional S3/R2 mirroring), **or** point directly at an S3/R2/`file://` bucket.
+## Architecture
 
-## Mode 1: Running Memex Hub (`memex sync serve`) — Recommended for many sandboxes
+- **One running hub (`memex sync serve` or `[sync] serve_listen` in `memex daemon`)**
+  - Holds one unified Tantivy search index (`open_or_create_for_continuous_ingest` + tiered small-segment compaction), SQLite WAL catalog (`hub.sqlite` + append-only `record_log`), and content-addressed zstd chunk/blob store (`blobs/<aa>/<sha256>.zst`).
+  - Batches concurrent sandbox pushes (`memex-hub-writer`) into a single Tantivy commit + `AnalyticsWriter` flush.
+  - Authenticates every request with per-sandbox revocable bearer tokens (`admin`, `sandbox`, `read`, optionally scoped by `--group` or `--machine-id`).
+  - Optional `--mirror s3://bucket/prefix` (or `file:///path`) mirrors compressed blobs and manifests for off-box durability.
+- **Append-only byte-chunk + incremental record deltas (`memex sync push`)**
+  - For `.jsonl`/`.ndjson` transcripts (Claude Code, Codex, Pi, etc.), an O(1) tail-hash check verifies pure appends and uploads **only newly appended bytes** as an immutable chunk (compacting back to 1 blob after 64 chunks) and indexes **only new records** (`incremental: true`, zero delete-and-reindex).
+  - For SQLite-backed sources (Cursor, OpenCode, Antigravity, etc.), a combined `db + -wal + -shm` stat cache skips unchanged databases with 0 `/tmp` backups, and changed DBs use SQLite's online backup API.
+  - Background daemon pushes use a 60s settle window (`settle_secs = 60`) for actively streaming files and short-circuit idle ticks with **0 HTTP calls and 0 disk writes**.
+  - Rewrites/truncations transparently fall back to a clean full upload and auto-reclaim superseded chunks/blobs on the hub.
+- **Two client modes**
+  1. **Thin / ephemeral sandboxes (default: `pull_replica = false`, `auto_federate = true`):** 0 bytes downloaded on startup. Setting `MEMEX_SYNC_URL` + `MEMEX_SYNC_TOKEN` automatically federates `"hub"` into `memex search`, `sessions`, `session`, `show`, `context`, `mcp`, `web`, and `tui`.
+  2. **Persistent offline workstations (`pull_replica = true` / `MEMEX_SYNC_PULL_REPLICA=1`):** Pulls incremental entries from `GET /v1/records?since=<seq>` (`memex sync pull-replica` or `memex daemon`) into the local index under `hub://<machine_id>/...` for instant 0 ms offline search across the entire fleet.
 
-Start the hub process on your Mac or host box:
+## Quickstart
+
+### 1. Start the hub (standalone or inside `memex daemon`)
 
 ```bash
-memex sync serve --listen 0.0.0.0:7742
-# Optional off-box S3/R2 mirror for raw blobs + manifests:
+# Standalone hub (optionally mirror blobs & manifests to S3/R2):
 memex sync serve --listen 0.0.0.0:7742 --mirror s3://my-bucket/memex
+
+# Or host it directly inside `memex daemon` via ~/.memex/config.toml:
+# [sync]
+# serve_listen = "0.0.0.0:7742"
+# serve_mirror = "s3://my-bucket/memex"
 ```
 
-On first startup, the hub mints and prints a bootstrap admin token (`mmx_...`). Create per-sandbox or per-machine revocable tokens anytime:
+### 2. Mint scoped tokens
 
 ```bash
-memex sync token create --name runner-42 --role sandbox --group sandboxes
-memex sync token create --name readonly-ci --role read
-memex sync token list
-memex sync token revoke runner-42   # instant 401 on next request; zero impact on other machines
+# Scoped token for ephemeral cloud sandboxes:
+memex sync token create --name sandboxes-fleet --role sandbox --group sandboxes
+
+# Read-only CI/search token:
+memex sync token create --name ci-reader --role read
+
+# Revoke immediately at any time:
+memex sync token revoke sandboxes-fleet
 ```
 
-### Ephemeral sandboxes (2 env vars, zero setup)
+### 3. Ephemeral sandbox (2 env vars, zero `config.toml`)
 
 ```bash
-export MEMEX_SYNC_URL="http://mac-mini.tailnet:7742"
+export MEMEX_SYNC_URL="http://hub.tailnet.ts.net:7742"
 export MEMEX_SYNC_TOKEN="mmx_..."
 export MEMEX_SYNC_GROUP="sandboxes"
 export MEMEX_SYNC_EPHEMERAL=1
 
-# Search your Mac + every other sandbox immediately on boot (1 RTT, < 15 ms, 0 MB download):
-# `MEMEX_SYNC_URL=http://...` auto-federates the hub into every Memex command and MCP!
-memex search "migration"
-memex sessions --machine hub
-memex session <session-id> --machine hub
-memex show <record-id> --machine hub
-memex context <record-id> --machine hub
-memex mcp   # all MCP tools see the hub automatically
+# Search the whole fleet immediately with 0 local downloads:
+memex search "connection pool deadlock"
 
-# Push raw transcripts + parsed records before exiting (batched commits, immediately searchable):
+# Push this sandbox's session before exit:
 memex sync push
 ```
 
-### Daemon integration (`~/.memex/config.toml`)
+### 4. Persistent offline workstation (`~/.memex/config.toml`)
 
 ```toml
 [sync]
-url = "http://mac-mini.tailnet:7742"
+url = "http://hub.tailnet.ts.net:7742"
 token = "mmx_..."
-auto_push = true          # daemon pushes incrementally in background
+label = "macbook-pro"
+group = "workstations"
+pull_replica = true
+auto_push = true
 push_interval_secs = 300
-auto_federate = true      # auto-registers "hub" in search, sessions, show, context, MCP
-# Optional: run the hub directly inside `memex daemon`:
-# serve_listen = "0.0.0.0:7742"
 ```
 
-### Pull or restore a session
+Run `memex daemon` (or `memex sync push` / `memex sync pull-replica`) to keep local and hub state synced while searching 100% offline.
+
+### 5. Restore or pull a session into your local harness
 
 ```bash
-# Restore byte-verified raw transcripts to a directory:
-memex sync restore <session-id> --to ./restored
-
-# Pull a Claude or Codex session straight into the local harness store to continue it:
+# Pull a Claude or Codex session straight into ~/.claude or ~/.codex to continue it:
 memex sync pull <session-id>
-# Divergent local copy? --fork mints a fresh session ID and rewrites the JSONL cleanly:
+
+# Divergent local copy? Mint a fresh UUIDv7 fork (rewrites sessionId / session_meta.id):
 memex sync pull <session-id> --fork
+
+# Restore raw files byte-verified into an export directory:
+memex sync restore <session-id> --to ./restored-sessions
 ```
-
-## Mode 2: Direct Object Store (`s3://` / `file://`)
-
-If you prefer no running process, point `MEMEX_SYNC_URL` (or `[sync] url` in `~/.memex/config.toml`) at `s3://my-bucket/memex` or `file:///Volumes/Backup/memex`.
-
-- Unchanged index generations short-circuit via `<root>/sync/push-state.json` (0 bytes hashed, 0 PUTs).
-- Manifests, blob checks, and raw uploads run concurrently on the async runtime.
-- Recorded Tantivy open slices (`RecordingDirectory`) are bundled into a single-GET zstd `hotcache` for range-read mode, with LRU page caching and RRF cross-machine score fusion.
-- SQLite-backed session sources are captured safely via SQLite's online backup API.
-
-## Commands
-
-| Command | Purpose |
-| --- | --- |
-| `memex sync serve [--listen ADDR] [--mirror URL] [--no-auth]` | Run the unified Memex sync & search hub process |
-| `memex sync token create \| list \| revoke` | Manage per-sandbox revocable bearer tokens |
-| `memex sync push [--ephemeral] [--group G] [--raw-only] [--no-index] [--dry-run] [--json]` | Push raw files/SQLite snapshots + records/index |
-| `memex sync search <query>` or `memex search <query> --remote` | Search across workstations and sandboxes |
-| `memex sync sessions [--machine M] [--group G] [--source S] [--project P]` | List remote sessions |
-| `memex sync machines [--group G] [--expand]` | List machines and folded ephemeral sandbox groups |
-| `memex sync restore [<session> \| --all] --to <dir>` | Byte-verified raw restore |
-| `memex sync pull <session> [--fork \| --force] [--dry-run]` | Pull Claude/Codex session into local harness store |
-| `memex sync status` | Show local identity, backend, and remote counts |
-| `memex sync prune [--machine M \| --group G \| --older-than-days N \| --sweep-orphans] --yes` | Delete expired sandboxes or sweep orphan blobs |

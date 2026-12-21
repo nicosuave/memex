@@ -1,16 +1,14 @@
 //! Restore raw sessions to an output directory, or pull a Claude/Codex session directly into
-//! the local harness store to continue it. Supports both a running `memex sync serve` hub
-//! (`http://`/`https://`) and direct object storage (`s3://`/`file://`).
+//! the local harness store to continue it from a running `memex sync serve` hub.
 //!
-//! When `--fork` is used on a divergent local transcript, a fresh UUIDv7 session ID is minted
-//! and rewritten inside the forked JSONL (`sessionId` for Claude, `session_meta.id` for Codex)
-//! so the harness treats the fork as a genuinely distinct session.
+//! Transparently reassembles chunked append-only files (`ArchivedFile.chunks`) and verifies
+//! SHA-256 + byte lengths on every chunk/blob. When `--fork` is used on a divergent local
+//! transcript, a fresh UUIDv7 session ID is minted and rewritten inside the forked JSONL
+//! (`sessionId` for Claude, `session_meta.id` for Codex) so the harness treats the fork as a
+//! genuinely distinct session.
 
-use super::SyncCachePaths;
 use super::client::HubClient;
-use super::manifest::{ArchivedFile, ArchivedSession, load_all_manifests};
-use super::search::filter_manifests;
-use super::store::RemoteStore;
+use super::manifest::{ArchivedFile, ArchivedSession};
 use crate::config::{Paths, UserConfig};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -70,20 +68,9 @@ pub struct PullOptions {
     pub dry_run: bool,
 }
 
-pub enum BlobFetcher<'a> {
-    Store(&'a RemoteStore),
-    Hub(&'a HubClient),
-}
-
-impl BlobFetcher<'_> {
-    fn fetch_raw(&self, file: &ArchivedFile) -> Result<Vec<u8>> {
-        let compressed = match self {
-            Self::Store(store) => store
-                .get(&file.blob_key)?
-                .ok_or_else(|| anyhow!("missing remote blob {}", file.blob_key))?
-                .to_vec(),
-            Self::Hub(client) => client.get_blob(&file.sha256)?,
-        };
+fn fetch_raw_from_hub(client: &HubClient, file: &ArchivedFile) -> Result<Vec<u8>> {
+    if file.chunks.is_empty() {
+        let compressed = client.get_blob(&file.sha256)?;
         let raw = zstd::decode_all(compressed.as_slice())
             .with_context(|| format!("decompress {}", file.blob_key))?;
         if raw.len() as u64 != file.raw_size {
@@ -102,36 +89,41 @@ impl BlobFetcher<'_> {
                 file.sha256
             );
         }
-        Ok(raw)
+        return Ok(raw);
     }
-}
 
-pub fn restore_sessions(
-    paths: &Paths,
-    config: &UserConfig,
-    store: &RemoteStore,
-    options: &RestoreOptions<'_>,
-) -> Result<RestoreReport> {
-    let cache = SyncCachePaths::new(paths);
-    let manifests = load_all_manifests(store, &cache, config.sync.manifest_cache_ttl(), true)?;
-    let machine_filter: Vec<String> = options
-        .machine
-        .map(|m| vec![m.to_string()])
-        .unwrap_or_default();
-    let selected = filter_manifests(manifests, &machine_filter, options.group);
-
-    let mut items = Vec::new();
-    for manifest in selected {
-        for session in manifest.sessions {
-            if let Some(target_id) = options.session_id
-                && session.session_id != target_id
-            {
-                continue;
-            }
-            items.push((manifest.machine_id.clone(), session));
+    let mut combined = Vec::with_capacity(file.raw_size as usize);
+    for chunk in &file.chunks {
+        let compressed = client.get_blob(&chunk.sha256)?;
+        let part = zstd::decode_all(compressed.as_slice())
+            .with_context(|| format!("decompress chunk {}", chunk.blob_key))?;
+        if part.len() as u64 != chunk.raw_size {
+            bail!(
+                "chunk {} raw size mismatch: expected {}, got {}",
+                chunk.blob_key,
+                chunk.raw_size,
+                part.len()
+            );
         }
+        let digest = super::sha256_hex(&part);
+        if digest != chunk.sha256 {
+            bail!(
+                "chunk {} sha256 mismatch: expected {}, got {digest}",
+                chunk.blob_key,
+                chunk.sha256
+            );
+        }
+        combined.extend_from_slice(&part);
     }
-    restore_items(paths, options, items, BlobFetcher::Store(store))
+    if combined.len() as u64 != file.raw_size {
+        bail!(
+            "reassembled file {} raw size mismatch: expected {}, got {}",
+            file.origin_path,
+            file.raw_size,
+            combined.len()
+        );
+    }
+    Ok(combined)
 }
 
 pub fn restore_sessions_from_hub(
@@ -144,14 +136,14 @@ pub fn restore_sessions_from_hub(
         .into_iter()
         .map(|m| (m.machine_id, m.session))
         .collect();
-    restore_items(paths, options, items, BlobFetcher::Hub(client))
+    restore_items(paths, options, items, client)
 }
 
 fn restore_items(
     paths: &Paths,
     options: &RestoreOptions<'_>,
     items: Vec<(String, ArchivedSession)>,
-    fetcher: BlobFetcher<'_>,
+    client: &HubClient,
 ) -> Result<RestoreReport> {
     if options.session_id.is_none() && !options.all {
         bail!("specify either <session> or --all");
@@ -176,7 +168,7 @@ fn restore_items(
 
     for (machine_id, session) in items {
         for file in &session.files {
-            let raw = fetcher.fetch_raw(file)?;
+            let raw = fetch_raw_from_hub(client, file)?;
             let target = safe_restore_path(options.dest, &machine_id, &file.origin_path)?;
             if target.exists() {
                 bail!("refusing to overwrite existing file {}", target.display());
@@ -203,39 +195,6 @@ fn restore_items(
     Ok(report)
 }
 
-pub fn pull_session(
-    paths: &Paths,
-    config: &UserConfig,
-    store: &RemoteStore,
-    options: &PullOptions,
-) -> Result<PullReport> {
-    let cache = SyncCachePaths::new(paths);
-    let manifests = load_all_manifests(store, &cache, config.sync.manifest_cache_ttl(), true)?;
-    let machine_filter: Vec<String> = options
-        .machine
-        .as_deref()
-        .map(|m| vec![m.to_string()])
-        .unwrap_or_default();
-    let selected = filter_manifests(manifests, &machine_filter, options.group.as_deref());
-
-    let mut matches = Vec::new();
-    for manifest in selected {
-        for session in manifest.sessions {
-            if session.session_id != options.session_id {
-                continue;
-            }
-            if let Some(src) = &options.source
-                && !session.source.eq_ignore_ascii_case(src)
-            {
-                continue;
-            }
-            matches.push((manifest.machine_id.clone(), manifest.label.clone(), session));
-        }
-    }
-
-    pull_matched(config, options, matches, BlobFetcher::Store(store))
-}
-
 pub fn pull_session_from_hub(
     config: &UserConfig,
     client: &HubClient,
@@ -257,14 +216,14 @@ pub fn pull_session_from_hub(
         .map(|m| (m.machine_id, m.machine_label, m.session))
         .collect();
 
-    pull_matched(config, options, matches, BlobFetcher::Hub(client))
+    pull_matched(config, options, matches, client)
 }
 
 fn pull_matched(
     config: &UserConfig,
     options: &PullOptions,
     matches: Vec<(String, String, ArchivedSession)>,
-    fetcher: BlobFetcher<'_>,
+    client: &HubClient,
 ) -> Result<PullReport> {
     if matches.is_empty() {
         bail!("session {:?} not found in remote store", options.session_id);
@@ -295,7 +254,7 @@ fn pull_matched(
     let mut forked_session_id: Option<String> = None;
 
     for file in &session.files {
-        let raw = fetcher.fetch_raw(file)?;
+        let raw = fetch_raw_from_hub(client, file)?;
         let mut target = resolve_harness_destination(config, session, file)?;
 
         let action = if target.exists() {
