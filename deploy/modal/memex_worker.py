@@ -70,10 +70,30 @@ def _sanitize_tenant(raw: str | None) -> str:
     return t
 
 
+def _configured_url_tenant() -> str | None:
+    base = os.environ.get("MEMEX_SYNC_URL", "").strip()
+    if not base:
+        return None
+    qs = dict(parse_qsl(urlparse(base).query))
+    raw = qs.get("tenant")
+    return _sanitize_tenant(raw) if raw else None
+
+
+def _effective_tenant(tenant: str | None) -> str:
+    """Resolve the active tenant consistently for both state-dir and sync-URL routing.
+
+    Explicit non-None tenant overrides win; when scheduled jobs pass `tenant=None`, preserve any
+    `?tenant=...` configured on `MEMEX_SYNC_URL` instead of collapsing it to `"default"`!
+    """
+    if tenant is not None:
+        return _sanitize_tenant(tenant)
+    return _configured_url_tenant() or "default"
+
+
 def _tenant_state_dir(tenant: str | None) -> str:
     # Isolate EVERY tenant (including "default") under sibling directories so a tenant named
     # "state", "index", or "vectors" can never collide with default's Memex root directories!
-    safe = _sanitize_tenant(tenant)
+    safe = _effective_tenant(tenant)
     return f"{STATE_DIR}/tenants/{safe}"
 
 
@@ -98,11 +118,7 @@ def _sync_url_for_tenant(tenant: str | None) -> str | None:
     base = os.environ.get("MEMEX_SYNC_URL", "").strip()
     if not base:
         return None
-    # Preserve any configured `?tenant=...` query param on MEMEX_SYNC_URL when scheduled jobs
-    # invoke `_sync_url_for_tenant(None)` without an explicit tenant override!
-    if tenant is None:
-        return base
-    safe = _sanitize_tenant(tenant)
+    safe = _effective_tenant(tenant)
     parsed = urlparse(base)
     qs = dict(parse_qsl(parsed.query))
     if safe == "default":
@@ -155,7 +171,8 @@ def run_compact_job(force: bool = False, tenant: str | None = None) -> dict:
     args = ["sync", "compact", "--json"]
     if force:
         args.append("--force")
-    return _run_memex(args, tenant=tenant)
+    effective_tenant = _effective_tenant(tenant)
+    return _run_memex(args, tenant=effective_tenant)
 
 
 @app.function(
@@ -173,7 +190,7 @@ def run_replica_job(action: str, tenant: str | None = None) -> dict:
     (prevents concurrent LWW volume conflicts between embedding backfill and nightly dream runs).
     """
     STATE_VOLUME.reload()
-    safe_tenant = _sanitize_tenant(tenant)
+    safe_tenant = _effective_tenant(tenant)
     tenant_dir = _tenant_state_dir(safe_tenant)
     pull = _run_memex(
         ["sync", "pull-replica", "--json"],
@@ -236,7 +253,7 @@ def compact_index(
 ) -> JSONResponse:
     """Authenticated webhook triggered by Cloudflare DO; returns 202 immediately via `.spawn()`."""
     _verify_webhook_auth(authorization)
-    tenant = _sanitize_tenant(payload.get("tenant"))
+    tenant = _effective_tenant(payload.get("tenant"))
     call = run_compact_job.spawn(
         force=bool(payload.get("force", False)),
         tenant=tenant,
@@ -252,6 +269,6 @@ def backfill_embeddings(
 ) -> JSONResponse:
     """Authenticated webhook triggered by Cloudflare DO; returns 202 immediately via `.spawn()`."""
     _verify_webhook_auth(authorization)
-    tenant = _sanitize_tenant(payload.get("tenant"))
+    tenant = _effective_tenant(payload.get("tenant"))
     call = run_replica_job.spawn(action="embed", tenant=tenant)
     return JSONResponse({"enqueued": True, "call_id": call.object_id}, status_code=202)

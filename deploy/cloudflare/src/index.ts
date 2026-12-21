@@ -123,40 +123,74 @@ async function handleEdgeR2(
     return authCheck;
   }
 
-  // POST /v1/blobs/check -> reserve checked SHAs in DO + batch HEAD against tenant-prefixed R2 keys
+  // POST /v1/blobs/check -> query active blob_objects catalog in DO (falling back to legacy R2)
   if (url.pathname === "/v1/blobs/check" && request.method === "POST") {
     const body = (await request.json()) as { sha256s: string[] };
     const missing: string[] = [];
     const shas = (body.sha256s || []).filter((s) => /^[0-9a-f]{64}$/i.test(s));
-    let deletingSet = new Set<string>();
-    if (shas.length > 0) {
-      const reserveResp = await stub.fetch(
-        new Request("https://do.internal/internal/blobs/reserve", {
-          method: "POST",
-          headers: {
-            Authorization: request.headers.get("Authorization") ?? "",
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ shas }),
-        }),
-      );
-      if (!reserveResp.ok) return reserveResp;
-      const reserveJson = (await reserveResp.json()) as { deleting?: string[] };
-      deletingSet = new Set(reserveJson.deleting ?? []);
+    if (shas.length === 0) {
+      return jsonResponse({ missing });
     }
-    // Process in bounded batches to respect Workers simultaneous-connection limits.
+    const checkResp = await stub.fetch(
+      new Request("https://do.internal/internal/blobs/check", {
+        method: "POST",
+        headers: {
+          Authorization: request.headers.get("Authorization") ?? "",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ shas }),
+      }),
+    );
+    if (!checkResp.ok) return checkResp;
+    const checkJson = (await checkResp.json()) as {
+      present: Record<string, { r2_key: string; generation: number }>;
+      unknown: string[];
+    };
+
     const BATCH = 16;
-    for (let i = 0; i < shas.length; i += BATCH) {
-      const slice = shas.slice(i, i + BATCH);
+    // Verify cataloged blob_objects still exist in R2 (handling any external deletion cleanly).
+    const presentEntries = Object.entries(checkJson.present ?? {});
+    for (let i = 0; i < presentEntries.length; i += BATCH) {
+      const slice = presentEntries.slice(i, i + BATCH);
       const checks = await Promise.all(
-        slice.map(async (sha) => {
-          if (deletingSet.has(sha)) return sha;
-          const rel = `blobs/${sha}.zst`;
-          let head = await env.MEMEX_R2.head(tenantKey(tenant, rel));
-          if (!head) {
-            head = await env.MEMEX_R2.head(rel);
+        slice.map(async ([sha, info]) => {
+          let head = await env.MEMEX_R2.head(tenantKey(tenant, info.r2_key));
+          if (!head && info.generation === 0) {
+            head = await env.MEMEX_R2.head(info.r2_key);
           }
           return head ? null : sha;
+        }),
+      );
+      for (const sha of checks) {
+        if (sha) missing.push(sha);
+      }
+    }
+
+    // For SHAs not yet in `blob_objects`, probe legacy `blobs/<sha>.zst` once and backfill!
+    const unknown = checkJson.unknown ?? [];
+    for (let i = 0; i < unknown.length; i += BATCH) {
+      const slice = unknown.slice(i, i + BATCH);
+      const checks = await Promise.all(
+        slice.map(async (sha) => {
+          const legacyRel = `blobs/${sha}.zst`;
+          let head = await env.MEMEX_R2.head(tenantKey(tenant, legacyRel));
+          if (!head) {
+            head = await env.MEMEX_R2.head(legacyRel);
+          }
+          if (head) {
+            await stub.fetch(
+              new Request("https://do.internal/internal/blobs/commit", {
+                method: "POST",
+                headers: {
+                  Authorization: request.headers.get("Authorization") ?? "",
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify({ sha, generation: 0, r2_key: legacyRel }),
+              }),
+            );
+            return null;
+          }
+          return sha;
         }),
       );
       for (const sha of checks) {
@@ -188,28 +222,47 @@ async function handleEdgeR2(
       return jsonResponse({ error: "invalid r2 key" }, 400);
     }
   }
-  const r2Key = tenantKey(tenant, relKey);
 
   if (request.method === "PUT") {
+    const data = await request.arrayBuffer();
     if (blobSha) {
-      const reserveResp = await stub.fetch(
-        new Request("https://do.internal/internal/blobs/reserve", {
+      // Allocate a fresh immutable generation-specific R2 key (`blobs/<sha>.g<gen>.zst`) so a
+      // stalled GC deletion of an older generation can NEVER delete a newly uploaded blob!
+      const allocResp = await stub.fetch(
+        new Request("https://do.internal/internal/blobs/allocate", {
           method: "POST",
           headers: {
             Authorization: request.headers.get("Authorization") ?? "",
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({ shas: [blobSha] }),
+          body: JSON.stringify({ sha: blobSha }),
         }),
       );
-      if (!reserveResp.ok) return reserveResp;
-      const reserveJson = (await reserveResp.json()) as { deleting?: string[] };
-      if (reserveJson.deleting?.includes(blobSha)) {
-        return jsonResponse({ error: `blob ${blobSha} is currently being reclaimed; retry upload` }, 409);
-      }
+      if (!allocResp.ok) return allocResp;
+      const alloc = (await allocResp.json()) as { generation: number; r2_key: string };
+      await env.MEMEX_R2.put(tenantKey(tenant, alloc.r2_key), data, {
+        httpMetadata: {
+          contentType: request.headers.get("Content-Type") ?? "application/octet-stream",
+        },
+      });
+      const commitResp = await stub.fetch(
+        new Request("https://do.internal/internal/blobs/commit", {
+          method: "POST",
+          headers: {
+            Authorization: request.headers.get("Authorization") ?? "",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            sha: blobSha,
+            generation: alloc.generation,
+            r2_key: alloc.r2_key,
+          }),
+        }),
+      );
+      if (!commitResp.ok) return commitResp;
+      return new Response(null, { status: 204 });
     }
-    const data = await request.arrayBuffer();
-    await env.MEMEX_R2.put(r2Key, data, {
+    await env.MEMEX_R2.put(tenantKey(tenant, relKey), data, {
       httpMetadata: {
         contentType: request.headers.get("Content-Type") ?? "application/octet-stream",
       },
@@ -217,8 +270,29 @@ async function handleEdgeR2(
     return new Response(null, { status: 204 });
   }
 
+  // For GET/HEAD on `/v1/blobs/{sha}`, resolve active immutable generation key from DO first.
+  let activeRelKey = relKey;
+  if (blobSha) {
+    const resResp = await stub.fetch(
+      new Request(`https://do.internal/internal/blobs/resolve?sha=${encodeURIComponent(blobSha)}`, {
+        method: "GET",
+        headers: { Authorization: request.headers.get("Authorization") ?? "" },
+      }),
+    );
+    if (resResp.ok) {
+      const resolved = (await resResp.json()) as { r2_key: string | null };
+      if (resolved.r2_key) {
+        activeRelKey = resolved.r2_key;
+      }
+    }
+  }
+  const r2Key = tenantKey(tenant, activeRelKey);
+
   if (request.method === "HEAD") {
     let head = await env.MEMEX_R2.head(r2Key);
+    if (!head && activeRelKey !== relKey) {
+      head = await env.MEMEX_R2.head(tenantKey(tenant, relKey));
+    }
     if (!head) {
       head = await env.MEMEX_R2.head(relKey);
     }
@@ -240,6 +314,11 @@ async function handleEdgeR2(
     if (rangeHeader) {
       let resolvedKey = r2Key;
       let head = await env.MEMEX_R2.head(r2Key);
+      if (!head && activeRelKey !== relKey) {
+        const legacyTenant = tenantKey(tenant, relKey);
+        head = await env.MEMEX_R2.head(legacyTenant);
+        if (head) resolvedKey = legacyTenant;
+      }
       if (!head) {
         head = await env.MEMEX_R2.head(relKey);
         if (head) resolvedKey = relKey;
@@ -270,6 +349,9 @@ async function handleEdgeR2(
 
     // Plain un-ranged GET: single R2.get call (no redundant R2.head round-trip).
     let obj = await env.MEMEX_R2.get(r2Key);
+    if (!obj && activeRelKey !== relKey) {
+      obj = await env.MEMEX_R2.get(tenantKey(tenant, relKey));
+    }
     if (!obj) {
       obj = await env.MEMEX_R2.get(relKey);
     }
@@ -387,6 +469,7 @@ export class MemexHubDO implements DurableObject {
       CREATE TABLE IF NOT EXISTS cas_meta (
         id INTEGER PRIMARY KEY CHECK(id = 1),
         generation INTEGER NOT NULL DEFAULT 0,
+        blob_gen INTEGER NOT NULL DEFAULT 0,
         memex_version TEXT NOT NULL DEFAULT '${DEFAULT_MEMEX_VERSION}',
         schema_fingerprint TEXT NOT NULL DEFAULT '',
         server_epoch TEXT NOT NULL DEFAULT '',
@@ -429,20 +512,25 @@ export class MemexHubDO implements DurableObject {
         created_ms INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS applied_ops (
-        op_id TEXT PRIMARY KEY,
         op_kind TEXT NOT NULL DEFAULT 'push',
+        op_id TEXT NOT NULL,
         machine_id TEXT,
         response_json TEXT NOT NULL,
+        created_ms INTEGER NOT NULL,
+        PRIMARY KEY (op_kind, op_id)
+      );
+      CREATE TABLE IF NOT EXISTS blob_objects (
+        sha256 TEXT PRIMARY KEY,
+        generation INTEGER NOT NULL,
+        r2_key TEXT NOT NULL,
         created_ms INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS blob_reservations (
-        sha256 TEXT PRIMARY KEY,
-        expires_ms INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS deleting_blobs (
-        sha256 TEXT PRIMARY KEY,
-        sweep_id TEXT NOT NULL DEFAULT '',
-        started_ms INTEGER NOT NULL
+        reservation_id TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        expires_ms INTEGER NOT NULL,
+        PRIMARY KEY (reservation_id, sha256)
       );
       CREATE TABLE IF NOT EXISTS gc_locks (
         lock_key TEXT PRIMARY KEY,
@@ -473,7 +561,7 @@ export class MemexHubDO implements DurableObject {
     this.ensureColumn("machines", "deleted_at_ms", "INTEGER");
     this.ensureColumn("applied_ops", "op_kind", "TEXT NOT NULL DEFAULT 'push'");
     this.ensureColumn("applied_ops", "machine_id", "TEXT");
-    this.ensureColumn("deleting_blobs", "sweep_id", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("cas_meta", "blob_gen", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("cas_meta", "memex_version", `TEXT NOT NULL DEFAULT '${DEFAULT_MEMEX_VERSION}'`);
     this.ensureColumn("cas_meta", "server_epoch", "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn("session_projects", "deleted", "INTEGER NOT NULL DEFAULT 0");
@@ -482,6 +570,60 @@ export class MemexHubDO implements DurableObject {
     this.ensureColumn("record_log", "records_r2_key", "TEXT");
     this.ensureColumn("record_log", "records_sha256", "TEXT");
     this.ensureColumn("record_log", "records_count", "INTEGER");
+
+    // Migrate legacy `applied_ops` (single-column PK `op_id`) to composite PK `(op_kind, op_id)`
+    // AND classify legacy Pass-4 prune receipts from their stored response JSON so retries across
+    // upgrades NEVER treat a historical prune receipt as a push receipt!
+    const aoCols = this.sql.exec<{ name: string; pk: number }>("PRAGMA table_info(applied_ops)").toArray();
+    const opKindPk = aoCols.find((c) => c.name === "op_kind")?.pk ?? 0;
+    if (opKindPk === 0) {
+      this.sql.exec(`
+        CREATE TABLE applied_ops_v2 (
+          op_kind TEXT NOT NULL DEFAULT 'push',
+          op_id TEXT NOT NULL,
+          machine_id TEXT,
+          response_json TEXT NOT NULL,
+          created_ms INTEGER NOT NULL,
+          PRIMARY KEY (op_kind, op_id)
+        );
+        INSERT OR REPLACE INTO applied_ops_v2 (op_kind, op_id, machine_id, response_json, created_ms)
+        SELECT
+          CASE
+            WHEN response_json LIKE '%"machines_deleted"%' THEN 'prune'
+            WHEN op_kind IN ('push', 'prune') THEN op_kind
+            ELSE 'push'
+          END,
+          op_id,
+          machine_id,
+          response_json,
+          created_ms
+        FROM applied_ops;
+        DROP TABLE applied_ops;
+        ALTER TABLE applied_ops_v2 RENAME TO applied_ops;
+      `);
+    } else {
+      // Even if composite PK already exists, ensure any misclassified Pass-4 prune receipts are fixed.
+      this.sql.exec(`
+        UPDATE OR IGNORE applied_ops
+        SET op_kind = 'prune'
+        WHERE op_kind = 'push' AND response_json LIKE '%"machines_deleted"%'
+      `);
+    }
+
+    // Migrate legacy `blob_reservations` (single-column PK `sha256`) to per-push `(reservation_id, sha256, generation)`.
+    const brCols = this.sql.exec<{ name: string }>("PRAGMA table_info(blob_reservations)").toArray();
+    if (!brCols.some((c) => c.name === "reservation_id")) {
+      this.sql.exec(`
+        DROP TABLE blob_reservations;
+        CREATE TABLE blob_reservations (
+          reservation_id TEXT NOT NULL,
+          sha256 TEXT NOT NULL,
+          generation INTEGER NOT NULL,
+          expires_ms INTEGER NOT NULL,
+          PRIMARY KEY (reservation_id, sha256)
+        );
+      `);
+    }
 
     // Migrate legacy session_projects / session_tags without `machine_id` PK column.
     const spCols = this.sql.exec<{ name: string }>("PRAGMA table_info(session_projects)").toArray();
@@ -519,6 +661,66 @@ export class MemexHubDO implements DurableObject {
         DROP TABLE session_tags;
         ALTER TABLE session_tags_v2 RENAME TO session_tags;
       `);
+    }
+
+    // Backfill unambiguous legacy blank-machine_id assignments to their unique owning session machine
+    // so upgraded sessions never have competing blank + owned assignment rows.
+    const legacySp = this.sql
+      .exec<{ source: string; session_id: string; project: string; updated_at: number; deleted: number }>(
+        "SELECT source, session_id, project, updated_at, deleted FROM session_projects WHERE machine_id = ''",
+      )
+      .toArray();
+    for (const row of legacySp) {
+      const owners = this.sql
+        .exec<{ machine_id: string }>(
+          "SELECT DISTINCT machine_id FROM sessions WHERE source = ? AND session_id = ?",
+          row.source,
+          row.session_id,
+        )
+        .toArray();
+      if (owners.length === 1) {
+        this.sql.exec(
+          `INSERT OR IGNORE INTO session_projects (machine_id, source, session_id, project, updated_at, deleted)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          owners[0].machine_id,
+          row.source,
+          row.session_id,
+          row.project,
+          row.updated_at,
+          row.deleted,
+        );
+        this.sql.exec(
+          "DELETE FROM session_projects WHERE machine_id = '' AND source = ? AND session_id = ?",
+          row.source,
+          row.session_id,
+        );
+      }
+    }
+
+    // Reconstruct durable `machines(deleted = 1)` tombstones for machines that were physically
+    // deleted under Pass 4 (identified by their latest `record_log` event having `deleted = 1`),
+    // preventing delayed Pass-4 initial pushes from resurrecting deleted machines after upgrade!
+    const deletedLogs = this.sql
+      .exec<{ machine_id: string; created_ms: number }>(
+        `SELECT rl.machine_id, rl.created_ms
+         FROM record_log rl
+         JOIN (SELECT machine_id, MAX(seq) AS max_seq FROM record_log GROUP BY machine_id) latest
+           ON latest.machine_id = rl.machine_id AND latest.max_seq = rl.seq
+         WHERE rl.deleted = 1
+           AND rl.machine_id NOT IN (SELECT machine_id FROM machines)`,
+      )
+      .toArray();
+    for (const d of deletedLogs) {
+      this.sql.exec(
+        `INSERT OR IGNORE INTO machines
+         (machine_id, label, group_name, ephemeral, incarnation, revision, deleted, deleted_at_ms, updated_ms)
+         VALUES (?, ?, NULL, 0, ?, 1, 1, ?, ?)`,
+        d.machine_id,
+        d.machine_id,
+        `inc_tomb_${randomHex(12)}`,
+        d.created_ms,
+        d.created_ms,
+      );
     }
 
     // Backfill incarnations for legacy machines rows so optimistic concurrency works immediately.
@@ -660,7 +862,88 @@ export class MemexHubDO implements DurableObject {
       return jsonResponse({ ok: true, role: token.role });
     }
 
-    if (path === "/internal/blobs/reserve" && request.method === "POST") {
+    if (path === "/internal/blobs/allocate" && request.method === "POST") {
+      if (token.role === "read") {
+        return jsonResponse({ error: "token does not have push permission" }, 403);
+      }
+      const body = (await request.json()) as { sha?: string };
+      const sha = body.sha ?? "";
+      if (!/^[0-9a-f]{64}$/i.test(sha)) {
+        return jsonResponse({ error: "invalid sha256" }, 400);
+      }
+      const nextGen = this.sql
+        .exec<{ g: number }>("SELECT blob_gen + 1 AS g FROM cas_meta WHERE id = 1")
+        .one().g;
+      this.sql.exec("UPDATE cas_meta SET blob_gen = ? WHERE id = 1", nextGen);
+      // Reserve the newly allocated generation immediately so an overlapping sweep cannot
+      // delete the physical object between R2.put and /internal/blobs/commit!
+      this.sql.exec(
+        "INSERT OR REPLACE INTO blob_reservations (reservation_id, sha256, generation, expires_ms) VALUES (?, ?, ?, ?)",
+        `alloc:${nextGen}`,
+        sha,
+        nextGen,
+        Date.now() + ORPHAN_UPLOAD_GRACE_MS,
+      );
+      return jsonResponse({ generation: nextGen, r2_key: `blobs/${sha}.g${nextGen}.zst` });
+    }
+
+    if (path === "/internal/blobs/commit" && request.method === "POST") {
+      if (token.role === "read") {
+        return jsonResponse({ error: "token does not have push permission" }, 403);
+      }
+      const body = (await request.json()) as { sha?: string; generation?: number; r2_key?: string };
+      const sha = body.sha ?? "";
+      if (!/^[0-9a-f]{64}$/i.test(sha) || typeof body.generation !== "number" || !body.r2_key) {
+        return jsonResponse({ error: "invalid blob commit" }, 400);
+      }
+      const now = Date.now();
+      this.sql.exec(
+        `INSERT INTO blob_objects (sha256, generation, r2_key, created_ms) VALUES (?, ?, ?, ?)
+         ON CONFLICT(sha256) DO UPDATE SET
+           generation = excluded.generation,
+           r2_key = excluded.r2_key,
+           created_ms = excluded.created_ms
+         WHERE excluded.generation >= blob_objects.generation`,
+        sha,
+        body.generation,
+        body.r2_key,
+        now,
+      );
+      this.sql.exec(
+        "DELETE FROM blob_reservations WHERE reservation_id = ? AND sha256 = ?",
+        `alloc:${body.generation}`,
+        sha,
+      );
+      this.sql.exec(
+        `INSERT OR REPLACE INTO blob_reservations (reservation_id, sha256, generation, expires_ms)
+         VALUES (?, ?, ?, ?)`,
+        `upload:${body.generation}`,
+        sha,
+        body.generation,
+        now + ORPHAN_UPLOAD_GRACE_MS,
+      );
+      return jsonResponse({ ok: true });
+    }
+
+    if (path === "/internal/blobs/resolve" && request.method === "GET") {
+      const sha = url.searchParams.get("sha") ?? "";
+      if (!/^[0-9a-f]{64}$/i.test(sha)) {
+        return jsonResponse({ error: "invalid sha256" }, 400);
+      }
+      const rows = this.sql
+        .exec<{ r2_key: string; generation: number }>(
+          "SELECT r2_key, generation FROM blob_objects WHERE sha256 = ?",
+          sha,
+        )
+        .toArray();
+      return jsonResponse(
+        rows.length > 0
+          ? { r2_key: rows[0].r2_key, generation: rows[0].generation }
+          : { r2_key: null, generation: null },
+      );
+    }
+
+    if (path === "/internal/blobs/check" && request.method === "POST") {
       if (token.role === "read") {
         return jsonResponse({ error: "token does not have push permission" }, 403);
       }
@@ -668,41 +951,33 @@ export class MemexHubDO implements DurableObject {
       const now = Date.now();
       const expires = now + ORPHAN_UPLOAD_GRACE_MS;
       this.sql.exec("DELETE FROM blob_reservations WHERE expires_ms <= ?", now);
-      // Recover stranded `deleting_blobs` markers left behind by a crashed GC sweep whose lock
-      // has expired (> 120s old with no active `gc_locks` owner).
-      const activeLock = this.sql
-        .exec<{ sweep_id: string }>("SELECT sweep_id FROM gc_locks WHERE lock_key = 'orphan_sweep' AND expires_ms > ?", now)
-        .toArray();
-      const activeSweepId = activeLock.length > 0 ? activeLock[0].sweep_id : null;
-      if (activeSweepId) {
-        this.sql.exec(
-          "DELETE FROM deleting_blobs WHERE sweep_id != ? AND started_ms <= ?",
-          activeSweepId,
-          now - 120_000,
-        );
-      } else {
-        this.sql.exec("DELETE FROM deleting_blobs WHERE started_ms <= ?", now - 120_000);
-      }
-
-      const deletingRows = this.sql
-        .exec<{ sha256: string }>("SELECT sha256 FROM deleting_blobs")
-        .toArray();
-      const deletingSet = new Set(deletingRows.map((r) => r.sha256));
-      const deleting: string[] = [];
+      const checkResId = `check:${randomHex(8)}`;
+      const present: Record<string, { r2_key: string; generation: number }> = {};
+      const unknown: string[] = [];
       for (const sha of body.shas ?? []) {
         if (!/^[0-9a-f]{64}$/i.test(sha)) continue;
-        if (deletingSet.has(sha)) {
-          deleting.push(sha);
-          continue;
+        const rows = this.sql
+          .exec<{ r2_key: string; generation: number }>(
+            "SELECT r2_key, generation FROM blob_objects WHERE sha256 = ?",
+            sha,
+          )
+          .toArray();
+        if (rows.length > 0) {
+          present[sha] = { r2_key: rows[0].r2_key, generation: rows[0].generation };
+          // Only reserve THIS existing `(sha, generation)` under an isolated check reservation ID;
+          // a check for a missing SHA NEVER creates a reservation that could satisfy another push!
+          this.sql.exec(
+            "INSERT OR REPLACE INTO blob_reservations (reservation_id, sha256, generation, expires_ms) VALUES (?, ?, ?, ?)",
+            checkResId,
+            sha,
+            rows[0].generation,
+            expires,
+          );
+        } else {
+          unknown.push(sha);
         }
-        this.sql.exec(
-          `INSERT INTO blob_reservations (sha256, expires_ms) VALUES (?, ?)
-           ON CONFLICT(sha256) DO UPDATE SET expires_ms = MAX(blob_reservations.expires_ms, excluded.expires_ms)`,
-          sha,
-          expires,
-        );
       }
-      return jsonResponse({ ok: true, deleting });
+      return jsonResponse({ present, unknown });
     }
 
     // Authoritative publisher state (incarnation, revision, deleted tombstone, server_epoch, optional op_id receipt)
@@ -866,9 +1141,8 @@ export class MemexHubDO implements DurableObject {
         return jsonResponse({ error: "schema_fingerprint is required when publishing a segment" }, 400);
       }
 
-      // Collect all referenced blob SHAs and reserve them synchronously BEFORE awaiting R2 HEAD!
-      // Any blob currently in `deleting_blobs` is immediately rejected with 409; and right before
-      // SQLite commit we verify EVERY referenced blob STILL holds an active unexpired reservation!
+      // Collect all referenced blob SHAs and bind THIS push to an exclusive per-push reservation
+      // `(reservationId, sha, generation)` BEFORE any async R2 call!
       const referencedShas = new Set<string>();
       for (const s of req.sessions ?? []) {
         for (const f of s.files ?? []) {
@@ -881,579 +1155,647 @@ export class MemexHubDO implements DurableObject {
           }
         }
       }
-      if (referencedShas.size > 0) {
-        const deletingRows = this.sql
-          .exec<{ sha256: string }>("SELECT sha256 FROM deleting_blobs")
-          .toArray();
-        const deletingSet = new Set(deletingRows.map((r) => r.sha256));
-        const resExpires = now + ORPHAN_UPLOAD_GRACE_MS;
-        for (const sha of referencedShas) {
-          if (deletingSet.has(sha)) {
-            return jsonResponse(
-              { error: `referenced blob ${sha} is being reclaimed by GC; re-upload and retry` },
-              409,
-            );
-          }
-          this.sql.exec(
-            `INSERT INTO blob_reservations (sha256, expires_ms) VALUES (?, ?)
-             ON CONFLICT(sha256) DO UPDATE SET expires_ms = MAX(blob_reservations.expires_ms, excluded.expires_ms)`,
-            sha,
-            resExpires,
-          );
-        }
 
-        const shaList = Array.from(referencedShas);
-        const BATCH = 16;
-        for (let i = 0; i < shaList.length; i += BATCH) {
-          const slice = shaList.slice(i, i + BATCH);
-          const checks = await Promise.all(
-            slice.map(async (sha) => {
-              const rel = `blobs/${sha}.zst`;
-              let head = await this.env.MEMEX_R2.head(tenantKey(tenant, rel));
-              if (!head) {
-                head = await this.env.MEMEX_R2.head(rel);
+      const reservationId = `push_${randomHex(12)}`;
+      const expectedBlobs = new Map<string, { generation: number; r2_key: string }>();
+      const releasePushReservation = () => {
+        if (expectedBlobs.size > 0) {
+          this.sql.exec("DELETE FROM blob_reservations WHERE reservation_id = ?", reservationId);
+        }
+      };
+
+      try {
+        if (referencedShas.size > 0) {
+          const resExpires = now + ORPHAN_UPLOAD_GRACE_MS;
+          const legacyToProbe: string[] = [];
+          for (const sha of referencedShas) {
+            const rows = this.sql
+              .exec<{ generation: number; r2_key: string }>(
+                "SELECT generation, r2_key FROM blob_objects WHERE sha256 = ?",
+                sha,
+              )
+              .toArray();
+            if (rows.length > 0) {
+              expectedBlobs.set(sha, rows[0]);
+              this.sql.exec(
+                "INSERT OR REPLACE INTO blob_reservations (reservation_id, sha256, generation, expires_ms) VALUES (?, ?, ?, ?)",
+                reservationId,
+                sha,
+                rows[0].generation,
+                resExpires,
+              );
+            } else {
+              legacyToProbe.push(sha);
+            }
+          }
+
+          // Probe legacy uncataloged `blobs/<sha>.zst` once for upgraded deployments.
+          const BATCH = 16;
+          for (let i = 0; i < legacyToProbe.length; i += BATCH) {
+            const slice = legacyToProbe.slice(i, i + BATCH);
+            const checks = await Promise.all(
+              slice.map(async (sha) => {
+                const legacyRel = `blobs/${sha}.zst`;
+                let head = await this.env.MEMEX_R2.head(tenantKey(tenant, legacyRel));
+                if (!head) {
+                  head = await this.env.MEMEX_R2.head(legacyRel);
+                }
+                return head ? { sha, legacyRel } : { sha, legacyRel: null };
+              }),
+            );
+            for (const item of checks) {
+              if (!item.legacyRel) {
+                return jsonResponse(
+                  { error: `referenced blob ${item.sha} is missing from storage; re-upload and retry` },
+                  409,
+                );
               }
-              return head ? null : sha;
-            }),
-          );
-          const missing = checks.find((s) => s !== null);
-          if (missing) {
-            return jsonResponse(
-              { error: `referenced blob ${missing} is missing from storage; re-upload and retry` },
-              409,
-            );
-          }
-        }
-      }
-
-      // Verify segment R2 objects (hotcache + segment files) actually exist in R2 before commit
-      // so a delayed replay of a pruned+compacted segment can NEVER enter the live manifest!
-      if (req.segment) {
-        const seg = req.segment;
-        const segKeys: string[] = [];
-        if (typeof seg.hotcache_key === "string" && seg.hotcache_key) {
-          segKeys.push(seg.hotcache_key);
-        }
-        if (seg.files && typeof seg.files === "object") {
-          for (const fname of Object.keys(seg.files)) {
-            segKeys.push(`index/segments/${seg.segment_id}/${fname}`);
-          }
-        }
-        const BATCH = 16;
-        for (let i = 0; i < segKeys.length; i += BATCH) {
-          const slice = segKeys.slice(i, i + BATCH);
-          const checks = await Promise.all(
-            slice.map(async (rel) => {
-              let head = await this.env.MEMEX_R2.head(tenantKey(tenant, rel));
-              if (!head) {
-                head = await this.env.MEMEX_R2.head(rel);
+              const cur = this.sql
+                .exec<{ generation: number; r2_key: string }>(
+                  "SELECT generation, r2_key FROM blob_objects WHERE sha256 = ?",
+                  item.sha,
+                )
+                .toArray();
+              const chosen = cur.length > 0 ? cur[0] : { generation: 0, r2_key: item.legacyRel };
+              if (cur.length === 0) {
+                this.sql.exec(
+                  "INSERT OR IGNORE INTO blob_objects (sha256, generation, r2_key, created_ms) VALUES (?, 0, ?, ?)",
+                  item.sha,
+                  item.legacyRel,
+                  now,
+                );
               }
-              return head ? null : rel;
-            }),
-          );
-          const missing = checks.find((k) => k !== null);
-          if (missing) {
-            return jsonResponse(
-              { error: `referenced segment object ${missing} is missing from storage; rebuild and retry` },
-              409,
+              expectedBlobs.set(item.sha, chosen);
+              this.sql.exec(
+                "INSERT OR REPLACE INTO blob_reservations (reservation_id, sha256, generation, expires_ms) VALUES (?, ?, ?, ?)",
+                reservationId,
+                item.sha,
+                chosen.generation,
+                Date.now() + ORPHAN_UPLOAD_GRACE_MS,
+              );
+            }
+          }
+
+          // Verify every cataloged immutable `r2_key` actually exists in R2.
+          const catalogList = Array.from(expectedBlobs.entries());
+          for (let i = 0; i < catalogList.length; i += BATCH) {
+            const slice = catalogList.slice(i, i + BATCH);
+            const checks = await Promise.all(
+              slice.map(async ([sha, info]) => {
+                let head = await this.env.MEMEX_R2.head(tenantKey(tenant, info.r2_key));
+                if (!head && info.generation === 0) {
+                  head = await this.env.MEMEX_R2.head(info.r2_key);
+                }
+                return head ? null : sha;
+              }),
             );
+            const missing = checks.find((s) => s !== null);
+            if (missing) {
+              return jsonResponse(
+                { error: `referenced blob ${missing} is missing from storage; re-upload and retry` },
+                409,
+              );
+            }
           }
         }
-      }
 
-      // Perform ALL async R2 spill PUTs BEFORE entering the synchronous SQLite critical section.
-      const preparedLogs: Array<{
-        source: string;
-        session_id: string;
-        cwd: string | null;
-        incremental: number;
-        records_json: string;
-        records_r2_key: string | null;
-        records_sha256: string;
-        records_count: number;
-        count: number;
-      }> = [];
-      const textEncoder = new TextEncoder();
-      for (const batch of req.session_records ?? []) {
-        if (!batch.records?.length) continue;
-        const serialized = JSON.stringify(batch.records);
-        const recSha = await sha256Hex(serialized);
-        let recordsJson = serialized;
-        let recordsR2Key: string | null = null;
-        if (textEncoder.encode(serialized).byteLength > RECORD_LOG_INLINE_MAX_BYTES) {
-          const spillRel = `records/${now}-${randomHex(8)}.json`;
-          await this.env.MEMEX_R2.put(tenantKey(tenant, spillRel), serialized, {
-            httpMetadata: { contentType: "application/json" },
+        // Verify segment R2 objects (hotcache + segment files) actually exist in R2 before commit
+        // so a delayed replay of a pruned+compacted segment can NEVER enter the live manifest!
+        if (req.segment) {
+          const seg = req.segment;
+          const segKeys: string[] = [];
+          if (typeof seg.hotcache_key === "string" && seg.hotcache_key) {
+            segKeys.push(seg.hotcache_key);
+          }
+          if (seg.files && typeof seg.files === "object") {
+            for (const fname of Object.keys(seg.files)) {
+              segKeys.push(`index/segments/${seg.segment_id}/${fname}`);
+            }
+          }
+          const BATCH = 16;
+          for (let i = 0; i < segKeys.length; i += BATCH) {
+            const slice = segKeys.slice(i, i + BATCH);
+            const checks = await Promise.all(
+              slice.map(async (rel) => {
+                let head = await this.env.MEMEX_R2.head(tenantKey(tenant, rel));
+                if (!head) {
+                  head = await this.env.MEMEX_R2.head(rel);
+                }
+                return head ? null : rel;
+              }),
+            );
+            const missing = checks.find((k) => k !== null);
+            if (missing) {
+              return jsonResponse(
+                { error: `referenced segment object ${missing} is missing from storage; rebuild and retry` },
+                409,
+              );
+            }
+          }
+        }
+
+        // Perform ALL async R2 spill PUTs BEFORE entering the synchronous SQLite critical section.
+        const preparedLogs: Array<{
+          source: string;
+          session_id: string;
+          cwd: string | null;
+          incremental: number;
+          records_json: string;
+          records_r2_key: string | null;
+          records_sha256: string;
+          records_count: number;
+          count: number;
+        }> = [];
+        const textEncoder = new TextEncoder();
+        for (const batch of req.session_records ?? []) {
+          if (!batch.records?.length) continue;
+          const serialized = JSON.stringify(batch.records);
+          const recSha = await sha256Hex(serialized);
+          let recordsJson = serialized;
+          let recordsR2Key: string | null = null;
+          if (textEncoder.encode(serialized).byteLength > RECORD_LOG_INLINE_MAX_BYTES) {
+            const spillRel = `records/${now}-${randomHex(8)}.json`;
+            await this.env.MEMEX_R2.put(tenantKey(tenant, spillRel), serialized, {
+              httpMetadata: { contentType: "application/json" },
+            });
+            recordsJson = "[]";
+            recordsR2Key = spillRel;
+          }
+          preparedLogs.push({
+            source: batch.source,
+            session_id: batch.session_id,
+            cwd: batch.cwd ?? null,
+            incremental: batch.incremental ? 1 : 0,
+            records_json: recordsJson,
+            records_r2_key: recordsR2Key,
+            records_sha256: recSha,
+            records_count: batch.records.length,
+            count: batch.records.length,
           });
-          recordsJson = "[]";
-          recordsR2Key = spillRel;
         }
-        preparedLogs.push({
-          source: batch.source,
-          session_id: batch.session_id,
-          cwd: batch.cwd ?? null,
-          incremental: batch.incremental ? 1 : 0,
-          records_json: recordsJson,
-          records_r2_key: recordsR2Key,
-          records_sha256: recSha,
-          records_count: batch.records.length,
-          count: batch.records.length,
-        });
-      }
 
-      // --- Synchronous SQLite critical section (ZERO awaits below!) ---
-      const commitNow = Date.now();
-      if (opId) {
-        const prior = this.sql
-          .exec<{ response_json: string }>(
-            "SELECT response_json FROM applied_ops WHERE op_id = ? AND op_kind = 'push'",
-            opId,
+        // --- Synchronous SQLite critical section (ZERO awaits below!) ---
+        const commitNow = Date.now();
+        if (opId) {
+          const prior = this.sql
+            .exec<{ response_json: string }>(
+              "SELECT response_json FROM applied_ops WHERE op_kind = 'push' AND op_id = ?",
+              opId,
+            )
+            .toArray();
+          if (prior.length > 0) {
+            return new Response(prior[0].response_json, {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+        }
+
+        // Verify EVERY referenced blob STILL holds THIS EXACT push's unexpired reservation AND
+        // STILL exists at the exact same immutable generation in `blob_objects`!
+        // A later `/v1/blobs/check` or re-upload by another client creates a DIFFERENT reservation
+        // and/or generation, so an expired/swept reservation can NEVER suffer an ABA false-pass!
+        if (expectedBlobs.size > 0) {
+          for (const [sha, info] of expectedBlobs.entries()) {
+            const liveObj = this.sql
+              .exec<{ generation: number }>(
+                "SELECT generation FROM blob_objects WHERE sha256 = ? AND generation = ?",
+                sha,
+                info.generation,
+              )
+              .toArray();
+            const ownRes = this.sql
+              .exec<{ expires_ms: number }>(
+                "SELECT expires_ms FROM blob_reservations WHERE reservation_id = ? AND sha256 = ? AND generation = ?",
+                reservationId,
+                sha,
+                info.generation,
+              )
+              .toArray();
+            if (liveObj.length === 0 || ownRes.length === 0 || ownRes[0].expires_ms <= commitNow) {
+              return jsonResponse(
+                {
+                  error: `referenced blob ${sha} (gen ${info.generation}) reservation expired or was reclaimed by GC; re-upload and retry`,
+                },
+                409,
+              );
+            }
+          }
+        }
+
+        // Validate publisher incarnation & revision (including conditional initial create,
+        // pruned-machine tombstone transitions, and requiring BOTH fields for live machines!).
+        const existingMachine = this.sql
+          .exec<{ incarnation: string; revision: number; deleted: number }>(
+            "SELECT incarnation, revision, deleted FROM machines WHERE machine_id = ?",
+            req.machine_id,
           )
           .toArray();
-        if (prior.length > 0) {
-          return new Response(prior[0].response_json, {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-      }
+        const expectedInc =
+          typeof req.expected_incarnation === "string" && req.expected_incarnation.trim()
+            ? req.expected_incarnation.trim()
+            : null;
+        const expectedRev =
+          typeof req.expected_revision === "number" ? req.expected_revision : null;
 
-      // Verify EVERY referenced blob STILL has an active unexpired reservation AND is NOT in
-      // `deleting_blobs` right at commit time! If the reservation expired while paused on a large
-      // spill OR was revoked by a force-sweep, reject with 409 so a deleted blob is NEVER committed!
-      if (referencedShas.size > 0) {
-        const deletingRows = this.sql
-          .exec<{ sha256: string }>("SELECT sha256 FROM deleting_blobs")
-          .toArray();
-        const deletingSet = new Set(deletingRows.map((r) => r.sha256));
-        const activeResRows = this.sql
-          .exec<{ sha256: string }>(
-            "SELECT sha256 FROM blob_reservations WHERE expires_ms > ?",
-            commitNow,
-          )
-          .toArray();
-        const activeResSet = new Set(activeResRows.map((r) => r.sha256));
-        for (const sha of referencedShas) {
-          if (deletingSet.has(sha) || !activeResSet.has(sha)) {
+        let nextIncarnation: string;
+        let nextRevision: number;
+        if (existingMachine.length === 0) {
+          if (expectedInc) {
             return jsonResponse(
               {
-                error: `referenced blob ${sha} reservation expired or was reclaimed by GC; re-upload and retry`,
+                error: `machine ${req.machine_id} does not exist (expected incarnation ${expectedInc}); reconcile push state`,
               },
               409,
             );
           }
+          if (expectedRev !== null && expectedRev !== 0) {
+            return jsonResponse(
+              {
+                error: `machine ${req.machine_id} does not exist (expected revision ${expectedRev}, remote 0)`,
+              },
+              409,
+            );
+          }
+          if ((req.session_records ?? []).some((b: any) => Boolean(b.incremental))) {
+            return jsonResponse(
+              {
+                error: `cannot accept incremental session_records for unknown machine ${req.machine_id}; send full baseline`,
+              },
+              409,
+            );
+          }
+          nextIncarnation = `inc_${randomHex(12)}`;
+          nextRevision = 1;
+        } else if (existingMachine[0].deleted) {
+          const cur = existingMachine[0];
+          if (expectedInc !== cur.incarnation || expectedRev !== cur.revision) {
+            return jsonResponse(
+              {
+                error: `machine ${req.machine_id} was pruned at incarnation ${cur.incarnation} revision ${cur.revision}; reconcile push state and send full baseline`,
+              },
+              409,
+            );
+          }
+          if ((req.session_records ?? []).some((b: any) => Boolean(b.incremental))) {
+            return jsonResponse(
+              {
+                error: `cannot accept incremental session_records while recreating pruned machine ${req.machine_id}; send full baseline`,
+              },
+              409,
+            );
+          }
+          nextIncarnation = `inc_${randomHex(12)}`;
+          nextRevision = cur.revision + 1;
+        } else {
+          const cur = existingMachine[0];
+          if (expectedRev === 0) {
+            return jsonResponse(
+              {
+                error: `machine ${req.machine_id} already exists at revision ${cur.revision} (conditional create expected revision 0)`,
+              },
+              409,
+            );
+          }
+          // Require BOTH `expected_incarnation` AND `expected_revision` on live machine updates!
+          if (expectedInc === null || expectedRev === null) {
+            return jsonResponse(
+              {
+                error: `machine ${req.machine_id} already exists at incarnation ${cur.incarnation} revision ${cur.revision}; both expected_incarnation and expected_revision are required`,
+              },
+              409,
+            );
+          }
+          if (cur.incarnation !== expectedInc) {
+            return jsonResponse(
+              {
+                error: `machine ${req.machine_id} incarnation mismatch (expected ${expectedInc}, remote ${cur.incarnation})`,
+              },
+              409,
+            );
+          }
+          if (cur.revision !== expectedRev) {
+            return jsonResponse(
+              {
+                error: `machine ${req.machine_id} revision mismatch (expected ${expectedRev}, remote ${cur.revision})`,
+              },
+              409,
+            );
+          }
+          nextIncarnation = cur.incarnation || `inc_${randomHex(12)}`;
+          nextRevision = cur.revision + 1;
         }
-      }
 
-      // Validate publisher incarnation & revision (including conditional initial create and
-      // pruned-machine tombstone transitions!).
-      const existingMachine = this.sql
-        .exec<{ incarnation: string; revision: number; deleted: number }>(
-          "SELECT incarnation, revision, deleted FROM machines WHERE machine_id = ?",
-          req.machine_id,
-        )
-        .toArray();
-      const expectedInc =
-        typeof req.expected_incarnation === "string" && req.expected_incarnation.trim()
-          ? req.expected_incarnation.trim()
-          : null;
-      const expectedRev =
-        typeof req.expected_revision === "number" ? req.expected_revision : null;
-
-      let nextIncarnation: string;
-      let nextRevision: number;
-      if (existingMachine.length === 0) {
-        if (expectedInc) {
-          return jsonResponse(
-            {
-              error: `machine ${req.machine_id} does not exist (expected incarnation ${expectedInc}); reconcile push state`,
-            },
-            409,
-          );
-        }
-        if (expectedRev !== null && expectedRev !== 0) {
-          return jsonResponse(
-            {
-              error: `machine ${req.machine_id} does not exist (expected revision ${expectedRev}, remote 0)`,
-            },
-            409,
-          );
-        }
-        if ((req.session_records ?? []).some((b: any) => Boolean(b.incremental))) {
-          return jsonResponse(
-            {
-              error: `cannot accept incremental session_records for unknown machine ${req.machine_id}; send full baseline`,
-            },
-            409,
-          );
-        }
-        nextIncarnation = `inc_${randomHex(12)}`;
-        nextRevision = 1;
-      } else if (existingMachine[0].deleted) {
-        const cur = existingMachine[0];
-        if (expectedInc !== cur.incarnation || expectedRev !== cur.revision) {
-          return jsonResponse(
-            {
-              error: `machine ${req.machine_id} was pruned at incarnation ${cur.incarnation} revision ${cur.revision}; reconcile push state and send full baseline`,
-            },
-            409,
-          );
-        }
-        if ((req.session_records ?? []).some((b: any) => Boolean(b.incremental))) {
-          return jsonResponse(
-            {
-              error: `cannot accept incremental session_records while recreating pruned machine ${req.machine_id}; send full baseline`,
-            },
-            409,
-          );
-        }
-        nextIncarnation = `inc_${randomHex(12)}`;
-        nextRevision = cur.revision + 1;
-      } else {
-        const cur = existingMachine[0];
-        if (expectedRev === 0) {
-          return jsonResponse(
-            {
-              error: `machine ${req.machine_id} already exists at revision ${cur.revision} (conditional create expected revision 0)`,
-            },
-            409,
-          );
-        }
-        if (expectedInc === null && expectedRev === null) {
-          return jsonResponse(
-            {
-              error: `machine ${req.machine_id} already exists at incarnation ${cur.incarnation} revision ${cur.revision}; explicit predecessor precondition required`,
-            },
-            409,
-          );
-        }
-        if (expectedInc && cur.incarnation !== expectedInc) {
-          return jsonResponse(
-            {
-              error: `machine ${req.machine_id} incarnation mismatch (expected ${expectedInc}, remote ${cur.incarnation})`,
-            },
-            409,
-          );
-        }
-        if (expectedRev !== null && cur.revision !== expectedRev) {
-          return jsonResponse(
-            {
-              error: `machine ${req.machine_id} revision mismatch (expected ${expectedRev}, remote ${cur.revision})`,
-            },
-            409,
-          );
-        }
-        nextIncarnation = cur.incarnation || `inc_${randomHex(12)}`;
-        nextRevision = cur.revision + 1;
-      }
-
-      // Validate schema_fingerprint against live segments (prevent silent schema mixing!)
-      const casMeta = this.sql
-        .exec<{ generation: number; schema_fingerprint: string; server_epoch: string }>(
-          "SELECT generation, schema_fingerprint, server_epoch FROM cas_meta WHERE id = 1",
-        )
-        .one();
-      const liveSegCount = this.sql
-        .exec<{ c: number }>("SELECT COUNT(*) AS c FROM cas_segments")
-        .one().c;
-      if (
-        req.schema_fingerprint &&
-        casMeta.schema_fingerprint &&
-        liveSegCount > 0 &&
-        casMeta.schema_fingerprint !== req.schema_fingerprint
-      ) {
-        return jsonResponse(
-          {
-            error: `schema fingerprint mismatch: remote ${casMeta.schema_fingerprint}, incoming ${req.schema_fingerprint}`,
-          },
-          409,
-        );
-      }
-
-      // Reject retired OR previously compacted-and-purged segment reintroduction!
-      if (req.segment?.segment_id) {
-        const retiredHit = this.sql
-          .exec<{ segment_id: string }>(
-            "SELECT segment_id FROM cas_retired_segments WHERE segment_id = ?",
-            req.segment.segment_id,
+        // Validate schema_fingerprint against live segments (prevent silent schema mixing!)
+        const casMeta = this.sql
+          .exec<{ generation: number; schema_fingerprint: string; server_epoch: string }>(
+            "SELECT generation, schema_fingerprint, server_epoch FROM cas_meta WHERE id = 1",
           )
-          .toArray();
-        const purgedHit = this.sql
-          .exec<{ segment_id: string }>(
-            "SELECT segment_id FROM cas_purged_segments WHERE segment_id = ?",
-            req.segment.segment_id,
-          )
-          .toArray();
-        if (retiredHit.length > 0 || purgedHit.length > 0) {
-          return jsonResponse({ error: `segment ${req.segment.segment_id} is already retired` }, 409);
+          .one();
+        const liveSegCount = this.sql
+          .exec<{ c: number }>("SELECT COUNT(*) AS c FROM cas_segments")
+          .one().c;
+        if (
+          req.schema_fingerprint &&
+          casMeta.schema_fingerprint &&
+          liveSegCount > 0 &&
+          casMeta.schema_fingerprint !== req.schema_fingerprint
+        ) {
+          return jsonResponse(
+            {
+              error: `schema fingerprint mismatch: remote ${casMeta.schema_fingerprint}, incoming ${req.schema_fingerprint}`,
+            },
+            409,
+          );
         }
-      }
 
-      this.sql.exec(
-        `INSERT INTO machines (machine_id, label, group_name, ephemeral, incarnation, revision, deleted, deleted_at_ms, updated_ms)
-         VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?)
-         ON CONFLICT(machine_id) DO UPDATE SET
-           label = excluded.label, group_name = excluded.group_name,
-           ephemeral = excluded.ephemeral, incarnation = excluded.incarnation,
-           revision = excluded.revision, deleted = 0, deleted_at_ms = NULL,
-           updated_ms = excluded.updated_ms`,
-        req.machine_id,
-        req.label,
-        req.group ?? null,
-        req.ephemeral ? 1 : 0,
-        nextIncarnation,
-        nextRevision,
-        commitNow,
-      );
+        // Reject retired OR previously compacted-and-purged segment reintroduction!
+        if (req.segment?.segment_id) {
+          const retiredHit = this.sql
+            .exec<{ segment_id: string }>(
+              "SELECT segment_id FROM cas_retired_segments WHERE segment_id = ?",
+              req.segment.segment_id,
+            )
+            .toArray();
+          const purgedHit = this.sql
+            .exec<{ segment_id: string }>(
+              "SELECT segment_id FROM cas_purged_segments WHERE segment_id = ?",
+              req.segment.segment_id,
+            )
+            .toArray();
+          if (retiredHit.length > 0 || purgedHit.length > 0) {
+            return jsonResponse({ error: `segment ${req.segment.segment_id} is already retired` }, 409);
+          }
+        }
 
-      for (const s of req.sessions ?? []) {
-        const rawBytes = (s.files ?? []).reduce((a: number, f: any) => a + (f.raw_size ?? 0), 0);
         this.sql.exec(
-          `INSERT INTO sessions (
-             machine_id, source, session_id, title, project, repo_project, git_root, git_common_dir,
-             cwd, conversation_kind, parent_session_id, started_at, last_at, message_count, raw_bytes, files_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
-             title = excluded.title, project = excluded.project, repo_project = excluded.repo_project,
-             git_root = excluded.git_root, git_common_dir = excluded.git_common_dir, cwd = excluded.cwd,
-             conversation_kind = excluded.conversation_kind, parent_session_id = excluded.parent_session_id,
-             started_at = excluded.started_at, last_at = excluded.last_at,
-             message_count = excluded.message_count, raw_bytes = excluded.raw_bytes, files_json = excluded.files_json`,
+          `INSERT INTO machines (machine_id, label, group_name, ephemeral, incarnation, revision, deleted, deleted_at_ms, updated_ms)
+           VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?)
+           ON CONFLICT(machine_id) DO UPDATE SET
+             label = excluded.label, group_name = excluded.group_name,
+             ephemeral = excluded.ephemeral, incarnation = excluded.incarnation,
+             revision = excluded.revision, deleted = 0, deleted_at_ms = NULL,
+             updated_ms = excluded.updated_ms`,
           req.machine_id,
-          s.source,
-          s.session_id,
-          s.title ?? null,
-          s.project ?? null,
-          s.repo_project ?? null,
-          s.git_root ?? null,
-          s.git_common_dir ?? null,
-          s.cwd ?? null,
-          s.conversation_kind ?? null,
-          s.parent_session_id ?? null,
-          s.started_at ?? 0,
-          s.last_at ?? 0,
-          s.message_count ?? 0,
-          rawBytes,
-          JSON.stringify(s.files ?? []),
-        );
-      }
-
-      // Merge SQLite metadata with origin-qualified machine_id + deterministic LWW tie-breaking
-      const meta = req.metadata;
-      if (meta) {
-        for (const p of meta.session_meta?.projects ?? []) {
-          const del = p.deleted ? 1 : 0;
-          const mOwner =
-            typeof p.machine_id === "string" && p.machine_id.trim()
-              ? p.machine_id.trim()
-              : req.machine_id;
-          this.sql.exec(
-            `INSERT INTO session_projects (machine_id, source, session_id, project, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
-               project = excluded.project,
-               updated_at = excluded.updated_at,
-               deleted = excluded.deleted
-             WHERE excluded.updated_at > session_projects.updated_at
-                OR (excluded.updated_at = session_projects.updated_at
-                    AND (excluded.deleted > session_projects.deleted
-                         OR (excluded.deleted = session_projects.deleted AND excluded.project > session_projects.project)))`,
-            mOwner,
-            p.source,
-            p.session_id,
-            p.project,
-            p.updated_at,
-            del,
-          );
-        }
-        for (const t of meta.session_meta?.tags ?? []) {
-          const del = t.deleted ? 1 : 0;
-          const mOwner =
-            typeof t.machine_id === "string" && t.machine_id.trim()
-              ? t.machine_id.trim()
-              : req.machine_id;
-          this.sql.exec(
-            `INSERT INTO session_tags (machine_id, source, session_id, tag, created_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(machine_id, source, session_id, tag) DO UPDATE SET
-               created_at = excluded.created_at,
-               deleted = excluded.deleted
-             WHERE excluded.created_at > session_tags.created_at
-                OR (excluded.created_at = session_tags.created_at AND excluded.deleted > session_tags.deleted)`,
-            mOwner,
-            t.source,
-            t.session_id,
-            t.tag,
-            t.created_at,
-            del,
-          );
-        }
-        for (const u of meta.usage_rollups ?? []) {
-          this.sql.exec(
-            `INSERT INTO usage_rollups (
-               machine_id, source, session_id, model, provider, first_ts_ms, last_ts_ms, event_count,
-               raw_input, uncached_input, cache_read, cache_write, output, reasoning, cost_usd
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(machine_id, source, session_id, model, provider) DO UPDATE SET
-               first_ts_ms = excluded.first_ts_ms, last_ts_ms = excluded.last_ts_ms, event_count = excluded.event_count,
-               raw_input = excluded.raw_input, uncached_input = excluded.uncached_input,
-               cache_read = excluded.cache_read, cache_write = excluded.cache_write,
-               output = excluded.output, reasoning = excluded.reasoning, cost_usd = excluded.cost_usd`,
-            req.machine_id,
-            u.source,
-            u.session_id,
-            u.model,
-            u.provider,
-            u.first_ts_ms,
-            u.last_ts_ms,
-            u.event_count,
-            u.raw_input,
-            u.uncached_input,
-            u.cache_read,
-            u.cache_write,
-            u.output,
-            u.reasoning,
-            u.cost_usd,
-          );
-        }
-        if (meta.memory_snapshot) {
-          this.sql.exec(
-            `INSERT INTO artifacts (machine_id, kind, sha256, updated_ms, json) VALUES (?, 'memory', ?, ?, ?)
-             ON CONFLICT(machine_id, kind) DO UPDATE SET sha256 = excluded.sha256, updated_ms = excluded.updated_ms, json = excluded.json`,
-            req.machine_id,
-            meta.memory_snapshot.sha256,
-            meta.memory_snapshot.updated_ms,
-            meta.memory_snapshot.json,
-          );
-        }
-        if (meta.dream_snapshot) {
-          this.sql.exec(
-            `INSERT INTO artifacts (machine_id, kind, sha256, updated_ms, json) VALUES (?, 'dream', ?, ?, ?)
-             ON CONFLICT(machine_id, kind) DO UPDATE SET sha256 = excluded.sha256, updated_ms = excluded.updated_ms, json = excluded.json`,
-            req.machine_id,
-            meta.dream_snapshot.sha256,
-            meta.dream_snapshot.updated_ms,
-            meta.dream_snapshot.json,
-          );
-        }
-      }
-
-      // Append new Tantivy segment + tombstones in ACID SQLite
-      let recordsIndexed = 0;
-      if (req.segment || (req.rewritten_scopes?.length ?? 0) > 0) {
-        const nextGen =
-          this.sql.exec<{ g: number }>("SELECT generation + 1 AS g FROM cas_meta WHERE id = 1").one().g;
-        const ver = typeof req.memex_version === "string" && req.memex_version ? req.memex_version : DEFAULT_MEMEX_VERSION;
-        this.sql.exec(
-          "UPDATE cas_meta SET generation = ?, memex_version = ?, schema_fingerprint = COALESCE(NULLIF(?, ''), schema_fingerprint), updated_ms = ? WHERE id = 1",
-          nextGen,
-          ver,
-          req.schema_fingerprint ?? "",
-          now,
-        );
-        for (const [source, sessionId] of req.rewritten_scopes ?? []) {
-          this.sql.exec(
-            "INSERT INTO cas_tombstones (machine_id, source, session_id, replaced_at_gen) VALUES (?, ?, ?, ?)",
-            req.machine_id,
-            source,
-            sessionId,
-            nextGen,
-          );
-        }
-        if (req.segment) {
-          const seg = req.segment;
-          this.sql.exec(
-            `INSERT OR REPLACE INTO cas_segments
-             (segment_id, segment_meta_json, max_doc, total_bytes, added_gen, added_ms, files_json, hotcache_key, hotcache_bytes)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            seg.segment_id,
-            JSON.stringify(seg.segment_meta),
-            seg.max_doc,
-            seg.total_bytes,
-            nextGen,
-            now,
-            JSON.stringify(seg.files),
-            seg.hotcache_key,
-            seg.hotcache_bytes,
-          );
-          recordsIndexed += seg.max_doc ?? 0;
-        }
-      }
-
-      if (req.vector_shard) {
-        const vs = req.vector_shard;
-        this.sql.exec(
-          `INSERT OR REPLACE INTO vector_shards (shard_sha, model, dimensions, r2_key, vector_count, created_ms)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          vs.shard_sha,
-          vs.model,
-          vs.dimensions,
-          vs.r2_key,
-          vs.vector_count,
-          vs.created_ms ?? now,
-        );
-      }
-
-      let logRecords = 0;
-      for (const entry of preparedLogs) {
-        logRecords += entry.count;
-        this.sql.exec(
-          `INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_json, records_r2_key, records_sha256, records_count, created_ms)
-           VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
-          req.machine_id,
-          entry.source,
-          entry.session_id,
-          entry.cwd,
-          entry.incremental,
-          entry.records_json,
-          entry.records_r2_key,
-          entry.records_sha256,
-          entry.records_count,
-          now,
-        );
-      }
-      if (!req.segment) {
-        recordsIndexed = logRecords;
-      }
-
-      const payloadObj = {
-        machine_id: req.machine_id,
-        incarnation: nextIncarnation,
-        revision: nextRevision,
-        sessions_total: (req.sessions ?? []).length,
-        sessions_indexed: preparedLogs.length,
-        records_indexed: recordsIndexed,
-        sessions_unchanged: Math.max(0, (req.sessions ?? []).length - preparedLogs.length),
-      };
-      const payloadJson = JSON.stringify(payloadObj);
-      if (opId) {
-        this.sql.exec(
-          "INSERT OR REPLACE INTO applied_ops (op_id, op_kind, machine_id, response_json, created_ms) VALUES (?, 'push', ?, ?, ?)",
-          opId,
-          req.machine_id,
-          payloadJson,
+          req.label,
+          req.group ?? null,
+          req.ephemeral ? 1 : 0,
+          nextIncarnation,
+          nextRevision,
           commitNow,
         );
-      }
-      this.sql.exec("DELETE FROM blob_reservations WHERE expires_ms <= ?", commitNow);
 
-      // Trigger compaction only when small segments (excluding the 3 largest) exceed threshold
-      const segBytes = this.sql
-        .exec<{ total_bytes: number }>("SELECT total_bytes FROM cas_segments ORDER BY total_bytes DESC")
-        .toArray()
-        .map((r) => r.total_bytes);
-      const totalBytes = segBytes.reduce((a, b) => a + b, 0);
-      const smallCeiling = Math.max(1, Math.ceil(totalBytes * 0.05));
-      const smallCount = segBytes.slice(COMPACTION_KEEP_LARGEST).filter((b) => b < smallCeiling).length;
+        for (const s of req.sessions ?? []) {
+          const rawBytes = (s.files ?? []).reduce((a: number, f: any) => a + (f.raw_size ?? 0), 0);
+          this.sql.exec(
+            `INSERT INTO sessions (
+               machine_id, source, session_id, title, project, repo_project, git_root, git_common_dir,
+               cwd, conversation_kind, parent_session_id, started_at, last_at, message_count, raw_bytes, files_json
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
+               title = excluded.title, project = excluded.project, repo_project = excluded.repo_project,
+               git_root = excluded.git_root, git_common_dir = excluded.git_common_dir, cwd = excluded.cwd,
+               conversation_kind = excluded.conversation_kind, parent_session_id = excluded.parent_session_id,
+               started_at = excluded.started_at, last_at = excluded.last_at,
+               message_count = excluded.message_count, raw_bytes = excluded.raw_bytes, files_json = excluded.files_json`,
+            req.machine_id,
+            s.source,
+            s.session_id,
+            s.title ?? null,
+            s.project ?? null,
+            s.repo_project ?? null,
+            s.git_root ?? null,
+            s.git_common_dir ?? null,
+            s.cwd ?? null,
+            s.conversation_kind ?? null,
+            s.parent_session_id ?? null,
+            s.started_at ?? 0,
+            s.last_at ?? 0,
+            s.message_count ?? 0,
+            rawBytes,
+            JSON.stringify(s.files ?? []),
+          );
+        }
 
-      const respHeaders = new Headers({ "Content-Type": "application/json" });
-      if (smallCount > COMPACTION_TRIGGER_SMALL) {
-        respHeaders.set("X-Memex-Trigger-Compact", "1");
+        // Merge SQLite metadata with origin-qualified machine_id + deterministic LWW tie-breaking
+        const meta = req.metadata;
+        if (meta) {
+          for (const p of meta.session_meta?.projects ?? []) {
+            const del = p.deleted ? 1 : 0;
+            const mOwner =
+              typeof p.machine_id === "string" && p.machine_id.trim()
+                ? p.machine_id.trim()
+                : req.machine_id;
+            this.sql.exec(
+              `INSERT INTO session_projects (machine_id, source, session_id, project, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(machine_id, source, session_id) DO UPDATE SET
+                 project = excluded.project,
+                 updated_at = excluded.updated_at,
+                 deleted = excluded.deleted
+               WHERE excluded.updated_at > session_projects.updated_at
+                  OR (excluded.updated_at = session_projects.updated_at
+                      AND (excluded.deleted > session_projects.deleted
+                           OR (excluded.deleted = session_projects.deleted AND excluded.project > session_projects.project)))`,
+              mOwner,
+              p.source,
+              p.session_id,
+              p.project,
+              p.updated_at,
+              del,
+            );
+          }
+          for (const t of meta.session_meta?.tags ?? []) {
+            const del = t.deleted ? 1 : 0;
+            const mOwner =
+              typeof t.machine_id === "string" && t.machine_id.trim()
+                ? t.machine_id.trim()
+                : req.machine_id;
+            this.sql.exec(
+              `INSERT INTO session_tags (machine_id, source, session_id, tag, created_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(machine_id, source, session_id, tag) DO UPDATE SET
+                 created_at = excluded.created_at,
+                 deleted = excluded.deleted
+               WHERE excluded.created_at > session_tags.created_at
+                  OR (excluded.created_at = session_tags.created_at AND excluded.deleted > session_tags.deleted)`,
+              mOwner,
+              t.source,
+              t.session_id,
+              t.tag,
+              t.created_at,
+              del,
+            );
+          }
+          for (const u of meta.usage_rollups ?? []) {
+            this.sql.exec(
+              `INSERT INTO usage_rollups (
+                 machine_id, source, session_id, model, provider, first_ts_ms, last_ts_ms, event_count,
+                 raw_input, uncached_input, cache_read, cache_write, output, reasoning, cost_usd
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(machine_id, source, session_id, model, provider) DO UPDATE SET
+                 first_ts_ms = excluded.first_ts_ms, last_ts_ms = excluded.last_ts_ms, event_count = excluded.event_count,
+                 raw_input = excluded.raw_input, uncached_input = excluded.uncached_input,
+                 cache_read = excluded.cache_read, cache_write = excluded.cache_write,
+                 output = excluded.output, reasoning = excluded.reasoning, cost_usd = excluded.cost_usd`,
+              req.machine_id,
+              u.source,
+              u.session_id,
+              u.model,
+              u.provider,
+              u.first_ts_ms,
+              u.last_ts_ms,
+              u.event_count,
+              u.raw_input,
+              u.uncached_input,
+              u.cache_read,
+              u.cache_write,
+              u.output,
+              u.reasoning,
+              u.cost_usd,
+            );
+          }
+          if (meta.memory_snapshot) {
+            this.sql.exec(
+              `INSERT INTO artifacts (machine_id, kind, sha256, updated_ms, json) VALUES (?, 'memory', ?, ?, ?)
+               ON CONFLICT(machine_id, kind) DO UPDATE SET sha256 = excluded.sha256, updated_ms = excluded.updated_ms, json = excluded.json`,
+              req.machine_id,
+              meta.memory_snapshot.sha256,
+              meta.memory_snapshot.updated_ms,
+              meta.memory_snapshot.json,
+            );
+          }
+          if (meta.dream_snapshot) {
+            this.sql.exec(
+              `INSERT INTO artifacts (machine_id, kind, sha256, updated_ms, json) VALUES (?, 'dream', ?, ?, ?)
+               ON CONFLICT(machine_id, kind) DO UPDATE SET sha256 = excluded.sha256, updated_ms = excluded.updated_ms, json = excluded.json`,
+              req.machine_id,
+              meta.dream_snapshot.sha256,
+              meta.dream_snapshot.updated_ms,
+              meta.dream_snapshot.json,
+            );
+          }
+        }
+
+        // Append new Tantivy segment + tombstones in ACID SQLite
+        let recordsIndexed = 0;
+        if (req.segment || (req.rewritten_scopes?.length ?? 0) > 0) {
+          const nextGen =
+            this.sql.exec<{ g: number }>("SELECT generation + 1 AS g FROM cas_meta WHERE id = 1").one().g;
+          const ver = typeof req.memex_version === "string" && req.memex_version ? req.memex_version : DEFAULT_MEMEX_VERSION;
+          this.sql.exec(
+            "UPDATE cas_meta SET generation = ?, memex_version = ?, schema_fingerprint = COALESCE(NULLIF(?, ''), schema_fingerprint), updated_ms = ? WHERE id = 1",
+            nextGen,
+            ver,
+            req.schema_fingerprint ?? "",
+            commitNow,
+          );
+          for (const [source, sessionId] of req.rewritten_scopes ?? []) {
+            this.sql.exec(
+              "INSERT INTO cas_tombstones (machine_id, source, session_id, replaced_at_gen) VALUES (?, ?, ?, ?)",
+              req.machine_id,
+              source,
+              sessionId,
+              nextGen,
+            );
+          }
+          if (req.segment) {
+            const seg = req.segment;
+            this.sql.exec(
+              `INSERT OR REPLACE INTO cas_segments
+               (segment_id, segment_meta_json, max_doc, total_bytes, added_gen, added_ms, files_json, hotcache_key, hotcache_bytes)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              seg.segment_id,
+              JSON.stringify(seg.segment_meta),
+              seg.max_doc,
+              seg.total_bytes,
+              nextGen,
+              commitNow,
+              JSON.stringify(seg.files),
+              seg.hotcache_key,
+              seg.hotcache_bytes,
+            );
+            recordsIndexed += seg.max_doc ?? 0;
+          }
+        }
+
+        if (req.vector_shard) {
+          const vs = req.vector_shard;
+          this.sql.exec(
+            `INSERT OR REPLACE INTO vector_shards (shard_sha, model, dimensions, r2_key, vector_count, created_ms)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            vs.shard_sha,
+            vs.model,
+            vs.dimensions,
+            vs.r2_key,
+            vs.vector_count,
+            vs.created_ms ?? commitNow,
+          );
+        }
+
+        let logRecords = 0;
+        for (const entry of preparedLogs) {
+          logRecords += entry.count;
+          this.sql.exec(
+            `INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_json, records_r2_key, records_sha256, records_count, created_ms)
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+            req.machine_id,
+            entry.source,
+            entry.session_id,
+            entry.cwd,
+            entry.incremental,
+            entry.records_json,
+            entry.records_r2_key,
+            entry.records_sha256,
+            entry.records_count,
+            commitNow,
+          );
+        }
+        if (!req.segment) {
+          recordsIndexed = logRecords;
+        }
+
+        const payloadObj = {
+          machine_id: req.machine_id,
+          incarnation: nextIncarnation,
+          revision: nextRevision,
+          sessions_total: (req.sessions ?? []).length,
+          sessions_indexed: preparedLogs.length,
+          records_indexed: recordsIndexed,
+          sessions_unchanged: Math.max(0, (req.sessions ?? []).length - preparedLogs.length),
+        };
+        const payloadJson = JSON.stringify(payloadObj);
+        if (opId) {
+          this.sql.exec(
+            "INSERT OR IGNORE INTO applied_ops (op_kind, op_id, machine_id, response_json, created_ms) VALUES ('push', ?, ?, ?, ?)",
+            opId,
+            req.machine_id,
+            payloadJson,
+            commitNow,
+          );
+        }
+        this.sql.exec("DELETE FROM blob_reservations WHERE expires_ms <= ?", commitNow);
+
+        // Trigger compaction only when small segments (excluding the 3 largest) exceed threshold
+        const segBytes = this.sql
+          .exec<{ total_bytes: number }>("SELECT total_bytes FROM cas_segments ORDER BY total_bytes DESC")
+          .toArray()
+          .map((r) => r.total_bytes);
+        const totalBytes = segBytes.reduce((a, b) => a + b, 0);
+        const smallCeiling = Math.max(1, Math.ceil(totalBytes * 0.05));
+        const smallCount = segBytes.slice(COMPACTION_KEEP_LARGEST).filter((b) => b < smallCeiling).length;
+
+        const respHeaders = new Headers({ "Content-Type": "application/json" });
+        if (smallCount > COMPACTION_TRIGGER_SMALL) {
+          respHeaders.set("X-Memex-Trigger-Compact", "1");
+        }
+        if (recordsIndexed > 0 && (!req.vector_shard || (req.vector_shard.vector_count ?? 0) < recordsIndexed)) {
+          respHeaders.set("X-Memex-Trigger-Embed", "1");
+        }
+        return new Response(payloadJson, { status: 200, headers: respHeaders });
+      } finally {
+        releasePushReservation();
       }
-      if (recordsIndexed > 0 && (!req.vector_shard || (req.vector_shard.vector_count ?? 0) < recordsIndexed)) {
-        respHeaders.set("X-Memex-Trigger-Embed", "1");
-      }
-      return new Response(payloadJson, { status: 200, headers: respHeaders });
     }
 
     // Unified index manifest for direct Range-read Tantivy search against `/v1/r2/*`
@@ -1523,6 +1865,38 @@ export class MemexHubDO implements DurableObject {
 
       let peersMerged = 0;
       if (req.peer_ids?.length) {
+        // Verify merged_segment R2 objects exist BEFORE retiring any peers (4.2)!
+        if (req.merged_segment) {
+          const seg = req.merged_segment;
+          const mergedKeys: string[] = [];
+          if (typeof seg.hotcache_key === "string" && seg.hotcache_key) {
+            mergedKeys.push(seg.hotcache_key);
+          }
+          if (seg.files && typeof seg.files === "object") {
+            for (const fname of Object.keys(seg.files)) {
+              mergedKeys.push(`index/segments/${seg.segment_id}/${fname}`);
+            }
+          }
+          const BATCH = 16;
+          for (let i = 0; i < mergedKeys.length; i += BATCH) {
+            const slice = mergedKeys.slice(i, i + BATCH);
+            const checks = await Promise.all(
+              slice.map(async (rel) => {
+                let head = await this.env.MEMEX_R2.head(tenantKey(tenant, rel));
+                if (!head) head = await this.env.MEMEX_R2.head(rel);
+                return head ? null : rel;
+              }),
+            );
+            const missing = checks.find((k) => k !== null);
+            if (missing) {
+              return jsonResponse(
+                { error: `compaction merged_segment object ${missing} is missing from storage` },
+                409,
+              );
+            }
+          }
+        }
+
         if (
           typeof req.base_generation !== "number" ||
           !Number.isInteger(req.base_generation) ||
@@ -1835,11 +2209,17 @@ export class MemexHubDO implements DurableObject {
         .exec<any>(
           `SELECT s.machine_id, m.label AS machine_label, m.group_name AS grp, m.ephemeral,
                   s.source, s.session_id, s.title,
-                  COALESCE(CASE WHEN p.deleted = 0 THEN p.project END, s.repo_project, s.project) AS project,
+                  COALESCE(
+                    (SELECT CASE WHEN p.deleted = 0 THEN p.project END FROM session_projects p
+                     WHERE p.machine_id = s.machine_id AND p.source = s.source AND p.session_id = s.session_id),
+                    (SELECT CASE WHEN p.deleted = 0 THEN p.project END FROM session_projects p
+                     WHERE p.machine_id = '' AND p.source = s.source AND p.session_id = s.session_id),
+                    s.repo_project,
+                    s.project
+                  ) AS project,
                   s.cwd, s.started_at, s.last_at, s.message_count, s.raw_bytes, s.files_json
            FROM sessions s
            JOIN machines m ON m.machine_id = s.machine_id
-           LEFT JOIN session_projects p ON (p.machine_id = s.machine_id OR p.machine_id = '') AND p.source = s.source AND p.session_id = s.session_id
            WHERE m.deleted = 0
            ORDER BY s.last_at DESC`,
         )
@@ -1912,13 +2292,19 @@ export class MemexHubDO implements DurableObject {
         .exec<any>(
           `SELECT s.machine_id, m.label AS machine_label, m.group_name AS grp,
                   s.source, s.session_id, s.title,
-                  COALESCE(CASE WHEN p.deleted = 0 THEN p.project END, s.repo_project, s.project) AS project,
+                  COALESCE(
+                    (SELECT CASE WHEN p.deleted = 0 THEN p.project END FROM session_projects p
+                     WHERE p.machine_id = s.machine_id AND p.source = s.source AND p.session_id = s.session_id),
+                    (SELECT CASE WHEN p.deleted = 0 THEN p.project END FROM session_projects p
+                     WHERE p.machine_id = '' AND p.source = s.source AND p.session_id = s.session_id),
+                    s.repo_project,
+                    s.project
+                  ) AS project,
                   s.repo_project, s.git_root, s.git_common_dir,
                   s.cwd, s.conversation_kind, s.parent_session_id,
                   s.started_at, s.last_at, s.message_count, s.files_json
            FROM sessions s
            JOIN machines m ON m.machine_id = s.machine_id
-           LEFT JOIN session_projects p ON (p.machine_id = s.machine_id OR p.machine_id = '') AND p.source = s.source AND p.session_id = s.session_id
            WHERE m.deleted = 0`,
         )
         .toArray();
@@ -1981,7 +2367,7 @@ export class MemexHubDO implements DurableObject {
       if (opId && !dryRun) {
         const prior = this.sql
           .exec<{ response_json: string }>(
-            "SELECT response_json FROM applied_ops WHERE op_id = ? AND op_kind = 'prune'",
+            "SELECT response_json FROM applied_ops WHERE op_kind = 'prune' AND op_id = ?",
             opId,
           )
           .toArray();
@@ -1993,12 +2379,21 @@ export class MemexHubDO implements DurableObject {
         }
       }
 
-      // Reject empty-string selectors so callers never accidentally match the whole fleet!
+      // Reject empty-string selectors and negative/non-finite age selectors!
       if (req.machine !== undefined && req.machine !== null && req.machine.trim() === "") {
         return jsonResponse({ error: "machine selector cannot be empty" }, 400);
       }
       if (req.group !== undefined && req.group !== null && req.group.trim() === "") {
         return jsonResponse({ error: "group selector cannot be empty" }, 400);
+      }
+      if (
+        req.older_than_days !== undefined &&
+        req.older_than_days !== null &&
+        (typeof req.older_than_days !== "number" ||
+          !Number.isFinite(req.older_than_days) ||
+          req.older_than_days < 0)
+      ) {
+        return jsonResponse({ error: "older_than_days must be a non-negative finite number" }, 400);
       }
 
       if (req.sweep_orphans) {
@@ -2007,9 +2402,6 @@ export class MemexHubDO implements DurableObject {
         const sweepId = `sw_${randomHex(12)}`;
         const lockTtlMs = 120_000;
 
-        // Exclusive single-owner GC lock: prevents overlapping sweeps from clobbering each
-        // other's `deleting_blobs` markers, and safely finishes/reclaims any stranded markers
-        // from a previously crashed sweep!
         if (!dryRun) {
           const existingLock = this.sql
             .exec<{ sweep_id: string; expires_ms: number }>(
@@ -2032,92 +2424,94 @@ export class MemexHubDO implements DurableObject {
 
         let deleted = 0;
         try {
-          // Recover any stranded `deleting_blobs` left behind by a prior crashed sweep before
-          // clearing their markers (guaranteeing no half-deleted object resurrects!).
-          if (!dryRun) {
-            const stranded = this.sql
-              .exec<{ sha256: string; sweep_id: string }>(
-                "SELECT sha256, sweep_id FROM deleting_blobs WHERE sweep_id != ?",
-                sweepId,
-              )
-              .toArray();
-            if (stranded.length > 0) {
-              const liveNow = this.collectLiveBlobShas();
-              const toFinish = stranded.filter((s) => !liveNow.has(s.sha256));
-              if (toFinish.length > 0) {
-                await this.env.MEMEX_R2.delete(toFinish.map((s) => tenantKey(tenant, `blobs/${s.sha256}.zst`)));
-                deleted += toFinish.length;
-              }
-              for (const s of stranded) {
-                this.sql.exec(
-                  "DELETE FROM deleting_blobs WHERE sha256 = ? AND sweep_id = ?",
-                  s.sha256,
-                  s.sweep_id,
-                );
-              }
-            }
-          }
-
           let cursor: string | undefined;
           do {
             const listed = await this.env.MEMEX_R2.list({ prefix: blobPrefix, cursor });
             const checkNow = Date.now();
             if (!dryRun) {
-              // Refresh our exclusive GC lock lease across paginated listings.
-              this.sql.exec(
+              // Verify we STILL hold exclusive GC lock ownership (rejecting stalled sweeps!).
+              const refreshed = this.sql.exec(
                 "UPDATE gc_locks SET expires_ms = ? WHERE lock_key = 'orphan_sweep' AND sweep_id = ?",
                 checkNow + lockTtlMs,
                 sweepId,
               );
+              if (refreshed.rowsWritten === 0) {
+                return jsonResponse({ error: "orphan sweep lost GC lock ownership; retry" }, 409);
+              }
             }
             this.sql.exec("DELETE FROM blob_reservations WHERE expires_ms <= ?", checkNow);
             const liveShas = this.collectLiveBlobShas();
-            const reservedRows = this.sql
-              .exec<{ sha256: string }>(
-                "SELECT sha256 FROM blob_reservations WHERE expires_ms > ?",
+            const activeObjs = new Map<string, { generation: number; r2_key: string; created_ms: number }>();
+            for (const bo of this.sql
+              .exec<{ sha256: string; generation: number; r2_key: string; created_ms: number }>(
+                "SELECT sha256, generation, r2_key, created_ms FROM blob_objects",
+              )
+              .toArray()) {
+              activeObjs.set(bo.sha256, {
+                generation: bo.generation,
+                r2_key: bo.r2_key,
+                created_ms: bo.created_ms,
+              });
+            }
+            const activeResKeys = new Set<string>();
+            for (const r of this.sql
+              .exec<{ sha256: string; generation: number }>(
+                "SELECT sha256, generation FROM blob_reservations WHERE expires_ms > ?",
                 checkNow,
               )
-              .toArray();
-            const reservedShas = new Set(reservedRows.map((r) => r.sha256));
+              .toArray()) {
+              activeResKeys.add(`${r.sha256}:${r.generation}`);
+            }
 
-            const orphanEntries = listed.objects
-              .map((o) => ({
-                key: o.key,
-                sha: o.key.slice(blobPrefix.length).replace(/\.zst$/, ""),
-                uploadedMs: o.uploaded instanceof Date ? o.uploaded.getTime() : 0,
-              }))
-              .filter((o) => {
-                if (liveShas.has(o.sha)) return false;
-                if (!req.force_sweep && reservedShas.has(o.sha)) return false;
-                return graceMs === 0 || checkNow - o.uploadedMs >= graceMs;
-              });
+            // Parse every physical R2 key under `tenants/<tenant>/blobs/` as either:
+            // - immutable generation key `blobs/<sha>.g<gen>.zst`
+            // - legacy key `blobs/<sha>.zst` (gen = 0)
+            // Because each upload writes a brand-new immutable key `g<gen>`, deleting an unreferenced
+            // `g<old>` key can NEVER delete a newly uploaded `g<new>` key even if R2.delete stalls!
+            const orphanEntries: Array<{ key: string; sha: string; gen: number; isActiveObj: boolean }> = [];
+            for (const o of listed.objects) {
+              const tail = o.key.slice(blobPrefix.length);
+              const genMatch = /^([0-9a-f]{64})\.g(\d+)\.zst$/i.exec(tail);
+              const legacyMatch = !genMatch ? /^([0-9a-f]{64})\.zst$/i.exec(tail) : null;
+              if (!genMatch && !legacyMatch) continue;
+              const sha = genMatch ? genMatch[1] : legacyMatch![1];
+              const gen = genMatch ? Number(genMatch[2]) : 0;
+              const active = activeObjs.get(sha);
+              const isActiveObj = active !== undefined && active.generation === gen;
+              const uploadedMs = o.uploaded instanceof Date ? o.uploaded.getTime() : 0;
+
+              if (isActiveObj) {
+                if (liveShas.has(sha)) continue;
+                if (!req.force_sweep && activeResKeys.has(`${sha}:${gen}`)) continue;
+                if (graceMs > 0 && checkNow - Math.min(uploadedMs, active.created_ms) < graceMs) continue;
+              } else {
+                // Superseded or uncataloged physical key: safe to delete once no reservation holds `(sha, gen)`.
+                if (!req.force_sweep && activeResKeys.has(`${sha}:${gen}`)) continue;
+                if (graceMs > 0 && checkNow - uploadedMs < graceMs) continue;
+              }
+              orphanEntries.push({ key: o.key, sha, gen, isActiveObj });
+            }
 
             if (!dryRun && orphanEntries.length > 0) {
+              // Synchronously remove `(sha, gen)` from `blob_objects` & `blob_reservations` BEFORE
+              // awaiting `R2.delete`, so any in-flight push holding `(resId, sha, gen)` is fenced
+              // permanently (even if another client uploads `gen + 1` or calls `/v1/blobs/check`!).
               for (const o of orphanEntries) {
-                // Under force_sweep, synchronously revoke any active reservation so an in-flight
-                // push sees its reservation gone at commit time and rejects with 409!
-                if (req.force_sweep) {
-                  this.sql.exec("DELETE FROM blob_reservations WHERE sha256 = ?", o.sha);
-                }
-                this.sql.exec(
-                  "INSERT OR REPLACE INTO deleting_blobs (sha256, sweep_id, started_ms) VALUES (?, ?, ?)",
-                  o.sha,
-                  sweepId,
-                  checkNow,
-                );
-              }
-              try {
-                await this.env.MEMEX_R2.delete(orphanEntries.map((o) => o.key));
-                deleted += orphanEntries.length;
-              } finally {
-                for (const o of orphanEntries) {
+                if (o.isActiveObj) {
                   this.sql.exec(
-                    "DELETE FROM deleting_blobs WHERE sha256 = ? AND sweep_id = ?",
+                    "DELETE FROM blob_objects WHERE sha256 = ? AND generation = ?",
                     o.sha,
-                    sweepId,
+                    o.gen,
                   );
                 }
+                this.sql.exec(
+                  "DELETE FROM blob_reservations WHERE sha256 = ? AND generation = ?",
+                  o.sha,
+                  o.gen,
+                );
               }
+              await this.env.MEMEX_R2.delete(orphanEntries.map((o) => o.key));
+              deleted += orphanEntries.length;
             } else {
               deleted += orphanEntries.length;
             }
@@ -2134,7 +2528,7 @@ export class MemexHubDO implements DurableObject {
         const sweepResp = { dry_run: dryRun, machines_deleted: [], objects_deleted: deleted };
         if (opId && !dryRun) {
           this.sql.exec(
-            "INSERT OR REPLACE INTO applied_ops (op_id, op_kind, machine_id, response_json, created_ms) VALUES (?, 'prune', NULL, ?, ?)",
+            "INSERT OR IGNORE INTO applied_ops (op_kind, op_id, machine_id, response_json, created_ms) VALUES ('prune', ?, NULL, ?, ?)",
             opId,
             JSON.stringify(sweepResp),
             Date.now(),
@@ -2157,11 +2551,14 @@ export class MemexHubDO implements DurableObject {
 
       const cutoff =
         typeof req.older_than_days === "number" ? now - req.older_than_days * 86_400_000 : null;
-      const mrows = this.sql
+      // Load ALL machines (including `deleted = 1` tombstones) so exact `machine_id` lookup
+      // sees already-pruned machine IDs and NEVER falls through to another machine's label!
+      const allMachineRows = this.sql
         .exec<any>(
-          "SELECT machine_id, label, group_name, ephemeral, updated_ms FROM machines WHERE deleted = 0",
+          "SELECT machine_id, label, group_name, ephemeral, deleted, updated_ms FROM machines",
         )
         .toArray();
+      const liveRows = allMachineRows.filter((m) => !m.deleted);
       const passesFilters = (m: any) => {
         if (req.ephemeral_only && !m.ephemeral) return false;
         if (req.group && m.group_name !== req.group) return false;
@@ -2169,18 +2566,17 @@ export class MemexHubDO implements DurableObject {
         return true;
       };
 
-      // Resolve exact machine_id GLOBALLY before applying group/age/ephemeral filters so an
-      // excluded exact machine_id can NEVER fall through to another machine with a matching label!
+      // Resolve exact machine_id GLOBALLY (across live AND tombstoned IDs!) before label fallback!
       let victims: string[] = [];
       if (req.machine) {
-        const exactRow = mrows.find((m) => m.machine_id === req.machine);
+        const exactRow = allMachineRows.find((m) => m.machine_id === req.machine);
         if (exactRow) {
-          if (passesFilters(exactRow)) {
+          if (!exactRow.deleted && passesFilters(exactRow)) {
             victims = [exactRow.machine_id];
           }
         } else {
           const targetLower = req.machine.toLowerCase();
-          const matched = mrows.filter(
+          const matched = liveRows.filter(
             (m) =>
               passesFilters(m) &&
               (m.machine_id.toLowerCase() === targetLower || m.label.toLowerCase() === targetLower),
@@ -2196,7 +2592,7 @@ export class MemexHubDO implements DurableObject {
           victims = matched.map((m) => m.machine_id);
         }
       } else {
-        victims = mrows.filter(passesFilters).map((m) => m.machine_id);
+        victims = liveRows.filter(passesFilters).map((m) => m.machine_id);
       }
 
       if (!dryRun && victims.length > 0) {
@@ -2236,7 +2632,7 @@ export class MemexHubDO implements DurableObject {
       const respObj = { dry_run: dryRun, machines_deleted: victims, objects_deleted: victims.length };
       if (opId && !dryRun) {
         this.sql.exec(
-          "INSERT OR REPLACE INTO applied_ops (op_id, op_kind, machine_id, response_json, created_ms) VALUES (?, 'prune', NULL, ?, ?)",
+          "INSERT OR IGNORE INTO applied_ops (op_kind, op_id, machine_id, response_json, created_ms) VALUES ('prune', ?, NULL, ?, ?)",
           opId,
           JSON.stringify(respObj),
           now,

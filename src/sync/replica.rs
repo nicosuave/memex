@@ -31,6 +31,9 @@ use std::time::Duration;
 
 const REPLICA_PAGE_LIMIT: usize = 64;
 const REPLICA_LEASE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bump whenever the local replica projection layout (`source_path` namespace, `doc_id` derivation,
+/// or analytics cursor scoping) changes so upgraded replicas cleanly purge legacy rows and replay.
+const REPLICA_PROJECTION_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PullReplicaReport {
@@ -52,6 +55,8 @@ struct ReplicaTargetState {
     last_seq: i64,
     #[serde(default)]
     analytics_seq: i64,
+    #[serde(default)]
+    projection_version: u32,
     #[serde(default)]
     server_epoch: Option<String>,
     #[serde(default)]
@@ -88,10 +93,13 @@ fn save_replica_state(paths: &Paths, state: &ReplicaState) -> Result<()> {
     Ok(())
 }
 
-/// Deterministic, globally unique high-bit `doc_id` derived from `(server_epoch, seq, idx)` so
-/// multiple hubs never collide and replaying the same event yields the exact same `doc_id`.
-fn replica_doc_id(server_epoch: &str, seq: i64, idx: usize) -> u64 {
+/// Deterministic, globally unique high-bit `doc_id` derived from `(target_ns, server_epoch, seq,
+/// idx)` so multiple hubs — even clones sharing a copied `server_epoch` — can never collide, and
+/// replaying the same event yields the exact same `doc_id`.
+fn replica_doc_id(target_ns: &str, server_epoch: &str, seq: i64, idx: usize) -> u64 {
     let mut hasher = Sha256::new();
+    hasher.update(target_ns.as_bytes());
+    hasher.update(b":");
     hasher.update(server_epoch.as_bytes());
     hasher.update(b":");
     hasher.update(seq.to_le_bytes());
@@ -101,6 +109,15 @@ fn replica_doc_id(server_epoch: &str, seq: i64, idx: usize) -> u64 {
     let raw = u64::from_le_bytes(digest[..8].try_into().expect("8 bytes"));
     // Reserve top bit (`1 << 63`) so replica doc IDs are strictly disjoint from local IDs.
     (1u64 << 63) | (raw & ((1u64 << 63) - 1)).max(1)
+}
+
+fn replica_analytics_cursor_key(target_ns: &str, epoch_key: &str) -> String {
+    format!("replica_analytics_seq:{target_ns}:{epoch_key}")
+}
+
+fn is_legacy_unscoped_hub_path(source_path: &str) -> bool {
+    source_path.starts_with(HUB_PATH_PREFIX)
+        && !source_path.starts_with(&format!("{HUB_PATH_PREFIX}t/"))
 }
 
 /// Deterministic 16-hex-char namespace per remote target URL so multi-target replicas own
@@ -184,6 +201,71 @@ fn local_has_non_hub_rows(paths: &Paths) -> bool {
         }
     }
     false
+}
+
+/// Purge ONLY legacy Pass-4 unscoped `hub://<machine>/<origin>` rows (those starting with `hub://`
+/// and NOT starting with `hub://t/`) from local Tantivy and Analytics, leaving every scoped
+/// `hub://t/<ns>/...` target and every local non-hub session untouched!
+fn collect_legacy_unscoped_hub_paths(paths: &Paths) -> Result<Vec<String>> {
+    let db_path = analytics_path(&paths.state);
+    let mut out = HashSet::new();
+    let hub_chars = HUB_PATH_PREFIX.chars().count() as i64;
+    let scoped_prefix = format!("{HUB_PATH_PREFIX}t/");
+    let scoped_chars = scoped_prefix.chars().count() as i64;
+    if db_path.exists() {
+        let conn = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT source_path FROM sessions
+             WHERE substr(source_path, 1, ?2) = ?1
+               AND substr(source_path, 1, ?4) != ?3",
+        )?;
+        let rows = stmt.query_map(
+            rusqlite::params![HUB_PATH_PREFIX, hub_chars, scoped_prefix, scoped_chars],
+            |r| r.get::<_, String>(0),
+        )?;
+        for sp in rows {
+            out.insert(sp?);
+        }
+    }
+    if SearchIndex::exists(&paths.index) {
+        let idx = SearchIndex::open_existing(&paths.index)?;
+        idx.for_each_record(|rec| {
+            if is_legacy_unscoped_hub_path(&rec.source_path) {
+                out.insert(rec.source_path);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn local_has_legacy_unscoped_hub_rows(paths: &Paths) -> bool {
+    collect_legacy_unscoped_hub_paths(paths).is_ok_and(|v| !v.is_empty())
+}
+
+fn purge_legacy_unscoped_hub_rows(paths: &Paths) -> Result<usize> {
+    let legacy_paths = collect_legacy_unscoped_hub_paths(paths)?;
+    if legacy_paths.is_empty() {
+        return Ok(0);
+    }
+    if SearchIndex::exists(&paths.index) {
+        let index = SearchIndex::open_or_create_for_continuous_ingest(&paths.index)?;
+        let mut writer = index.writer()?;
+        for sp in &legacy_paths {
+            index.delete_by_source_path(&mut writer, sp);
+        }
+        writer.commit()?;
+        index.publish_generation()?;
+    }
+    let db_path = analytics_path(&paths.state);
+    if db_path.exists() {
+        let mut analytics = AnalyticsWriter::open(&db_path)?;
+        analytics.prepare().commit(&legacy_paths, &[])?;
+    }
+    Ok(legacy_paths.len())
 }
 
 /// Purge ONLY THIS target's replicated rows (`hub://t/<target_ns>/...`) from local Tantivy and
@@ -290,7 +372,6 @@ pub fn pull_replica(
     let target_key = format!("hub:{}", client.base_url());
     let target_ns = replica_target_ns(&target_key);
     let target_prefix = replica_target_prefix(&target_ns);
-    let analytics_cursor_key = format!("replica_analytics_seq:{target_ns}");
 
     // Fast read-only peek BEFORE acquiring any write lock so an idle laptop does 0 disk writes
     // (not even creating/touching lock files when nothing changed!).
@@ -298,11 +379,15 @@ pub fn pull_replica(
     let peek_target = peek_state.targets.get(&target_key);
     let peek_seq = peek_target.map(|t| t.last_seq).unwrap_or(0);
     let peek_epoch = peek_target.and_then(|t| t.server_epoch.as_deref());
-    let peek_needs_rebuild = peek_target.is_some_and(|t| {
-        t.last_seq > 0
-            && t.has_applied_foreign_records
-            && !local_has_replicated_rows_for_prefix(paths, &target_prefix)
-    });
+    let peek_needs_migration = peek_target
+        .is_some_and(|t| t.projection_version < REPLICA_PROJECTION_VERSION)
+        || (peek_target.is_none() && local_has_legacy_unscoped_hub_rows(paths));
+    let peek_needs_rebuild = peek_needs_migration
+        || peek_target.is_some_and(|t| {
+            t.last_seq > 0
+                && t.has_applied_foreign_records
+                && !local_has_replicated_rows_for_prefix(paths, &target_prefix)
+        });
 
     let peek_fetch_cursor = if peek_needs_rebuild { 0 } else { peek_seq };
     let first_page = client.records(peek_fetch_cursor, REPLICA_PAGE_LIMIT, Some(&identity.uuid))?;
@@ -361,22 +446,51 @@ pub fn pull_replica(
     let mut state = load_replica_state(paths);
     let mut target = state.targets.remove(&target_key).unwrap_or_default();
 
-    // Auto-recover if the local index was rebuilt OR the remote server_epoch changed.
+    // Auto-recover if upgrading from pre-v2 projection layout, if the local index was rebuilt,
+    // OR if the remote server_epoch changed.
     let remote_epoch_now = first_page.server_epoch.clone();
+    let prev_epoch_key = target
+        .server_epoch
+        .clone()
+        .unwrap_or_else(|| client.base_url().to_string());
     let epoch_reset = remote_epoch_now.as_deref().is_some_and(|ep| {
         target.server_epoch.is_some() && target.server_epoch.as_deref() != Some(ep)
     });
-    let local_wiped = target.last_seq > 0
-        && target.has_applied_foreign_records
-        && !local_has_replicated_rows_for_prefix(paths, &target_prefix);
     let mut state_dirty = false;
     let mut epoch_changed_during_pull = false;
+    let mut needs_reset = epoch_reset;
+
+    // One-time Pass-4/Pass-5 -> Pass-6 migration: purge legacy unscoped `hub://<machine>/...`
+    // rows without touching any other scoped `hub://t/<ns>/...` target or local non-hub rows.
+    if target.projection_version < REPLICA_PROJECTION_VERSION {
+        let purged_legacy = purge_legacy_unscoped_hub_rows(paths)?;
+        if purged_legacy > 0 || target.last_seq > 0 {
+            let old_cursor_key = replica_analytics_cursor_key(&target_ns, &prev_epoch_key);
+            purge_target_replicated_rows(paths, &target_prefix, &old_cursor_key)?;
+            // Also reset any pre-Pass-6 unscoped analytics cursor for this target namespace.
+            let db_path = analytics_path(&paths.state);
+            if db_path.exists() {
+                let mut analytics = AnalyticsWriter::open(&db_path)?;
+                analytics.set_meta(format!("replica_analytics_seq:{target_ns}"), "0");
+                analytics.flush()?;
+            }
+            needs_reset = true;
+        }
+        target.projection_version = REPLICA_PROJECTION_VERSION;
+        state_dirty = true;
+    }
+
+    let local_wiped = !needs_reset
+        && target.last_seq > 0
+        && target.has_applied_foreign_records
+        && !local_has_replicated_rows_for_prefix(paths, &target_prefix);
     if epoch_reset {
-        purge_target_replicated_rows(paths, &target_prefix, &analytics_cursor_key)?;
+        let old_cursor_key = replica_analytics_cursor_key(&target_ns, &prev_epoch_key);
+        purge_target_replicated_rows(paths, &target_prefix, &old_cursor_key)?;
         epoch_changed_during_pull = true;
         state_dirty = true;
     }
-    if epoch_reset || local_wiped {
+    if needs_reset || local_wiped {
         target.last_seq = 0;
         target.analytics_seq = 0;
         target.has_applied_foreign_records = false;
@@ -385,19 +499,35 @@ pub fn pull_replica(
         target.last_vector_probe_key = None;
         state_dirty = true;
     }
+    let mut epoch_adopted = false;
     if let Some(ep) = remote_epoch_now {
         if target.server_epoch.as_deref() != Some(ep.as_str()) {
+            epoch_adopted = true;
             state_dirty = true;
         }
         target.server_epoch = Some(ep);
     }
 
+    let mut epoch_key = target
+        .server_epoch
+        .clone()
+        .unwrap_or_else(|| client.base_url().to_string());
+    let mut analytics_cursor_key = replica_analytics_cursor_key(&target_ns, &epoch_key);
+
+    // Persist adopted `server_epoch` / `projection_version` / reset cursor BEFORE publishing any
+    // projections so a crash mid-first-pull can NEVER lose epoch binding!
+    if epoch_adopted || needs_reset || local_wiped || state_dirty {
+        state.targets.insert(target_key.clone(), target.clone());
+        save_replica_state(paths, &state)?;
+        state_dirty = false;
+    }
+
     let previous_seq = target.last_seq;
     let mut cursor = previous_seq;
     let analytics_db = analytics_path(&paths.state);
-    // Authoritative analytics cursor lives INSIDE `analytics.sqlite` (updated atomically in the
-    // exact same SQLite transaction as all session deletes & upserts!).
-    let mut analytics_applied_seq = if epoch_reset || local_wiped {
+    // Authoritative analytics cursor lives INSIDE `analytics.sqlite` scoped by BOTH `target_ns`
+    // and `epoch_key` (updated atomically in the exact same SQLite transaction as session writes!).
+    let mut analytics_applied_seq = if needs_reset || local_wiped {
         0
     } else {
         AnalyticsStore::meta_i64(&analytics_db, &analytics_cursor_key).unwrap_or(0)
@@ -405,11 +535,6 @@ pub fn pull_replica(
     let mut total_entries = 0usize;
     let mut total_records = 0usize;
     let mut saw_delete = false;
-
-    let mut epoch_key = target
-        .server_epoch
-        .clone()
-        .unwrap_or_else(|| client.base_url().to_string());
 
     // Ensure local ingest checkpoint exists before populating a fresh index.
     let state_path = paths.state.join("ingest.json");
@@ -421,7 +546,7 @@ pub fn pull_replica(
     // Only reuse the pre-lease `first_page` when the authoritative cursor matches the exact
     // sequence we fetched during the peek (never regressing a cursor repaired concurrently!).
     let mut cached_first =
-        (!epoch_reset && !local_wiped && cursor == peek_fetch_cursor).then_some(first_page);
+        (!needs_reset && !local_wiped && cursor == peek_fetch_cursor).then_some(first_page);
     let mut epoch_restarts = 0u32;
     loop {
         let page = match cached_first.take() {
@@ -449,7 +574,7 @@ pub fn pull_replica(
                 target.last_vector_probe_key = None;
                 cursor = 0;
                 epoch_key = ep.clone();
-                state_dirty = true;
+                analytics_cursor_key = replica_analytics_cursor_key(&target_ns, &epoch_key);
                 state.targets.insert(target_key.clone(), target.clone());
                 save_replica_state(paths, &state)?;
                 continue;
@@ -457,7 +582,12 @@ pub fn pull_replica(
             if target.server_epoch.is_none() {
                 target.server_epoch = Some(ep.clone());
                 epoch_key = ep.clone();
-                state_dirty = true;
+                analytics_cursor_key = replica_analytics_cursor_key(&target_ns, &epoch_key);
+                analytics_applied_seq =
+                    AnalyticsStore::meta_i64(&analytics_db, &analytics_cursor_key).unwrap_or(0);
+                // Persist newly adopted server_epoch BEFORE publishing any projections!
+                state.targets.insert(target_key.clone(), target.clone());
+                save_replica_state(paths, &state)?;
             }
         }
         let advanced = page.next_seq > cursor;
@@ -480,12 +610,18 @@ pub fn pull_replica(
             let index = SearchIndex::open_or_create_for_continuous_ingest(&paths.index)?;
             let mut writer = index.writer()?;
             let mut analytics = AnalyticsWriter::open(&analytics_db)?;
-            // Track `(machine_id, session_id, hub_path)` scopes replaced earlier in THIS page!
-            // If a full replacement and an incremental append appear in the same page and we
-            // replay after a crash, the replacement queued deletion of the scope — so subsequent
-            // appends in the same page MUST be re-added to Tantivy even if the old committed
-            // reader still sees their doc_ids!
+            // Track machines deleted AND `(machine_id, session_id, hub_path)` scopes replaced
+            // earlier in THIS page so subsequent incremental appends in the same page are NEVER
+            // skipped during crash replay after a deletion or full replacement queued on `writer`!
+            let mut deleted_machines_in_page: HashSet<String> = HashSet::new();
             let mut replaced_scopes_in_page: HashSet<(String, String, String)> = HashSet::new();
+            // Scopes where an incremental record is ALREADY present in Tantivy while the analytics
+            // cursor lags behind (crash between Tantivy commit and analytics flush, possibly with
+            // `memex analytics-backfill` run in between!). Rather than blindly adding +1 (which
+            // would double-count after backfill), we deterministically recompute these scopes from
+            // Tantivy right after `writer.commit(); index.publish_generation();`!
+            let mut recompute_analytics_scopes: HashSet<(SourceKind, String, String)> =
+                HashSet::new();
             let mut analytics_mutated = false;
 
             for entry in page.entries {
@@ -503,7 +639,9 @@ pub fn pull_replica(
                         analytics.delete_source_path_prefix(&prefix)?;
                         analytics_mutated = true;
                     }
+                    deleted_machines_in_page.insert(entry.machine_id.clone());
                     replaced_scopes_in_page.retain(|(m, _, _)| m != &entry.machine_id);
+                    recompute_analytics_scopes.retain(|(_, _, sp)| !sp.starts_with(&prefix));
                     continue;
                 }
                 if max_delete_seq_by_machine
@@ -521,6 +659,34 @@ pub fn pull_replica(
                     .iter()
                     .map(|r| encode_replica_path(&target_ns, &entry.machine_id, &r.source_path))
                     .collect();
+                if !entry.incremental {
+                    // Also retire moved/deleted previous paths recorded for this session replacement!
+                    for prev_origin in &entry.previous_paths {
+                        let prev_hub_path =
+                            encode_replica_path(&target_ns, &entry.machine_id, prev_origin);
+                        if !paths_for_entry.contains(&prev_hub_path) {
+                            let scope = crate::state::SessionScope {
+                                session_id: entry.session_id.clone(),
+                                source_path: prev_hub_path.clone(),
+                            };
+                            index.delete_by_source_scope(&mut writer, &scope)?;
+                            if entry_needs_analytics {
+                                analytics.delete_session_for_source(source_kind, &scope)?;
+                                analytics_mutated = true;
+                            }
+                            replaced_scopes_in_page.insert((
+                                entry.machine_id.clone(),
+                                entry.session_id.clone(),
+                                prev_hub_path.clone(),
+                            ));
+                            recompute_analytics_scopes.remove(&(
+                                source_kind,
+                                entry.session_id.clone(),
+                                prev_hub_path,
+                            ));
+                        }
+                    }
+                }
                 for hub_path in &paths_for_entry {
                     if !entry.incremental {
                         let scope = crate::state::SessionScope {
@@ -534,6 +700,11 @@ pub fn pull_replica(
                         }
                         replaced_scopes_in_page.insert((
                             entry.machine_id.clone(),
+                            entry.session_id.clone(),
+                            hub_path.clone(),
+                        ));
+                        recompute_analytics_scopes.remove(&(
+                            source_kind,
                             entry.session_id.clone(),
                             hub_path.clone(),
                         ));
@@ -554,29 +725,42 @@ pub fn pull_replica(
                     if !seen_ids.insert(cid) {
                         continue;
                     }
-                    let doc_id = replica_doc_id(&epoch_key, entry.seq, rec_idx);
+                    let doc_id = replica_doc_id(&target_ns, &epoch_key, entry.seq, rec_idx);
                     let hub_path =
                         encode_replica_path(&target_ns, &entry.machine_id, &record.source_path);
-                    let was_replaced_in_page = replaced_scopes_in_page.contains(&(
-                        entry.machine_id.clone(),
-                        entry.session_id.clone(),
-                        hub_path.clone(),
-                    ));
-                    // Coherent exactly-once crash replay:
-                    // - Tantivy skips incremental docs already committed unless their scope was
-                    //   replaced earlier in THIS page.
-                    // - Analytics checks its own transactional cursor (`analytics_applied_seq`
-                    //   stored inside `analytics.sqlite`) so replaying a crashed page NEVER
-                    //   double-counts `message_count`!
+                    let was_invalidated_in_page = deleted_machines_in_page
+                        .contains(&entry.machine_id)
+                        || replaced_scopes_in_page.contains(&(
+                            entry.machine_id.clone(),
+                            entry.session_id.clone(),
+                            hub_path.clone(),
+                        ));
+                    // Coherent exactly-once crash & backfill-safe replay:
+                    // - Tantivy skips incremental docs already committed unless their machine was
+                    //   deleted or their scope was replaced earlier in THIS page.
+                    // - Analytics checks its own transactional cursor (`analytics_applied_seq`).
+                    // - If a doc is ALREADY in Tantivy while analytics lags (crash window where
+                    //   `analytics-backfill` may have ALREADY counted it!), schedule an exact
+                    //   Tantivy-derived recompute of that scope instead of blind additive +1!
                     let skip_tantivy = entry.incremental
-                        && !was_replaced_in_page
+                        && !was_invalidated_in_page
                         && index.get_by_doc_id(doc_id)?.is_some();
                     let skip_analytics = !entry_needs_analytics;
                     if skip_tantivy && skip_analytics {
                         continue;
                     }
                     record.doc_id = doc_id;
-                    record.source_path = hub_path;
+                    record.source_path = hub_path.clone();
+                    if skip_tantivy && !skip_analytics {
+                        recompute_analytics_scopes.insert((
+                            source_kind,
+                            entry.session_id.clone(),
+                            hub_path,
+                        ));
+                        analytics_mutated = true;
+                        target.has_applied_foreign_records = true;
+                        continue;
+                    }
                     if !skip_analytics {
                         analytics.record(&record)?;
                         analytics_mutated = true;
@@ -591,6 +775,23 @@ pub fn pull_replica(
 
             writer.commit()?;
             index.publish_generation()?;
+
+            // Deterministically recompute any incremental scope that was already present in
+            // Tantivy while `analytics_applied_seq` lagged (backfill-safe!).
+            for (source_kind, session_id, hub_path) in recompute_analytics_scopes {
+                let scope = crate::state::SessionScope {
+                    session_id: session_id.clone(),
+                    source_path: hub_path.clone(),
+                };
+                analytics.delete_session_for_source(source_kind, &scope)?;
+                for rec in index.records_by_session_id(&session_id)? {
+                    if rec.source == source_kind && rec.source_path == hub_path {
+                        analytics.record(&rec)?;
+                    }
+                }
+                analytics_mutated = true;
+            }
+
             if analytics_mutated || next_cursor > analytics_applied_seq {
                 analytics.set_meta(&analytics_cursor_key, next_cursor.to_string());
                 // Only mark analytics complete on pure replicas (with NO unbackfilled local

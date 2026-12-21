@@ -3632,3 +3632,905 @@ console.log("ALL_PASS5_WORKER_PROBES_OK");
         "expected ALL_PASS5_WORKER_PROBES_OK marker"
     );
 }
+
+#[test]
+fn pass6_hardening_immutable_blobs_upgrades_and_backfill_safety() {
+    use memex::config::Paths;
+    use memex::sync::client::HubClient;
+    use memex::sync::hub::{HubPruneRequest, HubPushRequest};
+    use memex::sync::replica::pull_replica;
+
+    // 1. Real TypeScript Cloudflare Worker Pass-6 probes (executing deploy/cloudflare/src/index.ts
+    //    directly via Node 26 `node:sqlite` + in-memory R2) covering P0.1, P0.2, P0.3, P0.4, P0.9,
+    //    and 4.1–4.3!
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let worker_ts = repo_root.join("deploy/cloudflare/src/index.ts");
+    let probe_script = format!(
+        r#"
+import {{ DatabaseSync }} from "node:sqlite";
+import assert from "node:assert/strict";
+import workerMod, {{ MemexHubDO }} from {worker_url};
+
+class SqlStorageAdapter {{
+  constructor(db = new DatabaseSync(":memory:")) {{ this.db = db; }}
+  exec(query, ...bindings) {{
+    const trimmed = query.trim();
+    const isSelect = /^(SELECT|PRAGMA|WITH)\b/i.test(trimmed);
+    if (!isSelect && bindings.length === 0 && trimmed.includes(";")) {{
+      this.db.exec(query);
+      return {{ toArray: () => [], one: () => undefined, rowsWritten: 0 }};
+    }}
+    const stmt = this.db.prepare(query);
+    if (isSelect) {{
+      const rows = stmt.all(...bindings);
+      return {{ toArray: () => rows, one: () => rows[0], rowsWritten: 0 }};
+    }}
+    const res = stmt.run(...bindings);
+    return {{ toArray: () => [], one: () => undefined, rowsWritten: Number(res.changes ?? 0) }};
+  }}
+}}
+
+class MemoryR2 {{
+  constructor() {{ this.map = new Map(); this.deleteHook = null; this.putHook = null; }}
+  async head(key) {{
+    const v = this.map.get(key);
+    return v ? {{ key, size: v.bytes.byteLength, httpEtag: v.etag, uploaded: v.uploaded }} : null;
+  }}
+  async get(key) {{
+    const v = this.map.get(key);
+    if (!v) return null;
+    return {{
+      key,
+      size: v.bytes.byteLength,
+      httpEtag: v.etag,
+      uploaded: v.uploaded,
+      body: v.bytes,
+      async text() {{ return new TextDecoder().decode(v.bytes); }},
+      async arrayBuffer() {{ return v.bytes.buffer.slice(v.bytes.byteOffset, v.bytes.byteOffset + v.bytes.byteLength); }},
+    }};
+  }}
+  async put(key, value) {{
+    if (this.putHook) await this.putHook(key, value);
+    const bytes = value instanceof Uint8Array ? value : typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
+    this.map.set(key, {{ bytes, etag: '"e"', uploaded: new Date(Date.now() - 3600_000) }});
+  }}
+  async delete(keys) {{
+    if (this.deleteHook) await this.deleteHook(keys);
+    const list = Array.isArray(keys) ? keys : [keys];
+    for (const k of list) this.map.delete(k);
+  }}
+  async list({{ prefix = "" }} = {{}}) {{
+    const objects = [];
+    for (const [key, v] of this.map.entries()) {{
+      if (key.startsWith(prefix)) objects.push({{ key, size: v.bytes.byteLength, httpEtag: v.etag, uploaded: v.uploaded }});
+    }}
+    return {{ objects, truncated: false }};
+  }}
+}}
+
+const token = "adm_tok_pass6";
+function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) {{
+  let doInst = null;
+  const env = {{
+    BOOTSTRAP_ADMIN_TOKEN: token,
+    MEMEX_R2: r2,
+    MEMEX_HUB: {{
+      idFromName: (n) => n,
+      get: () => {{
+        if (!doInst) doInst = new MemexHubDO({{ storage: {{ sql: sqlAdapter }} }}, env);
+        return doInst;
+      }},
+    }},
+  }};
+  const ctx = {{ waitUntil: () => {{}} }};
+  const call = (method, path, body, extraHeaders = {{}}) => {{
+    const isBinary = body instanceof Uint8Array;
+    return workerMod.fetch(
+      new Request(`http://local${{path}}`, {{
+        method,
+        headers: {{
+          Authorization: `Bearer ${{token}}`,
+          ...(body !== undefined && !isBinary ? {{ "Content-Type": "application/json" }} : {{}}),
+          ...extraHeaders,
+        }},
+        body: body !== undefined ? (isBinary || typeof body === "string" ? body : JSON.stringify(body)) : undefined,
+      }}),
+      env,
+      ctx,
+    );
+  }};
+  return {{ sqlAdapter, r2, call }};
+}}
+
+// Probe 1 (P0.1): ABA reservation race — Push A binds g1, pauses during spill; g1 expires & is swept;
+// Client B calls /v1/blobs/check AND re-uploads g2; Push A resumes and MUST return 409!
+{{
+  const {{ sqlAdapter, r2, call }} = makeHarness();
+  const sha = "a".repeat(64);
+  assert.equal((await call("PUT", `/v1/blobs/${{sha}}`, new Uint8Array([1, 1, 1]))).status, 204);
+  r2.putHook = async (key) => {{
+    if (key.includes("/records/")) {{
+      r2.putHook = null;
+      sqlAdapter.exec("UPDATE blob_reservations SET expires_ms = 0");
+      assert.equal((await call("POST", "/v1/prune", {{ op_id: "sw_aba", sweep_orphans: true }})).status, 200);
+      const chk = await (await call("POST", "/v1/blobs/check", {{ sha256s: [sha] }})).json();
+      assert.deepEqual(chk.missing, [sha], "swept blob must report missing on /v1/blobs/check");
+      assert.equal((await call("PUT", `/v1/blobs/${{sha}}`, new Uint8Array([2, 2, 2]))).status, 204);
+    }}
+  }};
+  const pushA = await call("POST", "/v1/cloud/push", {{
+    op_id: "op_aba_a",
+    machine_id: "m_aba",
+    label: "m_aba",
+    expected_revision: 0,
+    sessions: [{{ source: "claude", session_id: "s_aba", files: [{{ origin_path: "/a", sha256: sha, raw_size: 3 }}] }}],
+    session_records: [{{ source: "claude", session_id: "s_aba", fingerprint: "fp1", records: [{{ text: "x".repeat(600 * 1024) }}] }}],
+  }});
+  assert.equal(pushA.status, 409, "Push A whose g1 reservation was swept and replaced by g2 MUST return 409 (P0.1)");
+}}
+
+// Probe 2 (P0.2): Expired-lease Sweep A paused inside R2.delete(g1) MUST NOT clobber Client B's g2!
+{{
+  const {{ sqlAdapter, r2, call }} = makeHarness();
+  const sha = "b".repeat(64);
+  assert.equal((await call("PUT", `/v1/blobs/${{sha}}`, new Uint8Array([10, 11, 12]))).status, 204);
+  sqlAdapter.exec("UPDATE blob_reservations SET expires_ms = 0");
+  let resumeSweep;
+  const sweepPaused = new Promise((r) => {{ resumeSweep = r; }});
+  let hitDelete;
+  const deleteEntered = new Promise((r) => {{ hitDelete = r; }});
+  r2.deleteHook = async () => {{
+    r2.deleteHook = null;
+    hitDelete();
+    await sweepPaused;
+  }};
+  const sweepPromise = call("POST", "/v1/prune", {{ op_id: "sw_slow", sweep_orphans: true }});
+  await deleteEntered;
+  // Simulate 121s lease expiry while Sweep A is stalled inside R2.delete(g1)
+  sqlAdapter.exec("UPDATE gc_locks SET expires_ms = 0");
+  // Client B uploads g2 and commits Push B!
+  assert.equal((await call("PUT", `/v1/blobs/${{sha}}`, new Uint8Array([20, 21, 22]))).status, 204);
+  const pushB = await call("POST", "/v1/cloud/push", {{
+    op_id: "op_b_live",
+    machine_id: "m_b",
+    label: "m_b",
+    expected_revision: 0,
+    sessions: [{{ source: "claude", session_id: "s_b", files: [{{ origin_path: "/b", sha256: sha, raw_size: 3 }}] }}],
+    session_records: [{{ source: "claude", session_id: "s_b", fingerprint: "fp_b", records: [{{ text: "hi" }}] }}],
+  }});
+  assert.equal(pushB.status, 200);
+  // Now Sweep A finishes deleting g1!
+  resumeSweep();
+  assert.equal((await sweepPromise).status, 200);
+  // Client B's g2 MUST still return 200 with exact bytes [20, 21, 22]!
+  const getResp = await call("GET", `/v1/blobs/${{sha}}`);
+  assert.equal(getResp.status, 200, "immutable g2 blob MUST survive stalled Sweep A deleting g1 (P0.2)");
+  const bytes = new Uint8Array(await getResp.arrayBuffer());
+  assert.deepEqual(Array.from(bytes), [20, 21, 22]);
+}}
+
+// Probe 3 (P0.3 + P0.9): Pass-4 -> Pass-6 SQLite upgrade migration!
+{{
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE machines (
+      machine_id TEXT PRIMARY KEY,
+      label TEXT NOT NULL,
+      group_name TEXT,
+      ephemeral INTEGER NOT NULL DEFAULT 0,
+      incarnation TEXT NOT NULL DEFAULT '',
+      revision INTEGER NOT NULL DEFAULT 0,
+      updated_ms INTEGER NOT NULL
+    );
+    CREATE TABLE sessions (
+      machine_id TEXT NOT NULL,
+      source TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      title TEXT,
+      project TEXT,
+      cwd TEXT,
+      repo_project TEXT,
+      git_root TEXT,
+      git_common_dir TEXT,
+      conversation_kind TEXT,
+      parent_session_id TEXT,
+      started_at INTEGER NOT NULL,
+      last_at INTEGER NOT NULL,
+      message_count INTEGER NOT NULL,
+      raw_bytes INTEGER NOT NULL,
+      files_json TEXT NOT NULL,
+      updated_ms INTEGER NOT NULL,
+      PRIMARY KEY (machine_id, source, session_id)
+    );
+    CREATE TABLE record_log (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      machine_id TEXT NOT NULL,
+      source TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      cwd TEXT,
+      incremental INTEGER NOT NULL DEFAULT 0,
+      deleted INTEGER NOT NULL DEFAULT 0,
+      records_json TEXT NOT NULL,
+      records_r2_key TEXT,
+      created_ms INTEGER NOT NULL
+    );
+    CREATE TABLE applied_ops (
+      op_id TEXT PRIMARY KEY,
+      machine_id TEXT,
+      response_json TEXT NOT NULL,
+      created_ms INTEGER NOT NULL
+    );
+    CREATE TABLE session_projects (
+      source TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      project TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (source, session_id)
+    );
+    CREATE TABLE session_tags (
+      source TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      tag TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      deleted INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (source, session_id, tag)
+    );
+    INSERT INTO machines (machine_id, label, group_name, ephemeral, incarnation, revision, updated_ms)
+    VALUES ('b', 'a', NULL, 0, 'inc_b', 1, 1000);
+    INSERT INTO sessions (machine_id, source, session_id, title, project, cwd, started_at, last_at, message_count, raw_bytes, files_json, updated_ms)
+    VALUES ('b', 'claude', 's_up', 'Title', 'orig', '/tmp', 1, 2, 1, 10, '[]', 1000);
+    INSERT INTO session_projects (source, session_id, project, updated_at, deleted)
+    VALUES ('claude', 's_up', 'proj_legacy', 500, 0);
+    INSERT INTO applied_ops (op_id, machine_id, response_json, created_ms)
+    VALUES ('op_p4_prune_a', NULL, '{{"dry_run":false,"machines_deleted":["a"],"objects_deleted":0}}', 900);
+    INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_json, created_ms)
+    VALUES ('c', '', '', NULL, 0, 1, '[]', 950);
+  `);
+  const {{ sqlAdapter, call }} = makeHarness(new SqlStorageAdapter(db));
+  // Retry Pass-4 prune receipt for 'a' -> MUST replay cached 200 and NOT delete machine 'b' (label='a')!
+  const prRetry = await call("POST", "/v1/prune", {{ op_id: "op_p4_prune_a", machine: "a" }});
+  assert.equal(prRetry.status, 200);
+  const prRetryJson = await prRetry.json();
+  assert.deepEqual(prRetryJson.machines_deleted, ["a"]);
+  const machinesNow = await (await call("GET", "/v1/machines")).json();
+  assert.equal(machinesNow.machines.length, 1);
+  assert.equal(machinesNow.machines[0].machine_id, "b", "machine b (label='a') MUST survive Pass-4 prune receipt replay (P0.3)");
+
+  // Delayed initial push for Pass-4 physically deleted machine 'c' -> MUST return 409!
+  const replayC = await call("POST", "/v1/cloud/push", {{
+    op_id: "op_resurrect_c",
+    machine_id: "c",
+    label: "c",
+    expected_revision: 0,
+    sessions: [],
+    session_records: [],
+  }});
+  assert.equal(replayC.status, 409, "reconstructed Pass-4 tombstone for c MUST block resurrection (P0.3)");
+
+  // Even if both blank-machine_id and owned session_projects exist, /v1/sessions & /v1/sessions/files return 1 row!
+  sqlAdapter.exec(
+    "INSERT OR REPLACE INTO session_projects (machine_id, source, session_id, project, updated_at, deleted) VALUES ('', 'claude', 's_up', 'proj_blank', 400, 0)"
+  );
+  sqlAdapter.exec(
+    "INSERT OR REPLACE INTO session_projects (machine_id, source, session_id, project, updated_at, deleted) VALUES ('b', 'claude', 's_up', 'proj_owned', 600, 0)"
+  );
+  const sessList = await (await call("GET", "/v1/sessions")).json();
+  assert.equal(sessList.length, 1, "/v1/sessions must NOT duplicate upgraded rows (P0.9)");
+  assert.equal(sessList[0].project, "proj_owned");
+  const filesList = await (await call("GET", "/v1/sessions/files?session_id=s_up")).json();
+  assert.equal(filesList.length, 1, "/v1/sessions/files must NOT duplicate upgraded rows (P0.9)");
+  assert.equal(filesList[0].session.project, "proj_owned");
+}}
+
+// Probe 4 (P0.4) + Probe 5 (4.1, 4.2, 4.3, tombstoned exact-ID precedence):
+{{
+  const {{ r2, call }} = makeHarness();
+  const sha = "c".repeat(64);
+  assert.equal((await call("PUT", `/v1/blobs/${{sha}}`, new Uint8Array([9, 9]))).status, 204);
+  await r2.put("tenants/default/index/segments/seg_live/data.bin", new Uint8Array([1]));
+  await r2.put("tenants/default/index/segments/seg_live/hotcache.bin", new Uint8Array([2]));
+  const pInit = await call("POST", "/v1/cloud/push", {{
+    op_id: "op_init_reuse",
+    machine_id: "m_reuse",
+    label: "m_reuse",
+    expected_revision: 0,
+    schema_fingerprint: "sf1",
+    sessions: [{{ source: "claude", session_id: "s1", files: [{{ origin_path: "/x", sha256: sha, raw_size: 2 }}] }}],
+    session_records: [{{ source: "claude", session_id: "s1", fingerprint: "fp1", records: [{{ text: "hello" }}] }}],
+    segment: {{ segment_id: "seg_live", segment_meta: {{}}, max_doc: 1, total_bytes: 10, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/segments/seg_live/hotcache.bin", hotcache_bytes: 1 }},
+  }});
+  assert.equal(pInit.status, 200);
+  const pInitJson = await pInit.json();
+
+  // 4.1: partial precondition (incarnation without revision) on live machine -> 409!
+  const partialPush = await call("POST", "/v1/cloud/push", {{
+    op_id: "op_partial_precond",
+    machine_id: "m_reuse",
+    label: "m_reuse",
+    expected_incarnation: pInitJson.incarnation,
+    sessions: [],
+    session_records: [],
+  }});
+  assert.equal(partialPush.status, 409, "partial precondition on live machine MUST return 409 (4.1)");
+
+  // 4.2: compact/commit with missing merged_segment R2 object -> 409 and peer NOT retired!
+  const idxBefore = await (await call("GET", "/v1/cloud/index")).json();
+  const badCompact = await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxBefore.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: ["seg_live"],
+    merged_segment: {{
+      segment_id: "seg_missing",
+      segment_meta: {{}},
+      max_doc: 1,
+      total_bytes: 10,
+      added_gen: 0,
+      added_ms: 0,
+      files: {{ "absent.bin": 1 }},
+      hotcache_key: "index/segments/seg_missing/hotcache.bin",
+      hotcache_bytes: 1,
+    }},
+    gc_grace_ms: 0,
+  }});
+  assert.equal(badCompact.status, 409, "compact/commit with missing merged_segment in R2 MUST return 409 (4.2)");
+  const idxAfterBadCompact = await (await call("GET", "/v1/cloud/index")).json();
+  assert.equal(idxAfterBadCompact.segments.length, 1, "peer seg_live must remain live after rejected compact/commit");
+
+  // 4.3: negative older_than_days -> 400!
+  assert.equal((await call("POST", "/v1/prune", {{ older_than_days: -1 }})).status, 400);
+
+  // Create second machine m_other whose label equals 'm_reuse'
+  assert.equal((await call("POST", "/v1/cloud/push", {{
+    op_id: "op_other_init",
+    machine_id: "m_other",
+    label: "m_reuse",
+    expected_revision: 0,
+    sessions: [],
+    session_records: [],
+  }})).status, 200);
+
+  // P0.4: Prune m_reuse with op_id='op_shared', recreate m_reuse with SAME op_id='op_shared',
+  // then retry prune op_id='op_shared' -> recreated m_reuse MUST survive!
+  const prReuse = await call("POST", "/v1/prune", {{ op_id: "op_shared", machine: "m_reuse" }});
+  assert.equal(prReuse.status, 200);
+  // Exact-ID precedence against tombstoned m_reuse with a DIFFERENT op_id must NOT delete m_other!
+  const prTombAgain = await call("POST", "/v1/prune", {{ op_id: "op_diff_tomb", machine: "m_reuse" }});
+  assert.equal(prTombAgain.status, 200);
+  assert.deepEqual((await prTombAgain.json()).machines_deleted, [], "tombstoned exact machine_id must block label fallback to m_other");
+
+  const stTomb = await (await call("GET", "/v1/push/state?machine_id=m_reuse")).json();
+  assert.equal(stTomb.deleted, true);
+  const recreate = await call("POST", "/v1/cloud/push", {{
+    op_id: "op_shared",
+    machine_id: "m_reuse",
+    label: "m_reuse",
+    expected_incarnation: stTomb.incarnation,
+    expected_revision: stTomb.revision,
+    sessions: [],
+    session_records: [],
+  }});
+  assert.equal(recreate.status, 200, "recreating m_reuse using same op_id as prior prune must succeed (P0.4)");
+  const prSharedRetry = await call("POST", "/v1/prune", {{ op_id: "op_shared", machine: "m_reuse" }});
+  assert.equal(prSharedRetry.status, 200);
+  const liveAfter = await (await call("GET", "/v1/machines")).json();
+  assert.ok(liveAfter.machines.some((m) => m.machine_id === "m_reuse"), "recreated m_reuse MUST survive prune retry with same op_id (P0.4)");
+  assert.ok(liveAfter.machines.some((m) => m.machine_id === "m_other"), "m_other MUST survive");
+}}
+
+console.log("ALL_PASS6_WORKER_PROBES_OK");
+"#,
+        worker_url = serde_json::to_string(&format!("file://{}", worker_ts.display())).unwrap()
+    );
+    let node_out = Command::new("node")
+        .args(["--input-type=module", "-e", &probe_script])
+        .output()
+        .expect("run node Pass-6 Worker probes");
+    assert!(
+        node_out.status.success(),
+        "Node Pass-6 Worker probes failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&node_out.stdout).contains("ALL_PASS6_WORKER_PROBES_OK"),
+        "expected ALL_PASS6_WORKER_PROBES_OK marker"
+    );
+
+    // 2. Rust Hub crash-interrupted migration recovery (P0.5) + catalog-only token safety (P0.5)
+    //    + Pass-4 upgrade tombstones/receipts!
+    {
+        let crash_home = tempfile::tempdir().unwrap();
+        let crash_root = crash_home.path().join("hub");
+        let crash_claude = crash_home.path().join("claude");
+        let crash_codex = crash_home.path().join("codex");
+        let hub_db_dir = crash_root.join("sync").join("hub");
+        fs::create_dir_all(&hub_db_dir).unwrap();
+        let hub_db = hub_db_dir.join("hub.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&hub_db).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE machines (
+                    machine_id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    group_name TEXT,
+                    ephemeral INTEGER NOT NULL DEFAULT 0,
+                    incarnation TEXT NOT NULL DEFAULT '',
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    updated_ms INTEGER NOT NULL
+                );
+                CREATE TABLE sessions (
+                    machine_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    title TEXT,
+                    project TEXT,
+                    cwd TEXT,
+                    repo_project TEXT,
+                    git_root TEXT,
+                    git_common_dir TEXT,
+                    conversation_kind TEXT,
+                    parent_session_id TEXT,
+                    started_at INTEGER NOT NULL,
+                    last_at INTEGER NOT NULL,
+                    message_count INTEGER NOT NULL,
+                    raw_bytes INTEGER NOT NULL,
+                    files_json TEXT NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    PRIMARY KEY (machine_id, source, session_id)
+                );
+                CREATE TABLE record_log (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    machine_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    cwd TEXT,
+                    incremental INTEGER NOT NULL DEFAULT 0,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    records_zst BLOB NOT NULL,
+                    created_ms INTEGER NOT NULL
+                );
+                CREATE TABLE applied_ops (
+                    op_id TEXT PRIMARY KEY,
+                    machine_id TEXT,
+                    response_json TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL
+                );
+                CREATE TABLE session_projects_v2 (
+                    machine_id TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (machine_id, source, session_id)
+                );
+                INSERT INTO machines (machine_id, label, group_name, ephemeral, incarnation, revision, updated_ms)
+                VALUES ('b', 'a', NULL, 0, 'inc_b', 1, 1000);
+                INSERT INTO session_projects_v2 (machine_id, source, session_id, project, updated_at, deleted)
+                VALUES ('b', 'claude', 's_rec', 'proj_recovered', 500, 0);
+                INSERT INTO applied_ops (op_id, machine_id, response_json, created_ms)
+                VALUES ('op_hub_p4_prune', NULL, '{\"dry_run\":false,\"machines_deleted\":[\"a\"],\"objects_deleted\":0}', 900);
+                ",
+            )
+            .unwrap();
+            let empty_zst = zstd::encode_all(b"[]".as_slice(), 3).unwrap();
+            conn.execute(
+                "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_zst, created_ms)
+                 VALUES ('c_del', '', '', NULL, 0, 1, ?1, 950)",
+                rusqlite::params![empty_zst],
+            )
+            .unwrap();
+        }
+
+        // Token creation uses `Hub::open_catalog_only` -> MUST NOT run catalog table migrations!
+        let tok_json: Value = serde_json::from_str(&run_ok(
+            memex_cmd(crash_home.path(), &crash_claude, &crash_codex).args([
+                "sync",
+                "token",
+                "create",
+                "--name",
+                "admin",
+                "--role",
+                "admin",
+                "--root",
+                crash_root.to_str().unwrap(),
+                "--json",
+            ]),
+        ))
+        .unwrap();
+        let tok = tok_json["secret"].as_str().unwrap().to_string();
+        {
+            let conn = rusqlite::Connection::open(&hub_db).unwrap();
+            let v2_still_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='session_projects_v2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                v2_still_exists, 1,
+                "open_catalog_only (token create/list) MUST NOT mutate catalog tables (P0.5)"
+            );
+        }
+
+        // Now start a live Hub on that root -> transactional startup MUST recover stranded
+        // `session_projects_v2`, classify Pass-4 prune receipt, and reconstruct `c_del` tombstone!
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = format!("127.0.0.1:{port}");
+        let url = format!("http://{addr}");
+        let mut child = memex_cmd(crash_home.path(), &crash_claude, &crash_codex)
+            .args([
+                "sync",
+                "serve",
+                "--listen",
+                &addr,
+                "--root",
+                crash_root.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let client = HubClient::new(&url, Some(tok)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if client.health().is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(client.health().is_ok(), "upgraded Hub must become healthy");
+
+        // Verify stranded `session_projects_v2` row was recovered!
+        let meta = client.metadata().unwrap();
+        assert!(
+            meta.session_meta
+                .projects
+                .iter()
+                .any(|p| p.session_id == "s_rec" && p.project == "proj_recovered"),
+            "stranded session_projects_v2 row MUST be recovered into session_projects (P0.5)"
+        );
+        // Verify Pass-4 prune receipt replay does NOT delete machine `b` (label='a')!
+        let pr = client
+            .prune(&HubPruneRequest {
+                op_id: Some("op_hub_p4_prune".to_string()),
+                machine: Some("a".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(pr.machines_deleted, vec!["a".to_string()]);
+        assert!(
+            client
+                .machines(None, true)
+                .unwrap()
+                .machines
+                .iter()
+                .any(|m| m.machine_id == "b"),
+            "Hub Pass-4 prune receipt replay must preserve machine b (P0.3)"
+        );
+        // Verify reconstructed Pass-4 tombstone for `c_del` blocks delayed initial push (409)!
+        let resurrect_err = client
+            .push(&HubPushRequest {
+                op_id: Some("op_hub_res_c".to_string()),
+                machine_id: "c_del".to_string(),
+                label: "c_del".to_string(),
+                group: None,
+                ephemeral: false,
+                expected_incarnation: None,
+                expected_revision: Some(0),
+                sessions: Vec::new(),
+                session_records: Vec::new(),
+                metadata: None,
+                vector_shard: None,
+            })
+            .unwrap_err();
+        assert!(
+            resurrect_err.to_string().contains("HTTP 409"),
+            "reconstructed Hub tombstone for c_del MUST block resurrection: {resurrect_err}"
+        );
+        // Verify partial precondition (incarnation without revision) on live machine `b` -> 409!
+        let partial_err = client
+            .push(&HubPushRequest {
+                op_id: Some("op_hub_partial".to_string()),
+                machine_id: "b".to_string(),
+                label: "a".to_string(),
+                group: None,
+                ephemeral: false,
+                expected_incarnation: Some("inc_b".to_string()),
+                expected_revision: None,
+                sessions: Vec::new(),
+                session_records: Vec::new(),
+                metadata: None,
+                vector_shard: None,
+            })
+            .unwrap_err();
+        assert!(
+            partial_err.to_string().contains("HTTP 409"),
+            "partial precondition on live Hub machine MUST return 409: {partial_err}"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // 3. Replica legacy Pass-4 unscoped `hub://<machine>/<origin>` migration (P0.6)
+    //    + Backfill-interleaved incremental crash replay (P0.11)!
+    {
+        let hub = TestHub::start(None);
+        let client = HubClient::new(&hub.url, Some(hub.admin_token.clone())).unwrap();
+
+        let pub_dir = tempfile::tempdir().unwrap();
+        let pub_root = pub_dir.path().join("memex");
+        let pub_claude = pub_dir.path().join("claude");
+        let pub_codex = pub_dir.path().join("codex");
+        let sid_bf = "9999eeee-1111-2222-3333-444444444444";
+        let file_bf = write_claude_session(
+            &pub_claude,
+            "-Users-dev-bf",
+            sid_bf,
+            "/Users/dev/bf",
+            "backfill_turn_1",
+            "backfill_reply_1",
+        );
+        run_ok(
+            memex_cmd(pub_dir.path(), &pub_claude, &pub_codex)
+                .env("MEMEX_SYNC_URL", &hub.url)
+                .env("MEMEX_SYNC_TOKEN", &hub.admin_token)
+                .env("MEMEX_SYNC_MACHINE_ID", "pub-p6")
+                .env("MEMEX_SYNC_LABEL", "pub-p6")
+                .args([
+                    "sync",
+                    "push",
+                    "--root",
+                    pub_root.to_str().unwrap(),
+                    "--json",
+                ]),
+        );
+
+        // Pre-seed replica with:
+        // - a local non-hub record (`/tmp/local_keep.jsonl`) that MUST survive upgrade
+        // - a legacy Pass-4 unscoped hub record (`hub://pub-p6/tmp/legacy.jsonl`) that MUST be purged
+        // - a Pass-4 `replica-state.json` (no `projection_version`, `last_seq: 99`)
+        let rep_dir = tempfile::tempdir().unwrap();
+        let rep_paths = Paths::new(Some(rep_dir.path().join("memex"))).unwrap();
+        rep_paths.ensure_dirs().unwrap();
+        {
+            let idx = memex::index::SearchIndex::open_or_create(&rep_paths.index).unwrap();
+            let mut w = idx.writer().unwrap();
+            let mut an = memex::analytics::AnalyticsWriter::open(
+                &memex::analytics::analytics_path(&rep_paths.state),
+            )
+            .unwrap();
+            let local_rec = memex::types::Record {
+                doc_id: 42,
+                ts: 1_700_000_000_000,
+                source: memex::types::SourceKind::Claude,
+                session_id: "local-keep-sid".to_string(),
+                turn_id: 1,
+                role: "user".to_string(),
+                text: "local_session_must_survive_p6_migration".to_string(),
+                tool_name: None,
+                tool_input: None,
+                tool_output: None,
+                links: Default::default(),
+                project: "local".to_string(),
+                source_path: "/tmp/local_keep.jsonl".to_string(),
+            };
+            let legacy_rec = memex::types::Record {
+                doc_id: (1u64 << 63) | 777,
+                ts: 1_700_000_000_001,
+                source: memex::types::SourceKind::Claude,
+                session_id: "legacy-unscoped-sid".to_string(),
+                turn_id: 1,
+                role: "user".to_string(),
+                text: "legacy_pass4_unscoped_must_be_purged".to_string(),
+                tool_name: None,
+                tool_input: None,
+                tool_output: None,
+                links: Default::default(),
+                project: "legacy".to_string(),
+                source_path: "hub://pub-p6/tmp/legacy.jsonl".to_string(),
+            };
+            an.record(&local_rec).unwrap();
+            an.record(&legacy_rec).unwrap();
+            idx.add_record_owned(&mut w, local_rec).unwrap();
+            idx.add_record_owned(&mut w, legacy_rec).unwrap();
+            w.commit().unwrap();
+            an.flush().unwrap();
+        }
+        let target_key = format!("hub:{}", client.base_url());
+        let rep_state_path = rep_paths.root.join("sync").join("replica-state.json");
+        fs::create_dir_all(rep_state_path.parent().unwrap()).unwrap();
+        fs::write(
+            &rep_state_path,
+            serde_json::json!({
+                "targets": {
+                    target_key: {
+                        "last_seq": 99,
+                        "has_applied_foreign_records": true
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let p1 = pull_replica(&rep_paths, &client, false, Some("rep-p6")).unwrap();
+        assert_eq!(p1.records_applied, 2);
+        let idx = memex::index::SearchIndex::open_or_create(&rep_paths.index).unwrap();
+        assert!(
+            idx.records_by_session_id("legacy-unscoped-sid")
+                .unwrap()
+                .is_empty(),
+            "Pass-4 legacy unscoped hub:// rows MUST be purged on upgrade (P0.6)"
+        );
+        assert_eq!(
+            idx.records_by_session_id("local-keep-sid").unwrap().len(),
+            1,
+            "local non-hub rows MUST survive Pass-4 replica migration (P0.6)"
+        );
+        let seq_after_base = p1.current_seq;
+        drop(idx);
+
+        // Now append turn 2 on publisher (incremental entry at seq > seq_after_base) and push!
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&file_bf).unwrap();
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({
+                    "type": "user",
+                    "uuid": format!("{sid_bf}-u2"),
+                    "sessionId": sid_bf,
+                    "cwd": "/Users/dev/bf",
+                    "timestamp": "2026-04-12T10:20:00Z",
+                    "message": { "role": "user", "content": "backfill_turn_2_incremental" }
+                })
+            )
+            .unwrap();
+        }
+        run_ok(
+            memex_cmd(pub_dir.path(), &pub_claude, &pub_codex)
+                .env("MEMEX_SYNC_URL", &hub.url)
+                .env("MEMEX_SYNC_TOKEN", &hub.admin_token)
+                .env("MEMEX_SYNC_MACHINE_ID", "pub-p6")
+                .env("MEMEX_SYNC_LABEL", "pub-p6")
+                .args([
+                    "sync",
+                    "push",
+                    "--root",
+                    pub_root.to_str().unwrap(),
+                    "--json",
+                ]),
+        );
+        let p2 = pull_replica(&rep_paths, &client, false, Some("rep-p6")).unwrap();
+        assert_eq!(p2.records_applied, 1);
+
+        // Simulate crash AFTER Tantivy commit + `memex analytics-backfill`:
+        // Tantivy has all 3 docs AND analytics.sqlite ALREADY has message_count = 3,
+        // while BOTH `replica_analytics_seq:*` AND `replica-state.json` `last_seq` are STILL at
+        // `seq_after_base`!
+        {
+            let conn =
+                rusqlite::Connection::open(memex::analytics::analytics_path(&rep_paths.state))
+                    .unwrap();
+            conn.execute(
+                "UPDATE meta SET value = ?1 WHERE key LIKE 'replica_analytics_seq:%'",
+                rusqlite::params![seq_after_base.to_string()],
+            )
+            .unwrap();
+            let pre_cnt: i64 = conn
+                .query_row(
+                    "SELECT message_count FROM sessions WHERE session_id = ?1",
+                    rusqlite::params![sid_bf],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(pre_cnt, 3);
+        }
+        let mut st_json: Value =
+            serde_json::from_slice(&fs::read(&rep_state_path).unwrap()).unwrap();
+        for (_, tgt) in st_json["targets"].as_object_mut().unwrap() {
+            tgt["last_seq"] = serde_json::json!(seq_after_base);
+            tgt["analytics_seq"] = serde_json::json!(seq_after_base);
+        }
+        fs::write(&rep_state_path, serde_json::to_vec(&st_json).unwrap()).unwrap();
+
+        // Replay the incremental page -> message_count MUST stay 3 (NOT double-counted to 4!)
+        pull_replica(&rep_paths, &client, false, Some("rep-p6")).unwrap();
+        {
+            let conn = rusqlite::Connection::open_with_flags(
+                memex::analytics::analytics_path(&rep_paths.state),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let post_cnt: i64 = conn
+                .query_row(
+                    "SELECT message_count FROM sessions WHERE session_id = ?1",
+                    rusqlite::params![sid_bf],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                post_cnt, 3,
+                "backfill-interleaved incremental replay MUST recompute exact message_count=3, not 4 (P0.11)"
+            );
+        }
+    }
+
+    // 4. Modal `_effective_tenant` preservation of `?tenant=...` on `MEMEX_SYNC_URL` (4.6)!
+    let modal_py = repo_root.join("deploy/modal/memex_worker.py");
+    let py_check = format!(
+        r#"
+import importlib.util, os, sys, types
+
+# Stub modal & fastapi so we can unit-test pure routing helpers without Modal SDK installed.
+modal_stub = types.ModuleType("modal")
+class _StubApp:
+    def __init__(self, *a, **kw): pass
+    def function(self, *a, **kw): return lambda fn: fn
+class _StubImg:
+    @classmethod
+    def debian_slim(cls, *a, **kw): return cls()
+    def apt_install(self, *a, **kw): return self
+    def pip_install(self, *a, **kw): return self
+    def add_local_file(self, *a, **kw): return self
+    def run_commands(self, *a, **kw): return self
+modal_stub.App = _StubApp
+modal_stub.Image = _StubImg
+modal_stub.Secret = types.SimpleNamespace(from_name=lambda *a, **kw: None)
+modal_stub.Volume = types.SimpleNamespace(from_name=lambda *a, **kw: None)
+modal_stub.Period = lambda *a, **kw: None
+modal_stub.Cron = lambda *a, **kw: None
+modal_stub.fastapi_endpoint = lambda *a, **kw: (lambda fn: fn)
+modal_stub.is_local = lambda: False
+sys.modules["modal"] = modal_stub
+
+fastapi_stub = types.ModuleType("fastapi")
+fastapi_stub.Header = lambda *a, **kw: None
+class _HTTPException(Exception):
+    def __init__(self, status_code, detail): self.status_code = status_code; self.detail = detail
+fastapi_stub.HTTPException = _HTTPException
+sys.modules["fastapi"] = fastapi_stub
+resp_stub = types.ModuleType("fastapi.responses")
+resp_stub.JSONResponse = lambda *a, **kw: None
+sys.modules["fastapi.responses"] = resp_stub
+
+os.environ["MEMEX_SYNC_URL"] = "https://sync.example.com?tenant=acme"
+spec = importlib.util.spec_from_file_location("memex_worker", {modal_path})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+assert mod._effective_tenant(None) == "acme", mod._effective_tenant(None)
+assert mod._tenant_state_dir(None) == "/data/memex/tenants/acme", mod._tenant_state_dir(None)
+assert mod._sync_url_for_tenant(None) == "https://sync.example.com?tenant=acme", mod._sync_url_for_tenant(None)
+assert mod._effective_tenant("beta") == "beta"
+assert mod._sync_url_for_tenant("beta") == "https://sync.example.com?tenant=beta"
+assert mod._sync_url_for_tenant("default") == "https://sync.example.com"
+print("MODAL_TENANT_OK")
+"#,
+        modal_path = serde_json::to_string(&modal_py.display().to_string()).unwrap()
+    );
+    let py_out = Command::new("python3")
+        .args(["-c", &py_check])
+        .output()
+        .expect("run python3 Modal tenant check");
+    assert!(
+        py_out.status.success(),
+        "Modal tenant check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&py_out.stdout),
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&py_out.stdout).contains("MODAL_TENANT_OK"),
+        "expected MODAL_TENANT_OK marker"
+    );
+}

@@ -603,6 +603,10 @@ impl AnalyticsStore {
     pub fn clear(&self) -> Result<()> {
         self.mark_incomplete()?;
         self.conn.execute("DELETE FROM sessions", [])?;
+        self.conn.execute(
+            "DELETE FROM meta WHERE key LIKE 'hub_analytics_applied_seq%' OR key LIKE 'replica_analytics_seq%'",
+            [],
+        )?;
         Ok(())
     }
 
