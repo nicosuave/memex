@@ -31,9 +31,6 @@ use std::time::Duration;
 
 const REPLICA_PAGE_LIMIT: usize = 64;
 const REPLICA_LEASE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Bump whenever the local replica projection layout (`source_path` namespace, `doc_id` derivation,
-/// or analytics cursor scoping) changes so upgraded replicas cleanly purge legacy rows and replay.
-const REPLICA_PROJECTION_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PullReplicaReport {
@@ -55,8 +52,6 @@ struct ReplicaTargetState {
     last_seq: i64,
     #[serde(default)]
     analytics_seq: i64,
-    #[serde(default)]
-    projection_version: u32,
     #[serde(default)]
     server_epoch: Option<String>,
     #[serde(default)]
@@ -113,11 +108,6 @@ fn replica_doc_id(target_ns: &str, server_epoch: &str, seq: i64, idx: usize) -> 
 
 fn replica_analytics_cursor_key(target_ns: &str, epoch_key: &str) -> String {
     format!("replica_analytics_seq:{target_ns}:{epoch_key}")
-}
-
-fn is_legacy_unscoped_hub_path(source_path: &str) -> bool {
-    source_path.starts_with(HUB_PATH_PREFIX)
-        && !source_path.starts_with(&format!("{HUB_PATH_PREFIX}t/"))
 }
 
 /// Deterministic 16-hex-char namespace per remote target URL so multi-target replicas own
@@ -201,71 +191,6 @@ fn local_has_non_hub_rows(paths: &Paths) -> bool {
         }
     }
     false
-}
-
-/// Purge ONLY legacy Pass-4 unscoped `hub://<machine>/<origin>` rows (those starting with `hub://`
-/// and NOT starting with `hub://t/`) from local Tantivy and Analytics, leaving every scoped
-/// `hub://t/<ns>/...` target and every local non-hub session untouched!
-fn collect_legacy_unscoped_hub_paths(paths: &Paths) -> Result<Vec<String>> {
-    let db_path = analytics_path(&paths.state);
-    let mut out = HashSet::new();
-    let hub_chars = HUB_PATH_PREFIX.chars().count() as i64;
-    let scoped_prefix = format!("{HUB_PATH_PREFIX}t/");
-    let scoped_chars = scoped_prefix.chars().count() as i64;
-    if db_path.exists() {
-        let conn = rusqlite::Connection::open_with_flags(
-            &db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT source_path FROM sessions
-             WHERE substr(source_path, 1, ?2) = ?1
-               AND substr(source_path, 1, ?4) != ?3",
-        )?;
-        let rows = stmt.query_map(
-            rusqlite::params![HUB_PATH_PREFIX, hub_chars, scoped_prefix, scoped_chars],
-            |r| r.get::<_, String>(0),
-        )?;
-        for sp in rows {
-            out.insert(sp?);
-        }
-    }
-    if SearchIndex::exists(&paths.index) {
-        let idx = SearchIndex::open_existing(&paths.index)?;
-        idx.for_each_record(|rec| {
-            if is_legacy_unscoped_hub_path(&rec.source_path) {
-                out.insert(rec.source_path);
-            }
-            Ok(())
-        })?;
-    }
-    Ok(out.into_iter().collect())
-}
-
-fn local_has_legacy_unscoped_hub_rows(paths: &Paths) -> bool {
-    collect_legacy_unscoped_hub_paths(paths).is_ok_and(|v| !v.is_empty())
-}
-
-fn purge_legacy_unscoped_hub_rows(paths: &Paths) -> Result<usize> {
-    let legacy_paths = collect_legacy_unscoped_hub_paths(paths)?;
-    if legacy_paths.is_empty() {
-        return Ok(0);
-    }
-    if SearchIndex::exists(&paths.index) {
-        let index = SearchIndex::open_or_create_for_continuous_ingest(&paths.index)?;
-        let mut writer = index.writer()?;
-        for sp in &legacy_paths {
-            index.delete_by_source_path(&mut writer, sp);
-        }
-        writer.commit()?;
-        index.publish_generation()?;
-    }
-    let db_path = analytics_path(&paths.state);
-    if db_path.exists() {
-        let mut analytics = AnalyticsWriter::open(&db_path)?;
-        analytics.prepare().commit(&legacy_paths, &[])?;
-    }
-    Ok(legacy_paths.len())
 }
 
 /// Purge ONLY THIS target's replicated rows (`hub://t/<target_ns>/...`) from local Tantivy and
@@ -379,18 +304,15 @@ pub fn pull_replica(
     let peek_target = peek_state.targets.get(&target_key);
     let peek_seq = peek_target.map(|t| t.last_seq).unwrap_or(0);
     let peek_epoch = peek_target.and_then(|t| t.server_epoch.as_deref());
-    let peek_needs_migration = peek_target
-        .is_some_and(|t| t.projection_version < REPLICA_PROJECTION_VERSION)
-        || (peek_target.is_none() && local_has_legacy_unscoped_hub_rows(paths));
-    let peek_needs_rebuild = peek_needs_migration
-        || peek_target.is_some_and(|t| {
-            t.last_seq > 0
-                && t.has_applied_foreign_records
-                && !local_has_replicated_rows_for_prefix(paths, &target_prefix)
-        });
+    let peek_needs_rebuild = peek_target.is_some_and(|t| {
+        t.last_seq > 0
+            && t.has_applied_foreign_records
+            && !local_has_replicated_rows_for_prefix(paths, &target_prefix)
+    });
 
     let peek_fetch_cursor = if peek_needs_rebuild { 0 } else { peek_seq };
-    let first_page = client.records(peek_fetch_cursor, REPLICA_PAGE_LIMIT, Some(&identity.uuid))?;
+    let mut first_page =
+        client.records(peek_fetch_cursor, REPLICA_PAGE_LIMIT, Some(&identity.uuid))?;
     let epoch_changed = first_page
         .server_epoch
         .as_deref()
@@ -446,8 +368,15 @@ pub fn pull_replica(
     let mut state = load_replica_state(paths);
     let mut target = state.targets.remove(&target_key).unwrap_or_default();
 
-    // Auto-recover if upgrading from pre-v2 projection layout, if the local index was rebuilt,
-    // OR if the remote server_epoch changed.
+    // If another pull updated `server_epoch` or `last_seq` while we waited for `IngestLease`,
+    // re-fetch under the lease so a stale pre-lease waiter NEVER purges a newer committed epoch!
+    let state_changed_while_waiting =
+        target.server_epoch.as_deref() != peek_epoch || target.last_seq != peek_seq;
+    if state_changed_while_waiting {
+        first_page = client.records(target.last_seq, REPLICA_PAGE_LIMIT, Some(&identity.uuid))?;
+    }
+
+    // Auto-recover if the local index was rebuilt OR the remote server_epoch changed.
     let remote_epoch_now = first_page.server_epoch.clone();
     let prev_epoch_key = target
         .server_epoch
@@ -458,38 +387,12 @@ pub fn pull_replica(
     });
     let mut state_dirty = false;
     let mut epoch_changed_during_pull = false;
-    let mut needs_reset = epoch_reset;
-
-    // One-time Pass-4/Pass-5 -> Pass-6 migration: purge legacy unscoped `hub://<machine>/...`
-    // rows without touching any other scoped `hub://t/<ns>/...` target or local non-hub rows.
-    if target.projection_version < REPLICA_PROJECTION_VERSION {
-        let purged_legacy = purge_legacy_unscoped_hub_rows(paths)?;
-        if purged_legacy > 0 || target.last_seq > 0 {
-            let old_cursor_key = replica_analytics_cursor_key(&target_ns, &prev_epoch_key);
-            purge_target_replicated_rows(paths, &target_prefix, &old_cursor_key)?;
-            // Also reset any pre-Pass-6 unscoped analytics cursor for this target namespace.
-            let db_path = analytics_path(&paths.state);
-            if db_path.exists() {
-                let mut analytics = AnalyticsWriter::open(&db_path)?;
-                analytics.set_meta(format!("replica_analytics_seq:{target_ns}"), "0");
-                analytics.flush()?;
-            }
-            needs_reset = true;
-        }
-        target.projection_version = REPLICA_PROJECTION_VERSION;
-        state_dirty = true;
-    }
+    let needs_reset = epoch_reset;
 
     let local_wiped = !needs_reset
         && target.last_seq > 0
         && target.has_applied_foreign_records
         && !local_has_replicated_rows_for_prefix(paths, &target_prefix);
-    if epoch_reset {
-        let old_cursor_key = replica_analytics_cursor_key(&target_ns, &prev_epoch_key);
-        purge_target_replicated_rows(paths, &target_prefix, &old_cursor_key)?;
-        epoch_changed_during_pull = true;
-        state_dirty = true;
-    }
     if needs_reset || local_wiped {
         target.last_seq = 0;
         target.analytics_seq = 0;
@@ -514,12 +417,17 @@ pub fn pull_replica(
         .unwrap_or_else(|| client.base_url().to_string());
     let mut analytics_cursor_key = replica_analytics_cursor_key(&target_ns, &epoch_key);
 
-    // Persist adopted `server_epoch` / `projection_version` / reset cursor BEFORE publishing any
-    // projections so a crash mid-first-pull can NEVER lose epoch binding!
+    // Persist reset intent and adopted `server_epoch` BEFORE any destructive purge or projection
+    // publication so a crash mid-reset or mid-first-pull never loses epoch binding!
     if epoch_adopted || needs_reset || local_wiped || state_dirty {
         state.targets.insert(target_key.clone(), target.clone());
         save_replica_state(paths, &state)?;
         state_dirty = false;
+    }
+    if epoch_reset {
+        let old_cursor_key = replica_analytics_cursor_key(&target_ns, &prev_epoch_key);
+        purge_target_replicated_rows(paths, &target_prefix, &old_cursor_key)?;
+        epoch_changed_during_pull = true;
     }
 
     let previous_seq = target.last_seq;
@@ -545,8 +453,10 @@ pub fn pull_replica(
     // Apply pages incrementally and persist `replica-state.json` after EVERY committed page!
     // Only reuse the pre-lease `first_page` when the authoritative cursor matches the exact
     // sequence we fetched during the peek (never regressing a cursor repaired concurrently!).
-    let mut cached_first =
-        (!needs_reset && !local_wiped && cursor == peek_fetch_cursor).then_some(first_page);
+    let mut cached_first = (!needs_reset
+        && !local_wiped
+        && (state_changed_while_waiting || cursor == peek_fetch_cursor))
+        .then_some(first_page);
     let mut epoch_restarts = 0u32;
     loop {
         let page = match cached_first.take() {
@@ -660,6 +570,9 @@ pub fn pull_replica(
                     .map(|r| encode_replica_path(&target_ns, &entry.machine_id, &r.source_path))
                     .collect();
                 if !entry.incremental {
+                    if entry.records.is_empty() {
+                        saw_delete = true;
+                    }
                     // Also retire moved/deleted previous paths recorded for this session replacement!
                     for prev_origin in &entry.previous_paths {
                         let prev_hub_path =

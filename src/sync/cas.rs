@@ -802,11 +802,13 @@ pub fn compact_cloud(client: &HubClient, force: bool, gc_grace_ms: i64) -> Resul
             (Vec::new(), None, 0, 0, 0)
         };
 
+        let allow_empty_merge = merged_seg.is_none() && !peer_ids.is_empty();
         let Some(commit_resp) = client.cloud_compact_commit(&CloudCompactCommitRequest {
             base_generation: Some(manifest.generation),
             schema_fingerprint: Some(local_schema_fp.clone()),
             peer_ids,
             merged_segment: merged_seg,
+            allow_empty_merge,
             gc_grace_ms: Some(gc_grace_ms),
         })?
         else {

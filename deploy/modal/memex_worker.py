@@ -74,9 +74,15 @@ def _configured_url_tenant() -> str | None:
     base = os.environ.get("MEMEX_SYNC_URL", "").strip()
     if not base:
         return None
-    qs = dict(parse_qsl(urlparse(base).query))
-    raw = qs.get("tenant")
-    return _sanitize_tenant(raw) if raw else None
+    pairs = parse_qsl(urlparse(base).query, keep_blank_values=True)
+    tenant_vals = [v for k, v in pairs if k == "tenant"]
+    if len(tenant_vals) > 1:
+        raise HTTPException(status_code=400, detail="duplicate tenant query parameters in MEMEX_SYNC_URL")
+    if len(tenant_vals) == 1:
+        if not tenant_vals[0].strip():
+            raise HTTPException(status_code=400, detail="blank tenant query parameter in MEMEX_SYNC_URL")
+        return _sanitize_tenant(tenant_vals[0])
+    return None
 
 
 def _effective_tenant(tenant: str | None) -> str:
@@ -120,12 +126,10 @@ def _sync_url_for_tenant(tenant: str | None) -> str | None:
         return None
     safe = _effective_tenant(tenant)
     parsed = urlparse(base)
-    qs = dict(parse_qsl(parsed.query))
-    if safe == "default":
-        qs.pop("tenant", None)
-    else:
-        qs["tenant"] = safe
-    return urlunparse(parsed._replace(query=urlencode(qs)))
+    pairs = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != "tenant"]
+    if safe != "default":
+        pairs.append(("tenant", safe))
+    return urlunparse(parsed._replace(query=urlencode(pairs)))
 
 
 def _run_memex(
