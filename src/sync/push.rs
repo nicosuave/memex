@@ -75,46 +75,46 @@ pub struct PushReport {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PushState {
+pub(super) struct PushState {
     #[serde(default)]
-    targets: HashMap<String, TargetPushState>,
+    pub(super) targets: HashMap<String, TargetPushState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct AppendFileState {
-    tracked_size: u64,
-    mtime_ms: i64,
-    tail_sha256: String,
-    chunks: Vec<ArchivedChunk>,
+pub(super) struct AppendFileState {
+    pub(super) tracked_size: u64,
+    pub(super) mtime_ms: i64,
+    pub(super) tail_sha256: String,
+    pub(super) chunks: Vec<ArchivedChunk>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct TargetPushState {
+pub(super) struct TargetPushState {
     /// Cached `(origin_path -> (stat_size, stat_mtime_ms, sha256, compressed_size))` for whole-file
     /// and SQLite-backed sources (SQLite combines `db + -wal + -shm`).
     #[serde(default)]
-    raw_files: HashMap<String, (u64, i64, String, u64)>,
+    pub(super) raw_files: HashMap<String, (u64, i64, String, u64)>,
     /// Cached append-only chunk state for `.jsonl`/`.ndjson` transcripts.
     #[serde(default)]
-    append_files: HashMap<String, AppendFileState>,
-    /// Cached `("source:session_id" -> fingerprint)` last pushed to the hub.
+    pub(super) append_files: HashMap<String, AppendFileState>,
+    /// Cached `("source:session_id" -> fingerprint)` last pushed to the remote target.
     #[serde(default)]
-    hub_session_fingerprints: HashMap<String, String>,
+    pub(super) hub_session_fingerprints: HashMap<String, String>,
     /// Cached `("source:session_id" -> pushed canonical record IDs)` for incremental delta pushes.
     #[serde(default)]
-    hub_session_pushed_ids: HashMap<String, Vec<String>>,
-    /// Digest of the last corpus + metadata pushed to this hub; when unchanged, idle ticks do
-    /// 0 HTTP calls and 0 writes to `push-state.json`.
+    pub(super) hub_session_pushed_ids: HashMap<String, Vec<String>>,
+    /// Digest of the last corpus + metadata pushed to this target; when unchanged, idle ticks do
+    /// 0 network calls and 0 writes to `push-state.json`.
     #[serde(default)]
-    last_hub_corpus_digest: Option<String>,
+    pub(super) last_hub_corpus_digest: Option<String>,
 }
 
-struct PushLock {
+pub(super) struct PushLock {
     _file: File,
 }
 
 impl PushLock {
-    fn acquire(paths: &Paths) -> Result<Self> {
+    pub(super) fn acquire(paths: &Paths) -> Result<Self> {
         let sync_dir = paths.root.join("sync");
         fs::create_dir_all(&sync_dir)?;
         let lock_path = sync_dir.join("push.lock");
@@ -131,7 +131,7 @@ impl PushLock {
     }
 }
 
-fn load_push_state(paths: &Paths) -> PushState {
+pub(super) fn load_push_state(paths: &Paths) -> PushState {
     let path = paths.root.join("sync").join("push-state.json");
     fs::read(path)
         .ok()
@@ -139,7 +139,7 @@ fn load_push_state(paths: &Paths) -> PushState {
         .unwrap_or_default()
 }
 
-fn save_push_state(paths: &Paths, state: &PushState) {
+pub(super) fn save_push_state(paths: &Paths, state: &PushState) {
     let sync_dir = paths.root.join("sync");
     if fs::create_dir_all(&sync_dir).is_err() {
         return;
@@ -154,28 +154,28 @@ fn save_push_state(paths: &Paths, state: &PushState) {
 }
 
 /// Prepared local transcript/database file ready for upload (cached, delta-chunked, or full).
-struct CollectedFile {
-    session_key: (String, String),
-    origin_path: String,
-    rel_hint: Option<String>,
-    raw_size: u64,
-    stat_size: u64,
-    mtime_ms: i64,
-    compressed_origin: bool,
+pub(super) struct CollectedFile {
+    pub(super) session_key: (String, String),
+    pub(super) origin_path: String,
+    pub(super) rel_hint: Option<String>,
+    pub(super) raw_size: u64,
+    pub(super) stat_size: u64,
+    pub(super) mtime_ms: i64,
+    pub(super) compressed_origin: bool,
     /// Whole-file SHA-256 (when `chunks` is empty) or chunk-chain digest (when chunked).
-    sha256: String,
+    pub(super) sha256: String,
     /// Existing immutable chunks already committed for this file (for append-only transcripts).
-    existing_chunks: Vec<ArchivedChunk>,
+    pub(super) existing_chunks: Vec<ArchivedChunk>,
     /// Optional newly appended byte chunk `(chunk_sha256, raw_delta_bytes)` to upload.
-    new_delta: Option<(String, Vec<u8>)>,
+    pub(super) new_delta: Option<(String, Vec<u8>)>,
     /// Optional full raw payload already in memory (used for newly read / snapshotted files).
-    full_raw: Option<Vec<u8>>,
+    pub(super) full_raw: Option<Vec<u8>>,
     /// New tail hash at `raw_size` for append-only files so the next push can verify in O(1).
-    new_tail_sha256: Option<String>,
-    cached_compressed_size: Option<u64>,
-    pinned_streaming: bool,
-    snapshotted_sqlite: bool,
-    is_append_only: bool,
+    pub(super) new_tail_sha256: Option<String>,
+    pub(super) cached_compressed_size: Option<u64>,
+    pub(super) pinned_streaming: bool,
+    pub(super) snapshotted_sqlite: bool,
+    pub(super) is_append_only: bool,
 }
 
 /// Push local sessions + incremental parsed records to a running `memex sync serve` hub.
@@ -641,7 +641,7 @@ fn is_append_only_transcript(path: &Path) -> bool {
         })
 }
 
-fn chunk_chain_digest(chunks: &[ArchivedChunk]) -> String {
+pub(super) fn chunk_chain_digest(chunks: &[ArchivedChunk]) -> String {
     if chunks.len() == 1 {
         return chunks[0].sha256.clone();
     }
@@ -655,7 +655,7 @@ fn chunk_chain_digest(chunks: &[ArchivedChunk]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn tail_sha256_from_slice(bytes: &[u8]) -> String {
+pub(super) fn tail_sha256_from_slice(bytes: &[u8]) -> String {
     let start = bytes.len().saturating_sub(TAIL_VERIFY_BYTES);
     super::sha256_hex(&bytes[start..])
 }
@@ -715,7 +715,7 @@ fn sqlite_stat_stamp(db_path: &Path, main_meta: &fs::Metadata) -> (u64, i64) {
 /// Compute a deterministic digest of the exact payload that `push_to_hub` would send.
 /// If this equals `target_state.last_hub_corpus_digest`, an idle tick does 0 HTTP calls
 /// and 0 writes to `push-state.json`.
-fn compute_corpus_digest(
+pub(super) fn compute_corpus_digest(
     identity: &MachineIdentity,
     options: &PushOptions,
     token_fingerprint: &str,
@@ -770,7 +770,7 @@ fn compute_corpus_digest(
 }
 
 /// Collect local sessions and hash/delta/snapshot changed files (skipping replicated `hub://` rows).
-fn collect_local_corpus(
+pub(super) fn collect_local_corpus(
     paths: &Paths,
     config: &UserConfig,
     target_state: &TargetPushState,
@@ -1099,7 +1099,7 @@ fn collect_local_corpus(
     Ok((sessions_by_key, collected))
 }
 
-fn read_or_snapshot_source(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read_or_snapshot_source(path: &Path) -> Result<Vec<u8>> {
     if is_sqlite_file(path) {
         snapshot_sqlite_bytes(path)
     } else {

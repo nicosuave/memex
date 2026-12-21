@@ -1127,3 +1127,345 @@ fn excludes_are_honored_and_status_and_orphan_sweep_work() {
     assert_eq!(sweep["objects_deleted"].as_u64(), Some(1));
     assert!(!orphan_blob.exists());
 }
+
+#[test]
+fn cas_concurrent_burst_sandboxes_range_search_tiered_compaction_and_grace_gc() {
+    let bucket_dir = tempfile::tempdir().unwrap();
+    let cas_url = format!("file://{}", bucket_dir.path().display());
+
+    // 1. 8 ephemeral sandboxes race concurrent `If-Match` CAS commits into ONE unified index!
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let cas_url = cas_url.clone();
+            handles.push(scope.spawn(move || {
+                let sb_home = tempfile::tempdir().unwrap();
+                let sb_root = sb_home.path().join("memex");
+                let sb_claude = sb_home.path().join("claude");
+                let sb_codex = sb_home.path().join("codex");
+                let sid = format!("{idx:08x}-aaaa-bbbb-cccc-dddddddddddd");
+                write_claude_session(
+                    &sb_claude,
+                    "-workspace-cas",
+                    &sid,
+                    "/workspace/cas",
+                    &format!("CAS sandbox {idx} checking quartz_cas_token_{idx}"),
+                    &format!("Confirmed quartz_cas_token_{idx} done."),
+                );
+                let out: Value = serde_json::from_str(&run_ok(
+                    memex_cmd(sb_home.path(), &sb_claude, &sb_codex)
+                        .env("MEMEX_SYNC_URL", &cas_url)
+                        .env("MEMEX_SYNC_GROUP", "sandboxes")
+                        .env("MEMEX_SYNC_LABEL", format!("cas-sb-{idx}"))
+                        .env("MEMEX_SYNC_EPHEMERAL", "1")
+                        .args([
+                            "sync",
+                            "push",
+                            "--root",
+                            sb_root.to_str().unwrap(),
+                            "--json",
+                        ]),
+                ))
+                .unwrap();
+                assert_eq!(out["sessions_total"].as_u64(), Some(1));
+                assert_eq!(out["records_indexed"].as_u64(), Some(2));
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("CAS sandbox push panicked");
+        }
+    });
+
+    // 2. Persistent workstation pushes, appends incrementally -> delta chunk + 1 new record.
+    let mac_home = tempfile::tempdir().unwrap();
+    let mac_root = mac_home.path().join("memex");
+    let mac_claude = mac_home.path().join("claude");
+    let mac_codex = mac_home.path().join("codex");
+    let mac_sid = "77777777-1111-2222-3333-444444444444";
+    let mac_file = write_claude_session(
+        &mac_claude,
+        "-Users-dev-cas",
+        mac_sid,
+        "/Users/dev/cas",
+        "Initial cas_workstation_alpha",
+        "Confirmed cas_workstation_alpha.",
+    );
+
+    let p1: Value = serde_json::from_str(&run_ok(
+        memex_cmd(mac_home.path(), &mac_claude, &mac_codex)
+            .env("MEMEX_SYNC_URL", &cas_url)
+            .env("MEMEX_SYNC_LABEL", "mac-cas")
+            .env("MEMEX_SYNC_GROUP", "workstations")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                mac_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(p1["records_indexed"].as_u64(), Some(2));
+
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&mac_file).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("{mac_sid}-u2"),
+                "sessionId": mac_sid,
+                "cwd": "/Users/dev/cas",
+                "timestamp": "2026-04-12T10:05:00Z",
+                "message": { "role": "user", "content": "Appended cas_workstation_beta" }
+            })
+        )
+        .unwrap();
+    }
+    let appended_bytes = fs::read(&mac_file).unwrap();
+    let p2: Value = serde_json::from_str(&run_ok(
+        memex_cmd(mac_home.path(), &mac_claude, &mac_codex)
+            .env("MEMEX_SYNC_URL", &cas_url)
+            .env("MEMEX_SYNC_LABEL", "mac-cas")
+            .env("MEMEX_SYNC_GROUP", "workstations")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                mac_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(p2["delta_chunks_uploaded"].as_u64(), Some(1));
+    assert_eq!(p2["incremental_sessions"].as_u64(), Some(1));
+    assert_eq!(p2["records_indexed"].as_u64(), Some(1));
+
+    // Chunked restore from CAS bucket is byte-for-byte identical.
+    let reader_home = tempfile::tempdir().unwrap();
+    let reader_root = reader_home.path().join("memex");
+    let reader_claude = reader_home.path().join("claude");
+    let reader_codex = reader_home.path().join("codex");
+    let restore_dir = tempfile::tempdir().unwrap();
+    let restored: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &cas_url)
+            .args([
+                "sync",
+                "restore",
+                mac_sid,
+                "--to",
+                restore_dir.path().to_str().unwrap(),
+                "--root",
+                reader_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(
+        fs::read(restored["paths"][0].as_str().unwrap()).unwrap(),
+        appended_bytes
+    );
+
+    // 3. Zero-server Range-read search across ONE unified index finds all sandboxes + workstation!
+    let sb_hit: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &cas_url)
+            .args([
+                "search",
+                "quartz_cas_token_6",
+                "--remote",
+                "--format",
+                "json",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(sb_hit.as_array().unwrap().len(), 2);
+    assert_eq!(sb_hit[0]["machine_label"], "cas-sb-6");
+
+    // 4. Prune 1 ephemeral sandbox -> tombstone hides it immediately from Range-read search!
+    let pruned: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &cas_url)
+            .args([
+                "sync",
+                "prune",
+                "--machine",
+                "cas-sb-2",
+                "--yes",
+                "--root",
+                reader_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(pruned["machines_deleted"].as_array().unwrap().len(), 1);
+
+    let after_prune_hit: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &cas_url)
+            .args([
+                "search",
+                "quartz_cas_token_2",
+                "--remote",
+                "--format",
+                "json",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    assert!(
+        after_prune_hit.as_array().unwrap().is_empty(),
+        "pruned sandbox must be hidden immediately by CAS tombstone"
+    );
+
+    // 5. Compact with 15-min grace window: merges segments -> 1, physically drops tombstoned docs,
+    // and keeps retired segments alive for active readers during the grace window!
+    let c1: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &cas_url)
+            .args([
+                "sync",
+                "compact",
+                "--force",
+                "--gc-grace-secs",
+                "900",
+                "--root",
+                reader_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert!(c1["segments_before"].as_u64().unwrap() >= 2);
+    assert_eq!(c1["segments_after"].as_u64(), Some(1));
+    assert_eq!(c1["docs_dropped_by_tombstones"].as_u64(), Some(2));
+    assert_eq!(c1["retired_segments_deleted"].as_u64(), Some(0));
+
+    // 6. Grace-window GC (0s grace): physically deletes the retired segments from the bucket!
+    let c2: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &cas_url)
+            .args([
+                "sync",
+                "compact",
+                "--gc-grace-secs",
+                "0",
+                "--root",
+                reader_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert!(c2["retired_segments_deleted"].as_u64().unwrap() >= 2);
+    assert!(c2["retired_objects_deleted"].as_u64().unwrap() >= 4);
+
+    // Search AFTER compaction + GC still finds live sessions and excludes pruned sandbox!
+    let live_after_gc: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &cas_url)
+            .args([
+                "search",
+                "cas_workstation_beta",
+                "--remote",
+                "--format",
+                "json",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(live_after_gc.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn cas_range_read_fetches_pages_beyond_hotcache_and_caches_immutable_hotcaches() {
+    let bucket_dir = tempfile::tempdir().unwrap();
+    let cas_url = format!("file://{}", bucket_dir.path().display());
+
+    let writer_home = tempfile::tempdir().unwrap();
+    let writer_root = writer_home.path().join("memex");
+    let writer_claude = writer_home.path().join("claude");
+    let writer_codex = writer_home.path().join("codex");
+
+    // Generate enough diverse text so Tantivy's .store file exceeds HOTCACHE_WHOLE_FILE_MAX (256 KiB).
+    let dir = writer_claude.join("projects").join("-Users-dev-bigcas");
+    fs::create_dir_all(&dir).unwrap();
+    let sid = "cccccccc-1111-2222-3333-444444444444";
+    let path = dir.join(format!("{sid}.jsonl"));
+    let mut body = String::new();
+    for i in 0..260 {
+        let padding: String = (0..180)
+            .map(|w| format!("tok_{i}_{w}_{:x}", (i * 7919 + w * 104729) % 99991))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let marker = if i == 137 {
+            " rare_cas_needle_zephyr "
+        } else {
+            " "
+        };
+        body.push_str(
+            &serde_json::json!({
+                "type": "user",
+                "uuid": format!("{sid}-u-{i}"),
+                "sessionId": sid,
+                "cwd": "/Users/dev/bigcas",
+                "timestamp": format!("2026-04-12T10:{:02}:{:02}Z", i / 60, i % 60),
+                "message": { "role": "user", "content": format!("Turn {i}{marker}{padding}") }
+            })
+            .to_string(),
+        );
+        body.push('\n');
+    }
+    fs::write(&path, body).unwrap();
+
+    run_ok(
+        memex_cmd(writer_home.path(), &writer_claude, &writer_codex)
+            .env("MEMEX_SYNC_URL", &cas_url)
+            .env("MEMEX_SYNC_LABEL", "big-writer")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                writer_root.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+
+    let reader_home = tempfile::tempdir().unwrap();
+    let reader_paths = memex::config::Paths::new(Some(reader_home.path().join("memex"))).unwrap();
+    let store = memex::sync::store::RemoteStore::open(&cas_url).unwrap();
+    let req = memex::sync::hub::HubSearchRequest {
+        query: "rare_cas_needle_zephyr".to_string(),
+        machines: Vec::new(),
+        group: None,
+        project: None,
+        roles: Vec::new(),
+        tool: None,
+        session_id: None,
+        source: None,
+        since: None,
+        until: None,
+        limit: 10,
+    };
+
+    let (rep1, stats1) = memex::sync::cas::search_cas(&reader_paths, &store, &req).unwrap();
+    assert_eq!(rep1.hits.len(), 1);
+    assert!(
+        stats1.range_requests > 0,
+        "expected HTTP Range reads beyond hotcache for >256 KiB segment; stats={stats1:?}"
+    );
+    assert_eq!(stats1.hotcaches_fetched, 1);
+
+    // Second query reuses the immutable on-disk segment hotcache (0 hotcache fetches!).
+    let (rep2, stats2) = memex::sync::cas::search_cas(&reader_paths, &store, &req).unwrap();
+    assert_eq!(rep2.hits.len(), 1);
+    assert_eq!(
+        stats2.hotcaches_fetched, 0,
+        "immutable segment hotcache must be reused from local disk cache"
+    );
+}

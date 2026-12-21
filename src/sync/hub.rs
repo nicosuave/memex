@@ -874,19 +874,6 @@ impl Hub {
                 }
                 writer.commit().map_err(|e| ApiError::internal(e.into()))?;
                 index.publish_generation().map_err(ApiError::internal)?;
-                // Tiered compaction: only fold small peer segments once > 8 accumulate, leaving
-                // the 3 largest segments untouched so SSD write amplification stays minimal.
-                if let Ok(live) = SearchIndex::open_existing(&self.inner.index_dir)
-                    && live.needs_compaction().unwrap_or(false)
-                    && let Ok(compact) =
-                        SearchIndex::open_or_create_for_continuous_ingest(&self.inner.index_dir)
-                    && compact
-                        .compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)
-                        .unwrap_or(0)
-                        > 0
-                {
-                    let _ = compact.publish_generation();
-                }
                 analytics.flush().map_err(ApiError::internal)?;
                 let store = AnalyticsStore::open(analytics_path(&self.inner.hub_paths.state))
                     .map_err(ApiError::internal)?;
@@ -914,6 +901,45 @@ impl Hub {
         } else {
             Ok(())
         };
+
+        // Reply to all waiting push clients BEFORE running blob reclamation or tiered segment
+        // compaction so sandbox HTTP pushes never block on background maintenance!
+        let mut needs_post_commit_maintenance = false;
+        for (p_idx, item) in prepared.into_iter().enumerate() {
+            if let Err(err) = &index_res {
+                let _ = item.reply.send(Err(ApiError {
+                    status: err.status,
+                    message: err.message.clone(),
+                }));
+                continue;
+            }
+            if indexed_counts[p_idx] > 0 {
+                needs_post_commit_maintenance = true;
+            }
+            if let Some(mirror) = &self.inner.mirror {
+                let mirror_manifest = super::manifest::MachineManifest {
+                    format: super::manifest::MANIFEST_FORMAT,
+                    encoding: super::manifest::ENCODING_ZSTD.to_string(),
+                    machine_id: item.machine_id.clone(),
+                    label: item.label.clone(),
+                    group: item.group.clone(),
+                    ephemeral: item.ephemeral,
+                    updated_ms: now,
+                    sessions: item.sessions.clone(),
+                };
+                if let Ok(json) = serde_json::to_vec(&mirror_manifest) {
+                    let _ = mirror.put(&super::manifest::manifest_key(&item.machine_id), json);
+                }
+            }
+            let sessions_indexed = usize::from(indexed_counts[p_idx] > 0);
+            let _ = item.reply.send(Ok(HubPushResponse {
+                machine_id: item.machine_id,
+                sessions_total: item.sessions.len(),
+                sessions_indexed,
+                records_indexed: indexed_counts[p_idx],
+                sessions_unchanged: item.unchanged,
+            }));
+        }
 
         // Reclaim any superseded blobs/chunks that no remaining session references.
         if !superseded_shas.is_empty() {
@@ -946,37 +972,19 @@ impl Hub {
             }
         }
 
-        for (p_idx, item) in prepared.into_iter().enumerate() {
-            if let Err(err) = &index_res {
-                let _ = item.reply.send(Err(ApiError {
-                    status: err.status,
-                    message: err.message.clone(),
-                }));
-                continue;
-            }
-            if let Some(mirror) = &self.inner.mirror {
-                let mirror_manifest = super::manifest::MachineManifest {
-                    format: super::manifest::MANIFEST_FORMAT,
-                    encoding: super::manifest::ENCODING_ZSTD.to_string(),
-                    machine_id: item.machine_id.clone(),
-                    label: item.label.clone(),
-                    group: item.group.clone(),
-                    ephemeral: item.ephemeral,
-                    updated_ms: now,
-                    sessions: item.sessions.clone(),
-                };
-                if let Ok(json) = serde_json::to_vec(&mirror_manifest) {
-                    let _ = mirror.put(&super::manifest::manifest_key(&item.machine_id), json);
-                }
-            }
-            let sessions_indexed = usize::from(indexed_counts[p_idx] > 0);
-            let _ = item.reply.send(Ok(HubPushResponse {
-                machine_id: item.machine_id,
-                sessions_total: item.sessions.len(),
-                sessions_indexed,
-                records_indexed: indexed_counts[p_idx],
-                sessions_unchanged: item.unchanged,
-            }));
+        // Non-blocking tiered compaction: runs AFTER HTTP replies are sent, folding only
+        // small factor-of-2 size peers once > 8 accumulate and never touching the 3 largest.
+        if needs_post_commit_maintenance
+            && let Ok(live) = SearchIndex::open_existing(&self.inner.index_dir)
+            && live.needs_compaction().unwrap_or(false)
+            && let Ok(compact) =
+                SearchIndex::open_or_create_for_continuous_ingest(&self.inner.index_dir)
+            && compact
+                .compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)
+                .unwrap_or(0)
+                > 0
+        {
+            let _ = compact.publish_generation();
         }
     }
 
@@ -1953,7 +1961,7 @@ pub(crate) fn encode_hub_path(machine_id: &str, origin_path: &str) -> String {
     format!("{HUB_PATH_PREFIX}{machine_id}/{origin_path}")
 }
 
-fn decode_hub_path(encoded: &str) -> (String, String) {
+pub(crate) fn decode_hub_path(encoded: &str) -> (String, String) {
     if let Some(rest) = encoded.strip_prefix(HUB_PATH_PREFIX)
         && let Some((machine_id, origin_path)) = rest.split_once('/')
     {

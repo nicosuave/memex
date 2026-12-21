@@ -68,9 +68,12 @@ pub struct PullOptions {
     pub dry_run: bool,
 }
 
-fn fetch_raw_from_hub(client: &HubClient, file: &ArchivedFile) -> Result<Vec<u8>> {
+fn fetch_raw_with(
+    fetch_blob: &dyn Fn(&str) -> Result<Vec<u8>>,
+    file: &ArchivedFile,
+) -> Result<Vec<u8>> {
     if file.chunks.is_empty() {
-        let compressed = client.get_blob(&file.sha256)?;
+        let compressed = fetch_blob(&file.sha256)?;
         let raw = zstd::decode_all(compressed.as_slice())
             .with_context(|| format!("decompress {}", file.blob_key))?;
         if raw.len() as u64 != file.raw_size {
@@ -94,7 +97,7 @@ fn fetch_raw_from_hub(client: &HubClient, file: &ArchivedFile) -> Result<Vec<u8>
 
     let mut combined = Vec::with_capacity(file.raw_size as usize);
     for chunk in &file.chunks {
-        let compressed = client.get_blob(&chunk.sha256)?;
+        let compressed = fetch_blob(&chunk.sha256)?;
         let part = zstd::decode_all(compressed.as_slice())
             .with_context(|| format!("decompress chunk {}", chunk.blob_key))?;
         if part.len() as u64 != chunk.raw_size {
@@ -136,14 +139,14 @@ pub fn restore_sessions_from_hub(
         .into_iter()
         .map(|m| (m.machine_id, m.session))
         .collect();
-    restore_items(paths, options, items, client)
+    restore_items_with(paths, options, items, &|sha| client.get_blob(sha))
 }
 
-fn restore_items(
+pub(super) fn restore_items_with(
     paths: &Paths,
     options: &RestoreOptions<'_>,
     items: Vec<(String, ArchivedSession)>,
-    client: &HubClient,
+    fetch_blob: &dyn Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<RestoreReport> {
     if options.session_id.is_none() && !options.all {
         bail!("specify either <session> or --all");
@@ -168,7 +171,7 @@ fn restore_items(
 
     for (machine_id, session) in items {
         for file in &session.files {
-            let raw = fetch_raw_from_hub(client, file)?;
+            let raw = fetch_raw_with(fetch_blob, file)?;
             let target = safe_restore_path(options.dest, &machine_id, &file.origin_path)?;
             if target.exists() {
                 bail!("refusing to overwrite existing file {}", target.display());
@@ -216,14 +219,14 @@ pub fn pull_session_from_hub(
         .map(|m| (m.machine_id, m.machine_label, m.session))
         .collect();
 
-    pull_matched(config, options, matches, client)
+    pull_matched_with(config, options, matches, &|sha| client.get_blob(sha))
 }
 
-fn pull_matched(
+pub(super) fn pull_matched_with(
     config: &UserConfig,
     options: &PullOptions,
     matches: Vec<(String, String, ArchivedSession)>,
-    client: &HubClient,
+    fetch_blob: &dyn Fn(&str) -> Result<Vec<u8>>,
 ) -> Result<PullReport> {
     if matches.is_empty() {
         bail!("session {:?} not found in remote store", options.session_id);
@@ -254,7 +257,7 @@ fn pull_matched(
     let mut forked_session_id: Option<String> = None;
 
     for file in &session.files {
-        let raw = fetch_raw_from_hub(client, file)?;
+        let raw = fetch_raw_with(fetch_blob, file)?;
         let mut target = resolve_harness_destination(config, session, file)?;
 
         let action = if target.exists() {

@@ -8,6 +8,9 @@
 //! - When `[sync] pull_replica = true` (for persistent offline workstations), the same worker
 //!   also pulls new `GET /v1/records?since=<seq>` entries into the local index.
 
+use super::cas::{
+    DEFAULT_GC_GRACE_MS, compact_cas, load_cas_manifest, needs_cas_compaction, push_to_cas,
+};
 use super::client::{HubClient, is_hub_url};
 use super::hub::{Hub, RunningHub, spawn_background};
 use super::push::{PushOptions, push_to_hub};
@@ -66,8 +69,7 @@ impl SyncDaemonHandle {
 
         let sync_url = (config.sync.auto_push() || config.sync.pull_replica())
             .then(|| config.sync.resolved_url())
-            .flatten()
-            .filter(|url| is_hub_url(url));
+            .flatten();
 
         if running_hub.is_none() && sync_url.is_none() {
             return Ok(None);
@@ -123,24 +125,44 @@ fn run_sync_worker(paths: &Paths, url: &str, interval: Duration, shutdown: &Atom
 
 fn run_one_cycle(paths: &Paths, url: &str) -> Result<()> {
     let config = UserConfig::load(paths)?;
-    let client = HubClient::new(url, config.sync.resolved_token())?;
     let label = config.sync.resolved_label();
     let ephemeral = config.sync.is_ephemeral();
 
-    if config.sync.auto_push() {
-        let options = PushOptions {
-            label: label.clone(),
-            group: config.sync.resolved_group(),
-            ephemeral,
-            raw_only: false,
-            dry_run: false,
-            settle_secs: 60,
-        };
-        let _ = push_to_hub(paths, &config, &client, &options)?;
-    }
-
-    if config.sync.pull_replica() {
-        let _ = pull_replica(paths, &client, ephemeral, label.as_deref())?;
+    if is_hub_url(url) {
+        let client = HubClient::new(url, config.sync.resolved_token())?;
+        if config.sync.auto_push() {
+            let options = PushOptions {
+                label: label.clone(),
+                group: config.sync.resolved_group(),
+                ephemeral,
+                raw_only: false,
+                dry_run: false,
+                settle_secs: 60,
+            };
+            let _ = push_to_hub(paths, &config, &client, &options)?;
+        }
+        if config.sync.pull_replica() {
+            let _ = pull_replica(paths, &client, ephemeral, label.as_deref())?;
+        }
+    } else {
+        let store = RemoteStore::open(url)?;
+        if config.sync.auto_push() {
+            let options = PushOptions {
+                label,
+                group: config.sync.resolved_group(),
+                ephemeral,
+                raw_only: false,
+                dry_run: false,
+                settle_secs: 60,
+            };
+            let _ = push_to_cas(paths, &config, &store, &options, true)?;
+        }
+        if !ephemeral
+            && let Some((manifest, _)) = load_cas_manifest(&store)?
+            && needs_cas_compaction(&manifest)
+        {
+            let _ = compact_cas(&store, false, DEFAULT_GC_GRACE_MS);
+        }
     }
 
     Ok(())

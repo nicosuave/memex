@@ -16,6 +16,7 @@
 //!   2. **Persistent offline workstations (`pull_replica = true`):** pull incremental entries from
 //!      `GET /v1/records?since=<seq>` into the local index for instant 0ms offline search.
 
+pub mod cas;
 pub mod client;
 pub mod daemon;
 pub mod hub;

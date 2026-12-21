@@ -5,13 +5,16 @@
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::local::LocalFileSystem;
 #[cfg(test)]
 use object_store::memory::InMemory;
 use object_store::path::Path as StorePath;
 use object_store::prefix::PrefixStore;
-use object_store::{ClientOptions, GetOptions, GetRange, ObjectStore, ObjectStoreExt, RetryConfig};
+use object_store::{
+    ClientOptions, GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions,
+    PutPayload, RetryConfig, UpdateVersion,
+};
 use once_cell::sync::Lazy;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -115,10 +118,26 @@ pub struct Listing {
     pub prefixes: Vec<String>,
 }
 
+/// Object payload together with its S3/R2 ETag/version for optimistic CAS updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionedObject {
+    pub bytes: Bytes,
+    pub e_tag: Option<String>,
+    pub version: Option<String>,
+}
+
+/// Outcome of a conditional compare-and-swap PUT (`If-Match` / `If-None-Match`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CasResult {
+    Committed,
+    PreconditionFailed,
+}
+
 /// Thin synchronous/async facade over `object_store::ObjectStore`.
 #[derive(Clone)]
 pub struct RemoteStore {
     inner: Arc<dyn ObjectStore>,
+    local_root: Option<PathBuf>,
     label: String,
 }
 
@@ -146,6 +165,7 @@ impl RemoteStore {
                     .with_context(|| format!("open local sync directory {}", root.display()))?;
                 Ok(Self {
                     inner: Arc::new(fs),
+                    local_root: Some(root.clone()),
                     label: url.display_url(),
                 })
             }
@@ -167,6 +187,7 @@ impl RemoteStore {
                     .with_bucket_name(bucket)
                     .with_client_options(client_options)
                     .with_retry(retry)
+                    .with_conditional_put(S3ConditionalPut::ETagMatch)
                     .build()
                     .with_context(|| format!("configure S3 client for bucket {bucket}"))?;
                 let store_prefix = StorePath::from(prefix.as_str());
@@ -177,6 +198,7 @@ impl RemoteStore {
                 };
                 Ok(Self {
                     inner,
+                    local_root: None,
                     label: url.display_url(),
                 })
             }
@@ -188,6 +210,7 @@ impl RemoteStore {
     pub fn in_memory() -> Self {
         Self {
             inner: Arc::new(InMemory::new()),
+            local_root: None,
             label: "memory://test".to_string(),
         }
     }
@@ -222,6 +245,83 @@ impl RemoteStore {
                 }
                 Err(object_store::Error::NotFound { .. }) => Ok(None),
                 Err(error) => Err(error).with_context(|| format!("get {key}")),
+            }
+        })
+    }
+
+    /// Fetch an object together with its ETag/version for conditional CAS updates.
+    pub fn get_with_version(&self, key: &str) -> Result<Option<VersionedObject>> {
+        if let Some(root) = &self.local_root {
+            let file_path = local_cas_path(root, key)?;
+            return match std::fs::read(&file_path) {
+                Ok(raw) => {
+                    let etag = super::sha256_hex(&raw);
+                    Ok(Some(VersionedObject {
+                        bytes: Bytes::from(raw),
+                        e_tag: Some(etag),
+                        version: None,
+                    }))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err).with_context(|| format!("read {key}")),
+            };
+        }
+        let path = store_path(key)?;
+        let store = Arc::clone(&self.inner);
+        block_on(async move {
+            match store.get(&path).await {
+                Ok(result) => {
+                    let e_tag = result.meta.e_tag.clone();
+                    let version = result.meta.version.clone();
+                    let bytes = result
+                        .bytes()
+                        .await
+                        .with_context(|| format!("read body of {key}"))?;
+                    Ok(Some(VersionedObject {
+                        bytes,
+                        e_tag,
+                        version,
+                    }))
+                }
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(error) => Err(error).with_context(|| format!("get_with_version {key}")),
+            }
+        })
+    }
+
+    /// Conditional compare-and-swap PUT:
+    /// - `expected == None`: succeeds only if the object does not exist (`If-None-Match: *`).
+    /// - `expected == Some(v)`: succeeds only if the object's ETag/version still matches (`If-Match`).
+    pub fn put_cas(
+        &self,
+        key: &str,
+        bytes: impl Into<Bytes>,
+        expected: Option<&VersionedObject>,
+    ) -> Result<CasResult> {
+        let bytes = bytes.into();
+        if let Some(root) = &self.local_root {
+            return local_put_cas(root, key, &bytes, expected);
+        }
+        let path = store_path(key)?;
+        let mode = match expected {
+            None => PutMode::Create,
+            Some(v) => PutMode::Update(UpdateVersion {
+                e_tag: v.e_tag.clone(),
+                version: v.version.clone(),
+            }),
+        };
+        let store = Arc::clone(&self.inner);
+        block_on(async move {
+            match store
+                .put_opts(&path, PutPayload::from(bytes), PutOptions::from(mode))
+                .await
+            {
+                Ok(_) => Ok(CasResult::Committed),
+                Err(
+                    object_store::Error::AlreadyExists { .. }
+                    | object_store::Error::Precondition { .. },
+                ) => Ok(CasResult::PreconditionFailed),
+                Err(error) => Err(error).with_context(|| format!("put_cas {key}")),
             }
         })
     }
@@ -584,6 +684,61 @@ fn store_path(key: &str) -> Result<StorePath> {
     StorePath::parse(key).with_context(|| format!("invalid object key {key:?}"))
 }
 
+fn local_cas_path(root: &Path, key: &str) -> Result<PathBuf> {
+    let parsed = store_path(key)?;
+    let mut path = root.to_path_buf();
+    for part in parsed.parts() {
+        path.push(part.as_ref());
+    }
+    Ok(path)
+}
+
+fn local_put_cas(
+    root: &Path,
+    key: &str,
+    bytes: &[u8],
+    expected: Option<&VersionedObject>,
+) -> Result<CasResult> {
+    use std::io::Write;
+    let target = local_cas_path(root, key)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow!("missing parent directory for {key}"))?;
+    std::fs::create_dir_all(parent)?;
+    let lock_path = parent.join(".cas.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open CAS lock {}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("lock {}", lock_path.display()))?;
+
+    let current_etag = match std::fs::read(&target) {
+        Ok(raw) => Some(super::sha256_hex(&raw)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err).with_context(|| format!("read {key} during CAS")),
+    };
+
+    match (expected, current_etag.as_deref()) {
+        (None, Some(_)) => return Ok(CasResult::PreconditionFailed),
+        (Some(exp), cur) if exp.e_tag.as_deref() != cur => {
+            return Ok(CasResult::PreconditionFailed);
+        }
+        _ => {}
+    }
+
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&target)
+        .map_err(|e| anyhow!("persist CAS target {}: {}", target.display(), e.error))?;
+    Ok(CasResult::Committed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,5 +795,53 @@ mod tests {
         assert_eq!(level.prefixes, vec!["machines/m1".to_string()]);
         assert_eq!(store.delete_prefix("machines/m1").unwrap(), 1);
         assert_eq!(store.head_size("machines/m1/manifest.json").unwrap(), None);
+    }
+
+    #[test]
+    fn cas_enforces_create_and_etag_match_on_local_and_memory_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = [
+            RemoteStore::open_parsed(&RemoteUrl::File(dir.path().to_path_buf())).unwrap(),
+            RemoteStore::in_memory(),
+        ];
+        for store in stores {
+            assert_eq!(
+                store
+                    .put_cas("index/CURRENT.json", b"v1".as_slice(), None)
+                    .unwrap(),
+                CasResult::Committed
+            );
+            // Second create fails because key now exists.
+            assert_eq!(
+                store
+                    .put_cas("index/CURRENT.json", b"v1b".as_slice(), None)
+                    .unwrap(),
+                CasResult::PreconditionFailed
+            );
+            let v1 = store
+                .get_with_version("index/CURRENT.json")
+                .unwrap()
+                .unwrap();
+            assert_eq!(v1.bytes.as_ref(), b"v1");
+            // Update with matching ETag succeeds.
+            assert_eq!(
+                store
+                    .put_cas("index/CURRENT.json", b"v2".as_slice(), Some(&v1))
+                    .unwrap(),
+                CasResult::Committed
+            );
+            // Stale ETag fails with PreconditionFailed.
+            assert_eq!(
+                store
+                    .put_cas("index/CURRENT.json", b"v3".as_slice(), Some(&v1))
+                    .unwrap(),
+                CasResult::PreconditionFailed
+            );
+            let v2 = store
+                .get_with_version("index/CURRENT.json")
+                .unwrap()
+                .unwrap();
+            assert_eq!(v2.bytes.as_ref(), b"v2");
+        }
     }
 }

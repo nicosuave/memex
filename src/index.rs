@@ -111,6 +111,15 @@ pub const COMPACTION_RETAINED_SEGMENTS: usize = 3;
 /// compaction. Among the remaining segments, only similarly sized peers merge.
 const COMPACTION_SMALL_SEGMENT_SHARE: f64 = 0.05;
 
+/// Metadata and filenames produced by [`SearchIndex::build_single_segment_in_dir`].
+#[derive(Debug, Clone)]
+pub struct BuiltSegment {
+    pub segment_meta: serde_json::Value,
+    pub segment_id: String,
+    pub max_doc: u32,
+    pub files: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GenerationGcReport {
     pub generations_removed: usize,
@@ -979,6 +988,112 @@ impl SearchIndex {
         &self.snapshot_version
     }
 
+    /// Open a read-only `SearchIndex` over any custom Tantivy `Directory` (such as the
+    /// S3/R2 range-read unified CAS index directory).
+    pub fn open_read_only_directory(
+        directory: Box<dyn Directory>,
+        snapshot_version: String,
+    ) -> Result<Self> {
+        let index = Index::open(directory)?;
+        if !schema_is_current(&index.schema()) {
+            bail!("remote index schema is incompatible with this memex version");
+        }
+        let fields = load_fields(index.schema())?;
+        check_term_dictionary_format(&index, &fields, Path::new(&snapshot_version))?;
+        Ok(SearchIndex {
+            index,
+            fields,
+            snapshot_version,
+            writable: false,
+            pending_generation: None,
+            _generation_lease: None,
+            defer_merges: false,
+            bulk_rebuild: false,
+            shared_reader: Arc::new(OnceLock::new()),
+        })
+    }
+
+    /// Current Memex Tantivy schema and stable SHA-256 fingerprint (used to synthesize
+    /// `meta.json` and build standalone segments for S3/R2 CAS sync).
+    pub fn current_schema_and_fingerprint() -> Result<(Schema, String)> {
+        let schema = build_schema()?;
+        let json = serde_json::to_vec(&schema)?;
+        let digest = sha2::Sha256::digest(&json);
+        Ok((schema, format!("{digest:x}")))
+    }
+
+    /// Create a plain non-generational Tantivy index in `dir` (used to build standalone
+    /// immutable segments for S3/R2 CAS uploads and compaction merges).
+    pub fn create_standalone(dir: &Path) -> Result<Self> {
+        create_index_in_dir(dir)
+    }
+
+    /// Return Tantivy's exact empty `meta.json` JSON object for Memex's current schema and
+    /// index settings (used by S3/R2 CAS readers to synthesize `meta.json` in memory).
+    pub fn empty_meta_template() -> Result<serde_json::Value> {
+        let dir = tantivy::directory::RamDirectory::create();
+        let index = Index::create(dir, build_schema()?, Default::default())?;
+        let raw = index.directory().atomic_read(Path::new("meta.json"))?;
+        Ok(serde_json::from_slice(&raw)?)
+    }
+
+    /// Write a batch of records into a single merged Tantivy segment inside `dir`, returning
+    /// the raw `SegmentMeta` JSON object and the list of segment files on disk.
+    pub fn build_single_segment_in_dir(
+        dir: &Path,
+        records: Vec<Record>,
+    ) -> Result<Option<BuiltSegment>> {
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let index = create_index_in_dir(dir)?;
+        let mut writer = index.index.writer_with_num_threads(1, 64_000_000)?;
+        writer.set_merge_policy(Box::new(tantivy::merge_policy::NoMergePolicy));
+        for record in records {
+            index.add_record_owned(&mut writer, record)?;
+        }
+        writer.commit()?;
+        let metas = index.index.searchable_segment_metas()?;
+        if metas.len() > 1 {
+            let ids: Vec<_> = metas.iter().map(tantivy::SegmentMeta::id).collect();
+            writer.merge(&ids).wait()?;
+            writer.wait_merging_threads()?;
+        } else {
+            drop(writer);
+        }
+
+        let raw_meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("meta.json"))?)?;
+        let segments = raw_meta["segments"]
+            .as_array()
+            .ok_or_else(|| anyhow!("missing segments array in standalone meta.json"))?;
+        let Some(segment_meta) = segments.first().cloned() else {
+            return Ok(None);
+        };
+        let segment_id = segment_meta["segment_id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("missing segment_id in standalone meta.json"))?
+            .replace('-', "");
+        let max_doc = segment_meta["max_doc"].as_u64().unwrap_or(0) as u32;
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && let Some(name) = entry.file_name().to_str()
+                && name.starts_with(&segment_id)
+            {
+                files.push(name.to_string());
+            }
+        }
+        files.sort();
+        Ok(Some(BuiltSegment {
+            segment_meta,
+            segment_id,
+            max_doc,
+            files,
+        }))
+    }
+
     /// Continuous refreshes append a segment per commit and leave folding to the detached
     /// compaction; this bounds what they can accumulate when compaction never publishes.
     pub(crate) fn check_continuous_segment_limit(&self) -> Result<()> {
@@ -1352,11 +1467,32 @@ impl SearchIndex {
         self.search_ranked(options, None)
     }
 
+    /// Same relevance ranking as [`Self::search`], also returning each hit's Tantivy segment ID
+    /// (32-char lowercase hex) so S3/R2 CAS readers can filter tombstoned older segments cleanly.
+    pub fn search_with_segment_ids(
+        &self,
+        options: &QueryOptions,
+    ) -> Result<Vec<(f32, String, Record)>> {
+        self.search_ranked_with_segments(options, None)
+    }
+
     pub(crate) fn search_ranked(
         &self,
         options: &QueryOptions,
         multi_query_origin: Option<crate::analytics::SessionKindFilter>,
     ) -> Result<Vec<(f32, Record)>> {
+        Ok(self
+            .search_ranked_with_segments(options, multi_query_origin)?
+            .into_iter()
+            .map(|(score, _seg_id, record)| (score, record))
+            .collect())
+    }
+
+    fn search_ranked_with_segments(
+        &self,
+        options: &QueryOptions,
+        multi_query_origin: Option<crate::analytics::SessionKindFilter>,
+    ) -> Result<Vec<(f32, String, Record)>> {
         crate::profiling::span!("lexical.search");
         if options.limit == 0 || options.session_scope.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Vec::new());
@@ -1407,8 +1543,12 @@ impl SearchIndex {
             return hits
                 .into_iter()
                 .map(|((score, _), addr)| {
+                    let seg_id = searcher
+                        .segment_reader(addr.segment_ord)
+                        .segment_id()
+                        .uuid_string();
                     let doc = searcher.doc::<TantivyDocument>(addr)?;
-                    Ok((score, record_from_doc(&self.fields, &doc)))
+                    Ok((score, seg_id, record_from_doc(&self.fields, &doc)))
                 })
                 .collect();
         }
@@ -1466,8 +1606,12 @@ impl SearchIndex {
         top_docs.truncate(options.limit);
         let mut results = Vec::with_capacity(top_docs.len());
         for (score, addr) in top_docs {
+            let seg_id = searcher
+                .segment_reader(addr.segment_ord)
+                .segment_id()
+                .uuid_string();
             let doc = searcher.doc::<TantivyDocument>(addr)?;
-            results.push((score.0, record_from_doc(&self.fields, &doc)));
+            results.push((score.0, seg_id, record_from_doc(&self.fields, &doc)));
         }
         Ok(results)
     }
