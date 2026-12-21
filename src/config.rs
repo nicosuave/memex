@@ -652,14 +652,17 @@ pub struct UserConfig {
     pub sync: SyncConfig,
 }
 
-/// `[sync]`: remote object-store sync (`s3://bucket/prefix` or `file:///path`) for durable
-/// raw session archives, cross-sandbox search, and session pull/restore.
+/// `[sync]`: remote sync via a running `memex sync serve` hub (`http://` / `https://`)
+/// or an object store (`s3://bucket/prefix` / `file:///path`).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SyncConfig {
-    /// Remote repository URL (`s3://bucket/prefix` or `file:///path`).
-    /// Overridden by `MEMEX_SYNC_URL`.
+    /// Remote hub or object-store URL (`http://...`, `https://...`, `s3://bucket/prefix`, or
+    /// `file:///path`). Overridden by `MEMEX_SYNC_URL`.
     #[serde(alias = "repo")]
     pub url: Option<String>,
+    /// Bearer token for authenticating with a `memex sync serve` hub.
+    /// Overridden by `MEMEX_SYNC_TOKEN`.
+    pub token: Option<SecretString>,
     /// Optional human-readable machine label. Overridden by `MEMEX_SYNC_LABEL`.
     pub label: Option<String>,
     /// Optional fleet group name (e.g. `"sandboxes"`, `"workstations"`).
@@ -668,12 +671,12 @@ pub struct SyncConfig {
     /// Mark this install as ephemeral (fresh UUID per push unless `MEMEX_SYNC_MACHINE_ID` is set).
     /// Overridden by `MEMEX_SYNC_EPHEMERAL`.
     pub ephemeral: Option<bool>,
-    /// Publish this machine's Tantivy search index during `memex sync push` (default true).
+    /// Publish this machine's Tantivy search index during S3/file `memex sync push` (default true).
     pub publish_index: Option<bool>,
-    /// Auto-download remote indexes up to this size in MiB; larger indexes open in range-read
-    /// mode (default 32 MiB).
+    /// Auto-download S3/file remote indexes up to this size in MiB; larger indexes open in
+    /// range-read mode (default 32 MiB).
     pub auto_download_max_mib: Option<u64>,
-    /// Seconds to reuse cached remote manifests before re-listing (default 60).
+    /// Seconds to reuse cached S3/file remote manifests before re-listing (default 60).
     pub manifest_cache_ttl_secs: Option<u64>,
 }
 
@@ -690,6 +693,19 @@ impl SyncConfig {
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .map(ToString::to_string)
+            })
+    }
+
+    pub fn resolved_token(&self) -> Option<String> {
+        std::env::var("MEMEX_SYNC_TOKEN")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.token
+                    .as_ref()
+                    .map(|secret| secret.expose().trim().to_string())
+                    .filter(|value| !value.is_empty())
             })
     }
 

@@ -6,7 +6,7 @@ use super::manifest::{fetch_manifest, load_all_manifests, machine_prefix, manife
 use super::store::RemoteStore;
 use crate::config::{Paths, UserConfig};
 use anyhow::{Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone)]
@@ -19,7 +19,7 @@ pub struct PruneOptions {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PruneReport {
     pub dry_run: bool,
     pub machines_deleted: Vec<String>,

@@ -1073,6 +1073,12 @@ impl SearchIndex {
         Ok(SnapshotFile::Handle(handle))
     }
 
+    /// Return the unwrapped underlying directory when opened from disk (for recording exact
+    /// Tantivy open slices into a hotcache bundle).
+    pub fn raw_directory(&self) -> Option<Arc<dyn Directory>> {
+        self.raw_directory.clone()
+    }
+
     /// Stable SHA-256 fingerprint of this index's Tantivy schema JSON.
     pub fn schema_fingerprint(&self) -> Result<String> {
         let json = serde_json::to_vec(&self.index.schema())?;

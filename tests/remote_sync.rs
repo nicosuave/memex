@@ -347,9 +347,14 @@ fn end_to_end_multi_sandbox_push_search_restore_pull_and_prune() {
     ))
     .unwrap();
     assert_eq!(pull_fork["action"], "forked");
+    let forked_id = pull_fork["forked_session_id"].as_str().unwrap();
+    assert_ne!(forked_id, mac_session_id);
     let forked_path = PathBuf::from(pull_fork["files"][0].as_str().unwrap());
     assert_ne!(forked_path, pulled_path);
-    assert_eq!(fs::read(&forked_path).unwrap(), mac_original_bytes);
+    assert!(forked_path.to_string_lossy().contains(forked_id));
+    let forked_text = fs::read_to_string(&forked_path).unwrap();
+    assert!(forked_text.contains(forked_id));
+    assert!(!forked_text.contains(&format!("\"sessionId\":\"{mac_session_id}\"")));
     assert_eq!(fs::read(&pulled_path).unwrap(), b"divergent local edit\n");
 
     // --- 6. Prune ephemeral sandboxes while preserving workstation ---
@@ -567,4 +572,320 @@ fn excludes_are_honored_and_status_and_orphan_sweep_work() {
         .unwrap();
     assert_eq!(sweep["objects_deleted"].as_u64(), Some(1));
     assert!(!orphan_path.exists());
+}
+
+#[test]
+fn hub_serve_multi_sandbox_tokens_revocation_remote_search_and_mirror() {
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    // Pick a free loopback port.
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+    let hub_url = format!("http://{addr}");
+
+    let hub_home = tempfile::tempdir().unwrap();
+    let hub_root = hub_home.path().join("hub-memex");
+    let hub_claude = hub_home.path().join("claude");
+    let hub_codex = hub_home.path().join("codex");
+    let mirror_dir = tempfile::tempdir().unwrap();
+    let mirror_url = format!("file://{}", mirror_dir.path().display());
+
+    // Mint an admin token, a scoped sandbox token, and a read-only token before starting hub.
+    let admin_tok: Value = serde_json::from_str(&run_ok(
+        memex_cmd(hub_home.path(), &hub_claude, &hub_codex).args([
+            "sync",
+            "token",
+            "create",
+            "--name",
+            "admin-mac",
+            "--role",
+            "admin",
+            "--root",
+            hub_root.to_str().unwrap(),
+            "--json",
+        ]),
+    ))
+    .unwrap();
+    let admin_secret = admin_tok["secret"].as_str().unwrap().to_string();
+
+    let sb_tok: Value = serde_json::from_str(&run_ok(
+        memex_cmd(hub_home.path(), &hub_claude, &hub_codex).args([
+            "sync",
+            "token",
+            "create",
+            "--name",
+            "runner-42",
+            "--role",
+            "sandbox",
+            "--group",
+            "sandboxes",
+            "--root",
+            hub_root.to_str().unwrap(),
+            "--json",
+        ]),
+    ))
+    .unwrap();
+    let sb_secret = sb_tok["secret"].as_str().unwrap().to_string();
+
+    let ro_tok: Value = serde_json::from_str(&run_ok(
+        memex_cmd(hub_home.path(), &hub_claude, &hub_codex).args([
+            "sync",
+            "token",
+            "create",
+            "--name",
+            "reader-ci",
+            "--role",
+            "read",
+            "--root",
+            hub_root.to_str().unwrap(),
+            "--json",
+        ]),
+    ))
+    .unwrap();
+    let ro_secret = ro_tok["secret"].as_str().unwrap().to_string();
+
+    // Start the running `memex sync serve` process with S3/file mirroring enabled.
+    let server = memex_cmd(hub_home.path(), &hub_claude, &hub_codex)
+        .args([
+            "sync",
+            "serve",
+            "--listen",
+            &addr.to_string(),
+            "--mirror",
+            &mirror_url,
+            "--root",
+            hub_root.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn memex sync serve");
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = ChildGuard(server);
+
+    // Wait until /v1/health responds.
+    let client = memex::sync::client::HubClient::new(&hub_url, Some(admin_secret.clone())).unwrap();
+    let mut ready = false;
+    for _ in 0..40 {
+        if client.health().is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "memex sync serve did not become healthy in time");
+
+    // 1. Workstation pushes with admin token.
+    let mac_home = tempfile::tempdir().unwrap();
+    let mac_root = mac_home.path().join("memex");
+    let mac_claude = mac_home.path().join("claude");
+    let mac_codex = mac_home.path().join("codex");
+    let mac_sid = "10101010-2222-3333-4444-555555555555";
+    let mac_file = write_claude_session(
+        &mac_claude,
+        "-Users-dev-core",
+        mac_sid,
+        "/Users/dev/core",
+        "Investigate hub_aurora_lockstep deadlock",
+        "Fixed hub_aurora_lockstep by releasing mutex before commit.",
+    );
+    let mac_bytes = fs::read(&mac_file).unwrap();
+
+    let mac_push: Value = serde_json::from_str(&run_ok(
+        memex_cmd(mac_home.path(), &mac_claude, &mac_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &admin_secret)
+            .env("MEMEX_SYNC_LABEL", "mac-pro")
+            .env("MEMEX_SYNC_GROUP", "workstations")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                mac_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(mac_push["sessions_total"].as_u64(), Some(1));
+    assert_eq!(mac_push["files_uploaded"].as_u64(), Some(1));
+    assert!(mac_push["records_indexed"].as_u64().unwrap() >= 2);
+
+    // 2. Ephemeral sandbox pushes with scoped sandbox token (zero config.toml).
+    let sb_home = tempfile::tempdir().unwrap();
+    let sb_root = sb_home.path().join("memex");
+    let sb_claude = sb_home.path().join("claude");
+    let sb_codex = sb_home.path().join("codex");
+    let sb_sid = "20202020-2222-3333-4444-555555555555";
+    write_claude_session(
+        &sb_claude,
+        "-workspace-svc",
+        sb_sid,
+        "/workspace/svc",
+        "Fix sandbox_pegasus_timeout in worker",
+        "Resolved sandbox_pegasus_timeout with bounded retry.",
+    );
+    let sb_push: Value = serde_json::from_str(&run_ok(
+        memex_cmd(sb_home.path(), &sb_claude, &sb_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &sb_secret)
+            .env("MEMEX_SYNC_GROUP", "sandboxes")
+            .env("MEMEX_SYNC_LABEL", "runner-42")
+            .env("MEMEX_SYNC_EPHEMERAL", "1")
+            .args([
+                "sync",
+                "push",
+                "--root",
+                sb_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(sb_push["sessions_total"].as_u64(), Some(1));
+    assert!(sb_push["records_indexed"].as_u64().unwrap() >= 2);
+
+    // Verify sandbox token cannot push to another group ("workstations").
+    let wrong_group = memex_cmd(sb_home.path(), &sb_claude, &sb_codex)
+        .env("MEMEX_SYNC_URL", &hub_url)
+        .env("MEMEX_SYNC_TOKEN", &sb_secret)
+        .env("MEMEX_SYNC_GROUP", "workstations")
+        .env("MEMEX_SYNC_EPHEMERAL", "1")
+        .args([
+            "sync",
+            "push",
+            "--no-index",
+            "--root",
+            sb_root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!wrong_group.status.success());
+
+    // Verify read-only token cannot push, but CAN query via `memex search --remote` immediately!
+    let ro_push = memex_cmd(sb_home.path(), &sb_claude, &sb_codex)
+        .env("MEMEX_SYNC_URL", &hub_url)
+        .env("MEMEX_SYNC_TOKEN", &ro_secret)
+        .args([
+            "sync",
+            "push",
+            "--no-index",
+            "--root",
+            sb_root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!ro_push.status.success());
+
+    let fresh_home = tempfile::tempdir().unwrap();
+    let fresh_root = fresh_home.path().join("memex");
+    let fresh_claude = fresh_home.path().join("claude");
+    let fresh_codex = fresh_home.path().join("codex");
+
+    // Primary `memex search --remote` finds BOTH workstation and sandbox immediately!
+    let mac_hits: Value = serde_json::from_str(&run_ok(
+        memex_cmd(fresh_home.path(), &fresh_claude, &fresh_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &ro_secret)
+            .args([
+                "search",
+                "hub_aurora_lockstep",
+                "--remote",
+                "--format",
+                "json",
+                "--root",
+                fresh_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(mac_hits.as_array().unwrap().len(), 2);
+    assert_eq!(mac_hits[0]["machine_label"], "mac-pro");
+
+    let sb_hits: Value = serde_json::from_str(&run_ok(
+        memex_cmd(fresh_home.path(), &fresh_claude, &fresh_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &ro_secret)
+            .args([
+                "search",
+                "sandbox_pegasus_timeout",
+                "--remote",
+                "--remote-group",
+                "sandboxes",
+                "--format",
+                "json",
+                "--root",
+                fresh_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(sb_hits.as_array().unwrap().len(), 2);
+    assert_eq!(sb_hits[0]["machine_label"], "runner-42");
+
+    // Pull from hub into fresh sandbox Claude store + verify byte-identical content.
+    let pulled: Value = serde_json::from_str(&run_ok(
+        memex_cmd(fresh_home.path(), &fresh_claude, &fresh_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &ro_secret)
+            .args([
+                "sync",
+                "pull",
+                mac_sid,
+                "--root",
+                fresh_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(pulled["action"], "created");
+    let pulled_path = PathBuf::from(pulled["files"][0].as_str().unwrap());
+    assert_eq!(fs::read(&pulled_path).unwrap(), mac_bytes);
+
+    // Instant token revocation: revoking runner-42 immediately locks it out without touching admin/reader.
+    run_ok(memex_cmd(hub_home.path(), &hub_claude, &hub_codex).args([
+        "sync",
+        "token",
+        "revoke",
+        "runner-42",
+        "--root",
+        hub_root.to_str().unwrap(),
+    ]));
+    let revoked_call = memex_cmd(sb_home.path(), &sb_claude, &sb_codex)
+        .env("MEMEX_SYNC_URL", &hub_url)
+        .env("MEMEX_SYNC_TOKEN", &sb_secret)
+        .args(["sync", "machines", "--root", sb_root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!revoked_call.status.success());
+
+    // Admin token still works cleanly and can prune the ephemeral sandbox group.
+    let pruned: Value = serde_json::from_str(&run_ok(
+        memex_cmd(fresh_home.path(), &fresh_claude, &fresh_codex)
+            .env("MEMEX_SYNC_URL", &hub_url)
+            .env("MEMEX_SYNC_TOKEN", &admin_secret)
+            .args([
+                "sync",
+                "prune",
+                "--group",
+                "sandboxes",
+                "--ephemeral-only",
+                "--yes",
+                "--root",
+                fresh_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(pruned["machines_deleted"].as_array().unwrap().len(), 1);
+
+    // Mirror bucket received raw blobs + machine manifests.
+    assert!(mirror_dir.path().join("hub-blobs").is_dir());
+    assert!(mirror_dir.path().join("machines").is_dir());
 }

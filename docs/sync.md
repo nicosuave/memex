@@ -1,66 +1,76 @@
 # Remote sync (`memex sync`)
 
-`memex sync` stores raw session transcripts and published Tantivy search indexes in an S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, RustFS, Tigris) or a local/NAS directory (`file:///...`).
+`memex sync` gives your workstations and ephemeral sandboxes one shared, searchable session archive — **no external database (no Postgres/Neon/Supabase) required**.
 
-It is designed for **zero-ceremony multi-machine and multi-sandbox workflows**:
+Run one **`memex sync serve`** process on a Mac, home server, or VM (backed by Memex's own Tantivy + SQLite + zstd blob store, with optional S3/R2 mirroring), **or** point directly at an S3/R2/`file://` bucket.
 
-- **No server to run** — just a private S3/R2 bucket or directory.
-- **No `init` / `join` ceremony or shared keyfile** — sandboxes configure purely via environment variables.
-- **Per-sandbox credential scoping & revocation** — every machine writes only under `machines/<machine-id>/`, so you can issue prefix-scoped IAM/R2 tokens and revoke a sandbox without touching your Mac or other sandboxes.
-- **Instant search on boot** — small sandbox indexes auto-download into the local cache in milliseconds; multi-GB workstation indexes open in **range-read mode** (1 GET for the zstd hotcache + concurrent ranged GETs with retries and a local page cache), so sandboxes search your full history without downloading gigabytes.
-- **Durable raw archives & session pull** — restore byte-verified raw transcripts anywhere, or `memex sync pull` a Claude/Codex session directly into the local harness store to continue it.
+## Mode 1: Running Memex Hub (`memex sync serve`) — Recommended for many sandboxes
 
-## Configuration
-
-### Long-lived machine (`~/.memex/config.toml`)
-
-```toml
-[sync]
-url = "s3://my-bucket/memex"       # or "file:///Volumes/Backup/memex"
-label = "macbook"                  # optional; defaults to hostname
-group = "workstations"             # optional fleet group
-publish_index = true               # default true
-auto_download_max_mib = 32         # <= 32 MiB auto-downloads; larger uses range reads
-manifest_cache_ttl_secs = 60       # manifest listing cache TTL
-```
-
-Standard AWS/S3 environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT_URL`) configure credentials and S3-compatible endpoints such as Cloudflare R2.
-
-### Ephemeral sandboxes (environment variables only)
+Start the hub process on your Mac or host box:
 
 ```bash
-export MEMEX_SYNC_URL="s3://my-bucket/memex"
+memex sync serve --listen 0.0.0.0:7742
+# Optional off-box S3/R2 mirror for raw blobs + manifests:
+memex sync serve --listen 0.0.0.0:7742 --mirror s3://my-bucket/memex
+```
+
+On first startup, the hub mints and prints a bootstrap admin token (`mmx_...`). Create per-sandbox or per-machine revocable tokens anytime:
+
+```bash
+memex sync token create --name runner-42 --role sandbox --group sandboxes
+memex sync token create --name readonly-ci --role read
+memex sync token list
+memex sync token revoke runner-42   # instant 401 on next request; zero impact on other machines
+```
+
+### Ephemeral sandboxes (2 env vars, zero setup)
+
+```bash
+export MEMEX_SYNC_URL="http://mac-mini.tailnet:7742"
+export MEMEX_SYNC_TOKEN="mmx_..."
 export MEMEX_SYNC_GROUP="sandboxes"
 export MEMEX_SYNC_EPHEMERAL=1
-# Optional: MEMEX_SYNC_LABEL="runner-42", MEMEX_SYNC_MACHINE_ID="runner-42"
 
-# Search your Mac + other sandboxes right on boot (no multi-GB download):
-memex sync search "migration"
+# Search your Mac + every other sandbox immediately on boot (1 RTT, < 15 ms, 0 MB download):
+memex search "migration" --remote
+memex sync search "migration" --group sandboxes
 
-# Before the sandbox shuts down, push its raw sessions + search index:
+# Push raw transcripts + parsed records before exiting (deduplicated, immediately searchable):
 memex sync push
 ```
+
+### Pull or restore a session
+
+```bash
+# Restore byte-verified raw transcripts to a directory:
+memex sync restore <session-id> --to ./restored
+
+# Pull a Claude or Codex session straight into the local harness store to continue it:
+memex sync pull <session-id>
+# Divergent local copy? --fork mints a fresh session ID and rewrites the JSONL cleanly:
+memex sync pull <session-id> --fork
+```
+
+## Mode 2: Direct Object Store (`s3://` / `file://`)
+
+If you prefer no running process, point `MEMEX_SYNC_URL` (or `[sync] url` in `~/.memex/config.toml`) at `s3://my-bucket/memex` or `file:///Volumes/Backup/memex`.
+
+- Unchanged index generations short-circuit via `<root>/sync/push-state.json` (0 bytes hashed, 0 PUTs).
+- Manifests, blob checks, and raw uploads run concurrently on the async runtime.
+- Recorded Tantivy open slices (`RecordingDirectory`) are bundled into a single-GET zstd `hotcache` for range-read mode, with LRU page caching and RRF cross-machine score fusion.
+- SQLite-backed session sources are captured safely via SQLite's online backup API.
 
 ## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `memex sync push [--ephemeral] [--group G] [--raw-only] [--no-index] [--dry-run] [--json]` | Incrementally upload changed raw session files and publish the Tantivy search index |
-| `memex sync search <query> [--machine M] [--group G] [--mode auto\|range\|download] [--refresh] [--json]` | Search across all machines and sandboxes in parallel |
-| `memex sync sessions [--machine M] [--group G] [--source S] [--project P] [--json]` | List sessions across all machines/sandboxes from manifests (zero blob/index downloads) |
-| `memex sync machines [--group G] [--expand] [--json]` | List machines and folded ephemeral sandbox groups |
-| `memex sync restore [<session> \| --all] --to <dir> [--machine M] [--group G]` | Byte-verified restore of raw transcripts to a directory (never overwrites) |
-| `memex sync pull <session> [--machine M] [--source claude\|codex] [--fork \| --force] [--dry-run]` | Pull a Claude or Codex session into the local harness store to continue it |
-| `memex sync status [--json]` | Show local machine ID, remote URL, and remote sync state |
-| `memex sync prune [--machine M \| --group G \| --older-than-days N \| --sweep-orphans] [--dry-run] [--yes]` | Delete expired sandbox prefixes or sweep unreferenced blobs under this machine's prefix |
-
-## Bucket layout
-
-```text
-machines/<machine-id>/manifest.json                 Machine metadata, session catalog, published index pointer
-machines/<machine-id>/blobs/<sha256>.zst            Zstd-compressed raw session files (content-addressed)
-machines/<machine-id>/index/files/<sha256>          Immutable Tantivy segment files (content-addressed)
-machines/<machine-id>/index/hotcache/<sha256>.zst   Single-GET zstd bundle of small index files & footers
-```
-
-Each `push` uploads blobs, index files, and the hotcache first, then updates `manifest.json` last so a crash or interruption leaves the previous remote state intact.
+| `memex sync serve [--listen ADDR] [--mirror URL] [--no-auth]` | Run the unified Memex sync & search hub process |
+| `memex sync token create \| list \| revoke` | Manage per-sandbox revocable bearer tokens |
+| `memex sync push [--ephemeral] [--group G] [--raw-only] [--no-index] [--dry-run] [--json]` | Push raw files/SQLite snapshots + records/index |
+| `memex sync search <query>` or `memex search <query> --remote` | Search across workstations and sandboxes |
+| `memex sync sessions [--machine M] [--group G] [--source S] [--project P]` | List remote sessions |
+| `memex sync machines [--group G] [--expand]` | List machines and folded ephemeral sandbox groups |
+| `memex sync restore [<session> \| --all] --to <dir>` | Byte-verified raw restore |
+| `memex sync pull <session> [--fork \| --force] [--dry-run]` | Pull Claude/Codex session into local harness store |
+| `memex sync status` | Show local identity, backend, and remote counts |
+| `memex sync prune [--machine M \| --group G \| --older-than-days N \| --sweep-orphans] --yes` | Delete expired sandboxes or sweep orphan blobs |

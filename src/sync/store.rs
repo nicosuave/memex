@@ -312,6 +312,115 @@ impl RemoteStore {
         })
     }
 
+    /// Fetch multiple keys concurrently directly on the async Tokio runtime, preserving order.
+    pub fn get_many_concurrent(
+        &self,
+        keys: Vec<String>,
+        concurrency: usize,
+    ) -> Result<Vec<Option<Bytes>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let concurrency = concurrency.clamp(1, 64);
+        let store = Arc::clone(&self.inner);
+        block_on(async move {
+            let mut results: Vec<Option<Bytes>> = vec![None; keys.len()];
+            let mut stream = futures_util::stream::iter(keys.into_iter().enumerate())
+                .map(|(idx, key)| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let path = store_path(&key)?;
+                        let found = match store.get(&path).await {
+                            Ok(resp) => Some(
+                                resp.bytes()
+                                    .await
+                                    .with_context(|| format!("read body of {key}"))?,
+                            ),
+                            Err(object_store::Error::NotFound { .. }) => None,
+                            Err(error) => return Err(error).with_context(|| format!("get {key}")),
+                        };
+                        Ok::<(usize, Option<Bytes>), anyhow::Error>((idx, found))
+                    }
+                })
+                .buffer_unordered(concurrency);
+
+            while let Some(item) = stream.next().await {
+                let (idx, bytes) = item?;
+                results[idx] = bytes;
+            }
+            Ok(results)
+        })
+    }
+
+    /// Check sizes of multiple keys concurrently on the async Tokio runtime, preserving order.
+    pub fn head_many_concurrent(
+        &self,
+        keys: Vec<String>,
+        concurrency: usize,
+    ) -> Result<Vec<Option<u64>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let concurrency = concurrency.clamp(1, 64);
+        let store = Arc::clone(&self.inner);
+        block_on(async move {
+            let mut results: Vec<Option<u64>> = vec![None; keys.len()];
+            let mut stream = futures_util::stream::iter(keys.into_iter().enumerate())
+                .map(|(idx, key)| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let path = store_path(&key)?;
+                        let size = match store.head(&path).await {
+                            Ok(meta) => Some(meta.size),
+                            Err(object_store::Error::NotFound { .. }) => None,
+                            Err(error) => return Err(error).with_context(|| format!("head {key}")),
+                        };
+                        Ok::<(usize, Option<u64>), anyhow::Error>((idx, size))
+                    }
+                })
+                .buffer_unordered(concurrency);
+
+            while let Some(item) = stream.next().await {
+                let (idx, size) = item?;
+                results[idx] = size;
+            }
+            Ok(results)
+        })
+    }
+
+    /// Upload multiple `(key, bytes)` payloads concurrently on the async Tokio runtime.
+    pub fn put_many_concurrent(
+        &self,
+        items: Vec<(String, Bytes)>,
+        concurrency: usize,
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let concurrency = concurrency.clamp(1, 32);
+        let store = Arc::clone(&self.inner);
+        block_on(async move {
+            let mut stream = futures_util::stream::iter(items)
+                .map(|(key, bytes)| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let path = store_path(&key)?;
+                        store
+                            .put(&path, bytes.into())
+                            .await
+                            .with_context(|| format!("put {key}"))?;
+                        Ok::<(), anyhow::Error>(())
+                    }
+                })
+                .buffer_unordered(concurrency);
+
+            while let Some(item) = stream.next().await {
+                item?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn put(&self, key: &str, bytes: impl Into<Bytes>) -> Result<()> {
         let path = store_path(key)?;
         let bytes = bytes.into();

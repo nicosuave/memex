@@ -199,20 +199,30 @@ pub fn load_all_manifests(
     }
 
     let listing = store.list_level("machines")?;
-    let mut manifests = Vec::new();
-    for prefix in listing.prefixes {
-        let Some(machine_id) = prefix
-            .strip_prefix("machines/")
-            .map(|s| s.trim_matches('/'))
-        else {
+    let keys: Vec<String> = listing
+        .prefixes
+        .into_iter()
+        .filter_map(|prefix| {
+            let machine_id = prefix
+                .strip_prefix("machines/")
+                .map(|s| s.trim_matches('/'))?;
+            if machine_id.is_empty() || machine_id.contains('/') {
+                return None;
+            }
+            Some(manifest_key(machine_id))
+        })
+        .collect();
+
+    let raw_manifests = store.get_many_concurrent(keys.clone(), 32)?;
+    let mut manifests = Vec::with_capacity(raw_manifests.len());
+    for (key, maybe_bytes) in keys.into_iter().zip(raw_manifests) {
+        let Some(bytes) = maybe_bytes else {
             continue;
         };
-        if machine_id.is_empty() || machine_id.contains('/') {
-            continue;
-        }
-        if let Some(manifest) = fetch_manifest(store, machine_id)? {
-            manifests.push(manifest);
-        }
+        let manifest: MachineManifest =
+            serde_json::from_slice(&bytes).with_context(|| format!("parse {key}"))?;
+        manifest.validate()?;
+        manifests.push(manifest);
     }
     manifests.sort_by_key(|a| std::cmp::Reverse(a.updated_ms));
 

@@ -1,0 +1,334 @@
+//! HTTP client for talking to a running `memex sync serve` hub (`http://` / `https://`)
+//! with Bearer token auth, retries on transient errors, and zstd-compressed pushes.
+
+use super::hub::{
+    BlobCheckRequest, BlobCheckResponse, HubHealth, HubPruneRequest, HubPushRequest,
+    HubPushResponse, HubSearchRequest, HubSessionMatch,
+};
+use super::prune::PruneReport;
+use super::search::{MachinesReport, RemoteSearchReport, RemoteSessionEntry};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::io::Read;
+use std::time::Duration;
+use ureq::Agent;
+
+const MAX_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_RETRIES: u32 = 3;
+
+#[derive(Clone)]
+pub struct HubClient {
+    base_url: String,
+    token: Option<String>,
+    agent: Agent,
+}
+
+impl HubClient {
+    pub fn new(url: &str, token: Option<String>) -> Result<Self> {
+        let trimmed = url.trim().trim_end_matches('/');
+        let parsed = url::Url::parse(trimmed).with_context(|| format!("parse hub URL {url:?}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            bail!("hub URL must use http:// or https://, got {url:?}");
+        }
+        let config = ureq::config::Config::builder()
+            .timeout_global(Some(Duration::from_secs(120)))
+            .http_status_as_error(false)
+            .build();
+        Ok(Self {
+            base_url: trimmed.to_string(),
+            token: token.filter(|t| !t.trim().is_empty()),
+            agent: Agent::new_with_config(config),
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn health(&self) -> Result<HubHealth> {
+        self.get_json("/v1/health")
+    }
+
+    pub fn check_blobs(&self, sha256s: Vec<String>) -> Result<Vec<String>> {
+        if sha256s.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resp: BlobCheckResponse =
+            self.post_json("/v1/blobs/check", &BlobCheckRequest { sha256s })?;
+        Ok(resp.missing)
+    }
+
+    pub fn put_blob(&self, sha256: &str, compressed: &[u8]) -> Result<()> {
+        let url = format!("{}/v1/blobs/{sha256}", self.base_url);
+        for attempt in 1..=MAX_RETRIES {
+            let mut req = self.agent.put(&url);
+            if let Some(token) = &self.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            let resp = req
+                .header("Content-Type", "application/zstd")
+                .send(compressed);
+            match resp {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if (200..300).contains(&status) {
+                        return Ok(());
+                    }
+                    let msg = read_error_body(r);
+                    if is_transient_status(status) && attempt < MAX_RETRIES {
+                        std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                        continue;
+                    }
+                    bail!("hub PUT /v1/blobs/{sha256} failed (HTTP {status}): {msg}");
+                }
+                Err(err) if attempt < MAX_RETRIES => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                }
+                Err(err) => {
+                    return Err(anyhow!("hub PUT /v1/blobs/{sha256}: {err}"));
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn get_blob(&self, sha256: &str) -> Result<Vec<u8>> {
+        let url = format!("{}/v1/blobs/{sha256}", self.base_url);
+        for attempt in 1..=MAX_RETRIES {
+            let mut req = self.agent.get(&url);
+            if let Some(token) = &self.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            match req.call() {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if (200..300).contains(&status) {
+                        let mut bytes = Vec::new();
+                        r.into_body()
+                            .as_reader()
+                            .take(MAX_RESPONSE_BYTES)
+                            .read_to_end(&mut bytes)?;
+                        return Ok(bytes);
+                    }
+                    let msg = read_error_body(r);
+                    if is_transient_status(status) && attempt < MAX_RETRIES {
+                        std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                        continue;
+                    }
+                    bail!("hub GET /v1/blobs/{sha256} failed (HTTP {status}): {msg}");
+                }
+                Err(err) if attempt < MAX_RETRIES => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                }
+                Err(err) => return Err(anyhow!("hub GET /v1/blobs/{sha256}: {err}")),
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn push(&self, payload: &HubPushRequest) -> Result<HubPushResponse> {
+        let json = serde_json::to_vec(payload)?;
+        let compressed = zstd::encode_all(json.as_slice(), 3)?;
+        let url = format!("{}/v1/push", self.base_url);
+        for attempt in 1..=MAX_RETRIES {
+            let mut req = self.agent.post(&url);
+            if let Some(token) = &self.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            let resp = req
+                .header("Content-Type", "application/json")
+                .header("Content-Encoding", "zstd")
+                .send(compressed.as_slice());
+            match resp {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if (200..300).contains(&status) {
+                        return parse_json_body(r);
+                    }
+                    let msg = read_error_body(r);
+                    if is_transient_status(status) && attempt < MAX_RETRIES {
+                        std::thread::sleep(Duration::from_millis(200 * u64::from(attempt)));
+                        continue;
+                    }
+                    bail!("hub POST /v1/push failed (HTTP {status}): {msg}");
+                }
+                Err(err) if attempt < MAX_RETRIES => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(200 * u64::from(attempt)));
+                }
+                Err(err) => return Err(anyhow!("hub POST /v1/push: {err}")),
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn search(&self, req: &HubSearchRequest) -> Result<RemoteSearchReport> {
+        self.post_json("/v1/search", req)
+    }
+
+    pub fn sessions(
+        &self,
+        machine: Option<&str>,
+        group: Option<&str>,
+        source: Option<&str>,
+        project: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RemoteSessionEntry>> {
+        let mut url = url::Url::parse(&format!("{}/v1/sessions", self.base_url))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("limit", &limit.to_string());
+            if let Some(m) = machine {
+                pairs.append_pair("machine", m);
+            }
+            if let Some(g) = group {
+                pairs.append_pair("group", g);
+            }
+            if let Some(s) = source {
+                pairs.append_pair("source", s);
+            }
+            if let Some(p) = project {
+                pairs.append_pair("project", p);
+            }
+        }
+        self.get_json_url(url.as_str())
+    }
+
+    pub fn machines(&self, group: Option<&str>, expand: bool) -> Result<MachinesReport> {
+        let mut url = url::Url::parse(&format!("{}/v1/machines", self.base_url))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("expand", if expand { "true" } else { "false" });
+            if let Some(g) = group {
+                pairs.append_pair("group", g);
+            }
+        }
+        self.get_json_url(url.as_str())
+    }
+
+    pub fn session_files(
+        &self,
+        session_id: Option<&str>,
+        machine: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<Vec<HubSessionMatch>> {
+        let mut url = url::Url::parse(&format!("{}/v1/sessions/files", self.base_url))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(sid) = session_id {
+                pairs.append_pair("session_id", sid);
+            }
+            if let Some(m) = machine {
+                pairs.append_pair("machine", m);
+            }
+            if let Some(g) = group {
+                pairs.append_pair("group", g);
+            }
+        }
+        self.get_json_url(url.as_str())
+    }
+
+    pub fn prune(&self, req: &HubPruneRequest) -> Result<PruneReport> {
+        self.post_json("/v1/prune", req)
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let url = format!("{}{path}", self.base_url);
+        self.get_json_url(&url)
+    }
+
+    fn get_json_url<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
+        for attempt in 1..=MAX_RETRIES {
+            let mut req = self.agent.get(url);
+            if let Some(token) = &self.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            match req.call() {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if (200..300).contains(&status) {
+                        return parse_json_body(r);
+                    }
+                    let msg = read_error_body(r);
+                    if is_transient_status(status) && attempt < MAX_RETRIES {
+                        std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                        continue;
+                    }
+                    bail!("hub GET {url} failed (HTTP {status}): {msg}");
+                }
+                Err(err) if attempt < MAX_RETRIES => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                }
+                Err(err) => return Err(anyhow!("hub GET {url}: {err}")),
+            }
+        }
+        unreachable!()
+    }
+
+    fn post_json<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
+        let url = format!("{}{path}", self.base_url);
+        for attempt in 1..=MAX_RETRIES {
+            let mut req = self.agent.post(&url);
+            if let Some(token) = &self.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            match req.send_json(body) {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if (200..300).contains(&status) {
+                        return parse_json_body(r);
+                    }
+                    let msg = read_error_body(r);
+                    if is_transient_status(status) && attempt < MAX_RETRIES {
+                        std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                        continue;
+                    }
+                    bail!("hub POST {path} failed (HTTP {status}): {msg}");
+                }
+                Err(err) if attempt < MAX_RETRIES => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                }
+                Err(err) => return Err(anyhow!("hub POST {path}: {err}")),
+            }
+        }
+        unreachable!()
+    }
+}
+
+pub fn is_hub_url(url: &str) -> bool {
+    let trimmed = url.trim().to_ascii_lowercase();
+    trimmed.starts_with("http://") || trimmed.starts_with("https://")
+}
+
+fn is_transient_status(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
+}
+
+fn parse_json_body<T: DeserializeOwned>(resp: ureq::http::Response<ureq::Body>) -> Result<T> {
+    let mut bytes = Vec::new();
+    resp.into_body()
+        .as_reader()
+        .take(MAX_RESPONSE_BYTES)
+        .read_to_end(&mut bytes)?;
+    serde_json::from_slice(&bytes).context("parse hub JSON response")
+}
+
+fn read_error_body(resp: ureq::http::Response<ureq::Body>) -> String {
+    let mut bytes = Vec::new();
+    let _ = resp
+        .into_body()
+        .as_reader()
+        .take(16 * 1024)
+        .read_to_end(&mut bytes);
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(err) = val.get("error").and_then(|v| v.as_str())
+    {
+        return err.to_string();
+    }
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}

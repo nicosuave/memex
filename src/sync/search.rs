@@ -10,7 +10,7 @@ use crate::index::{QueryOptions, SearchIndex};
 use crate::types::{Record, SourceFilter};
 use anyhow::Result;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
@@ -30,7 +30,7 @@ pub struct RemoteSearchRequest {
     pub refresh: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteSearchHit {
     pub machine_id: String,
     pub machine_label: String,
@@ -40,7 +40,7 @@ pub struct RemoteSearchHit {
     pub record: Record,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MachineSearchSummary {
     pub machine_id: String,
     pub label: String,
@@ -51,14 +51,14 @@ pub struct MachineSearchSummary {
     pub stats: RemoteReadStats,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteSearchReport {
     pub hits: Vec<RemoteSearchHit>,
     pub machines: Vec<MachineSearchSummary>,
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteSessionEntry {
     pub machine_id: String,
     pub machine_label: String,
@@ -80,7 +80,7 @@ pub struct RemoteSessionEntry {
     pub raw_bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MachineRow {
     pub machine_id: String,
     pub label: String,
@@ -94,7 +94,7 @@ pub struct MachineRow {
     pub index_generation: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupRow {
     pub group: String,
     pub machines: usize,
@@ -104,7 +104,7 @@ pub struct GroupRow {
     pub newest_updated_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MachinesReport {
     pub machines: Vec<MachineRow>,
     pub ephemeral_groups: Vec<GroupRow>,
@@ -208,7 +208,7 @@ pub fn search_remote(
             })
             .collect();
 
-    let mut all_hits = Vec::new();
+    let mut per_machine_hits: Vec<Vec<RemoteSearchHit>> = Vec::new();
     let mut summaries = Vec::new();
     let mut warnings = Vec::new();
 
@@ -224,13 +224,38 @@ pub fn search_remote(
     for outcome in per_machine {
         match outcome {
             Ok((hits, summary)) => {
-                all_hits.extend(hits);
+                per_machine_hits.push(hits);
                 summaries.push(summary);
             }
             Err(warning) => warnings.push(warning),
         }
     }
 
+    // Reciprocal Rank Fusion (RRF, k=60) normalizes rankings across machines with vastly
+    // different corpus sizes (e.g., a 2-session sandbox vs. a 10k-session workstation), and
+    // deduplicates identical records across copies by canonical_record_id.
+    const RRF_K: f32 = 60.0;
+    let mut fused: std::collections::HashMap<(String, String, String), RemoteSearchHit> =
+        std::collections::HashMap::new();
+    for hits in per_machine_hits {
+        for (rank, mut hit) in hits.into_iter().enumerate() {
+            let rrf_score = 1.0 / (RRF_K + (rank as f32) + 1.0);
+            let dedup_key = (
+                hit.record.source.storage_label().to_string(),
+                hit.record.session_id.clone(),
+                crate::retrieval::canonical_record_id(&hit.record),
+            );
+            hit.score = rrf_score;
+            fused
+                .entry(dedup_key)
+                .and_modify(|existing| {
+                    existing.score += rrf_score;
+                })
+                .or_insert(hit);
+        }
+    }
+
+    let mut all_hits: Vec<RemoteSearchHit> = fused.into_values().collect();
     all_hits.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)

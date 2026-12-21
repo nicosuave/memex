@@ -14,6 +14,8 @@
 //! machines/<machine-id>/index/hotcache/<sha256>.zst   single-GET zstd bundle of small index files
 //! ```
 
+pub mod client;
+pub mod hub;
 pub mod manifest;
 pub mod prune;
 pub mod push;
@@ -21,6 +23,7 @@ pub mod remote_dir;
 pub mod restore;
 pub mod search;
 pub mod store;
+pub mod tokens;
 
 use crate::config::Paths;
 use sha2::{Digest, Sha256};

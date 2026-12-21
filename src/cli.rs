@@ -518,6 +518,17 @@ OUTPUT FIELDS (--fields):
         /// Machine to search (repeatable). Defaults to multi_machine.default or all configured machines.
         #[arg(long, value_name = "ID", help_heading = "Scope")]
         machine: Vec<String>,
+        /// Query the configured remote sync hub (`http://`) or object store (`s3://`, `file://`)
+        #[arg(long, help_heading = "Scope")]
+        remote: bool,
+        /// Restrict `--remote` search to one fleet group (e.g. `sandboxes`)
+        #[arg(
+            long,
+            value_name = "GROUP",
+            requires = "remote",
+            help_heading = "Scope"
+        )]
+        remote_group: Option<String>,
         /// Persist a metadata-only retrieval trace and print its ID to stderr
         #[arg(long, help_heading = "Tuning")]
         trace: bool,
@@ -1629,8 +1640,29 @@ pub fn run() -> Result<()> {
             verbose,
             root,
             machine,
+            remote,
+            remote_group,
             trace,
         } => {
+            if remote {
+                sync::run_remote_search_from_cli(
+                    query,
+                    machine,
+                    remote_group,
+                    project,
+                    roles,
+                    tool,
+                    session,
+                    source,
+                    since,
+                    until,
+                    limit,
+                    format,
+                    pretty,
+                    root,
+                )?;
+                return Ok(());
+            }
             run_search(
                 query,
                 content,

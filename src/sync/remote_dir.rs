@@ -589,7 +589,13 @@ impl PageCache {
     }
 
     fn get(&mut self, key: &(String, u64)) -> Option<Arc<Vec<u8>>> {
-        self.entries.get(key).cloned()
+        let value = self.entries.get(key).cloned()?;
+        // True LRU: touch moves this key to the most-recently-used back of the queue.
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+        Some(value)
     }
 
     fn insert(&mut self, key: (String, u64), value: Arc<Vec<u8>>) {
@@ -735,4 +741,142 @@ fn write_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|error| error.error)
         .with_context(|| format!("persist {}", target.display()))?;
     Ok(())
+}
+
+/// Wrapping `Directory` used at publish time to record the exact byte slices Tantivy reads
+/// while opening an index, its segment readers, term-dictionary indexes, store skip indexes,
+/// fast fields, and fieldnorms. Those recorded slices are coalesced into [`HotcacheBundle`]
+/// so remote range-mode opens require 1 GET instead of guessing footer offsets.
+#[derive(Clone)]
+pub struct RecordingDirectory {
+    inner: Arc<dyn Directory>,
+    recorded: Arc<Mutex<BTreeMap<String, Vec<Range<u64>>>>>,
+}
+
+impl std::fmt::Debug for RecordingDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordingDirectory").finish()
+    }
+}
+
+impl RecordingDirectory {
+    pub fn new(inner: Arc<dyn Directory>) -> Self {
+        Self {
+            inner,
+            recorded: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    fn record(&self, name: &str, range: Range<u64>) {
+        if range.start >= range.end {
+            return;
+        }
+        self.recorded
+            .lock()
+            .expect("recording lock")
+            .entry(name.to_string())
+            .or_default()
+            .push(range);
+    }
+
+    /// Return coalesced recorded slices per filename (merging ranges within 4 KiB of each other).
+    pub fn coalesced_ranges(&self) -> BTreeMap<String, Vec<Range<u64>>> {
+        let map = self.recorded.lock().expect("recording lock");
+        let mut out = BTreeMap::new();
+        for (name, ranges) in map.iter() {
+            let mut sorted = ranges.clone();
+            sorted.sort_by_key(|r| (r.start, r.end));
+            let mut merged: Vec<Range<u64>> = Vec::new();
+            for r in sorted {
+                match merged.last_mut() {
+                    Some(last) if r.start <= last.end.saturating_add(4096) => {
+                        last.end = last.end.max(r.end);
+                    }
+                    _ => merged.push(r),
+                }
+            }
+            out.insert(name.clone(), merged);
+        }
+        out
+    }
+}
+
+struct RecordingFileHandle {
+    inner: Arc<dyn FileHandle>,
+    name: String,
+    recorder: RecordingDirectory,
+}
+
+impl std::fmt::Debug for RecordingFileHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordingFileHandle")
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+impl HasLen for RecordingFileHandle {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl FileHandle for RecordingFileHandle {
+    fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+        self.recorder
+            .record(&self.name, range.start as u64..range.end as u64);
+        self.inner.read_bytes(range)
+    }
+}
+
+impl Directory for RecordingDirectory {
+    fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        let handle = self.inner.get_file_handle(path)?;
+        let name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_string();
+        Ok(Arc::new(RecordingFileHandle {
+            inner: handle,
+            name,
+            recorder: self.clone(),
+        }))
+    }
+
+    fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+        self.inner.delete(path)
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+        self.inner.exists(path)
+    }
+
+    fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+        self.inner.open_write(path)
+    }
+
+    fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+        let bytes = self.inner.atomic_read(path)?;
+        if let Some(name) = path.file_name().and_then(|v| v.to_str()) {
+            self.record(name, 0..bytes.len() as u64);
+        }
+        Ok(bytes)
+    }
+
+    fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.inner.atomic_write(path, data)
+    }
+
+    fn sync_directory(&self) -> io::Result<()> {
+        self.inner.sync_directory()
+    }
+
+    fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
+        self.inner.acquire_lock(lock)
+    }
+
+    fn watch(&self, callback: WatchCallback) -> tantivy::Result<WatchHandle> {
+        self.inner.watch(callback)
+    }
 }
