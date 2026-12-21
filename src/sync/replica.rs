@@ -70,12 +70,14 @@ struct ReplicaTargetState {
     last_vector_probe_key: Option<String>,
 }
 
-fn load_replica_state(paths: &Paths) -> ReplicaState {
+fn load_replica_state(paths: &Paths) -> Result<ReplicaState> {
     let path = paths.root.join("sync").join("replica-state.json");
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse replica state {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ReplicaState::default()),
+        Err(err) => Err(err).with_context(|| format!("read replica state {}", path.display())),
+    }
 }
 
 fn save_replica_state(paths: &Paths, state: &ReplicaState) -> Result<()> {
@@ -89,6 +91,10 @@ fn save_replica_state(paths: &Paths, state: &ReplicaState) -> Result<()> {
     tmp.persist(&target)
         .map_err(|e| e.error)
         .with_context(|| format!("persist {}", target.display()))?;
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(&sync_dir) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
@@ -110,8 +116,12 @@ fn replica_doc_id(target_ns: &str, server_epoch: &str, seq: i64, idx: usize) -> 
     (1u64 << 63) | (raw & ((1u64 << 63) - 1)).max(1)
 }
 
+fn replica_analytics_cursor_prefix(target_ns: &str) -> String {
+    format!("replica_analytics_seq:{target_ns}:")
+}
+
 fn replica_analytics_cursor_key(target_ns: &str, epoch_key: &str) -> String {
-    format!("replica_analytics_seq:{target_ns}:{epoch_key}")
+    format!("{}{epoch_key}", replica_analytics_cursor_prefix(target_ns))
 }
 
 /// Deterministic 16-hex-char namespace per remote target URL so multi-target replicas own
@@ -137,27 +147,33 @@ fn encode_replica_path(target_ns: &str, machine_id: &str, origin_path: &str) -> 
 /// Detect whether THIS target's replicated rows still exist in the local index/analytics store
 /// (so rebuilding the local index triggers a clean re-pull from seq 0, while another target's
 /// rows can never mask this target!).
-fn local_has_replicated_rows_for_prefix(paths: &Paths, prefix: &str) -> bool {
+fn local_has_replicated_rows_for_prefix(paths: &Paths, prefix: &str) -> Result<bool> {
     if !SearchIndex::exists(&paths.index) {
-        return false;
+        return Ok(false);
     }
     let db_path = analytics_path(&paths.state);
     if !db_path.exists() {
-        return false;
+        return Ok(false);
     }
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
+    let conn = rusqlite::Connection::open_with_flags(
         &db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return false;
-    };
-    let prefix_chars = prefix.chars().count() as i64;
-    conn.query_row(
-        "SELECT 1 FROM sessions WHERE substr(source_path, 1, ?2) = ?1 LIMIT 1",
-        rusqlite::params![prefix, prefix_chars],
-        |_| Ok(()),
     )
-    .is_ok()
+    .with_context(|| format!("open analytics store {}", db_path.display()))?;
+    let prefix_chars = prefix.chars().count() as i64;
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM sessions WHERE substr(source_path, 1, ?2) = ?1 LIMIT 1",
+            rusqlite::params![prefix, prefix_chars],
+            |_| Ok(()),
+        )
+        .map(|_| true)
+        .or_else(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => Ok(false),
+            other => Err(other),
+        })
+        .with_context(|| format!("query replicated rows in {}", db_path.display()))?;
+    Ok(exists)
 }
 
 fn local_has_non_hub_rows(paths: &Paths) -> bool {
@@ -198,12 +214,13 @@ fn local_has_non_hub_rows(paths: &Paths) -> bool {
 }
 
 /// Purge ONLY THIS target's replicated rows (`hub://t/<target_ns>/...`) from local Tantivy and
-/// Analytics, atomically resetting this target's analytics cursor to 0 without touching any other
-/// replica target!
+/// Analytics, atomically clearing ALL epoch-scoped analytics cursors for `target_ns` (preventing
+/// stale cursors surviving A -> B -> A resets) without touching any other replica target!
 fn purge_target_replicated_rows(
     paths: &Paths,
+    target_ns: &str,
     target_prefix: &str,
-    analytics_cursor_key: &str,
+    new_analytics_cursor_key: &str,
 ) -> Result<()> {
     let paths_to_delete = collect_hub_paths_for_prefix(paths, target_prefix)?;
     if !paths_to_delete.is_empty() && SearchIndex::exists(&paths.index) {
@@ -219,7 +236,8 @@ fn purge_target_replicated_rows(
     if db_path.exists() {
         let mut analytics = AnalyticsWriter::open(&db_path)?;
         analytics.delete_source_path_prefix(target_prefix)?;
-        analytics.set_meta(analytics_cursor_key, "0");
+        analytics.delete_meta_prefix(replica_analytics_cursor_prefix(target_ns));
+        analytics.set_meta(new_analytics_cursor_key, "0");
         analytics.flush()?;
     }
     Ok(())
@@ -317,17 +335,18 @@ pub fn pull_replica_with_identity(
 
     // Fast read-only peek BEFORE acquiring any write lock so an idle laptop does 0 disk writes
     // (not even creating/touching lock files when nothing changed!).
-    let peek_state = load_replica_state(paths);
+    let peek_state = load_replica_state(paths)?;
     let peek_target = peek_state.targets.get(&target_key);
     let peek_seq = peek_target.map(|t| t.last_seq).unwrap_or(0);
     let peek_epoch = peek_target.and_then(|t| t.server_epoch.as_deref());
     let peek_pending_reset = peek_target.is_some_and(|t| t.pending_reset);
     let peek_needs_rebuild = peek_pending_reset
-        || peek_target.is_some_and(|t| {
-            t.last_seq > 0
-                && t.has_applied_foreign_records
-                && !local_has_replicated_rows_for_prefix(paths, &target_prefix)
-        });
+        || match peek_target {
+            Some(t) if t.last_seq > 0 && t.has_applied_foreign_records => {
+                !local_has_replicated_rows_for_prefix(paths, &target_prefix)?
+            }
+            _ => false,
+        };
 
     let peek_fetch_cursor = if peek_needs_rebuild { 0 } else { peek_seq };
     let mut first_page =
@@ -384,7 +403,7 @@ pub fn pull_replica_with_identity(
     let lease = IngestLease::acquire(paths, "sync pull-replica", REPLICA_LEASE_TIMEOUT)
         .context("acquire ingest lease for sync pull-replica")?;
 
-    let mut state = load_replica_state(paths);
+    let mut state = load_replica_state(paths)?;
     let mut target = state.targets.remove(&target_key).unwrap_or_default();
 
     // If another pull updated `server_epoch` or `last_seq` while we waited for `IngestLease`,
@@ -397,10 +416,6 @@ pub fn pull_replica_with_identity(
 
     // Auto-recover if the local index was rebuilt OR the remote server_epoch changed.
     let remote_epoch_now = first_page.server_epoch.clone();
-    let prev_epoch_key = target
-        .server_epoch
-        .clone()
-        .unwrap_or_else(|| client.base_url().to_string());
     let epoch_reset = remote_epoch_now.as_deref().is_some_and(|ep| {
         target.server_epoch.is_some() && target.server_epoch.as_deref() != Some(ep)
     });
@@ -411,7 +426,7 @@ pub fn pull_replica_with_identity(
     let local_wiped = !needs_reset
         && target.last_seq > 0
         && target.has_applied_foreign_records
-        && !local_has_replicated_rows_for_prefix(paths, &target_prefix);
+        && !local_has_replicated_rows_for_prefix(paths, &target_prefix)?;
     if needs_reset || local_wiped {
         target.last_seq = 0;
         target.analytics_seq = 0;
@@ -447,16 +462,7 @@ pub fn pull_replica_with_identity(
         state_dirty = false;
     }
     if needs_reset {
-        let old_cursor_key = replica_analytics_cursor_key(&target_ns, &prev_epoch_key);
-        purge_target_replicated_rows(paths, &target_prefix, &old_cursor_key)?;
-        if analytics_cursor_key != old_cursor_key {
-            let db_path = analytics_path(&paths.state);
-            if db_path.exists() {
-                let mut analytics = AnalyticsWriter::open(&db_path)?;
-                analytics.set_meta(&analytics_cursor_key, "0");
-                analytics.flush()?;
-            }
-        }
+        purge_target_replicated_rows(paths, &target_ns, &target_prefix, &analytics_cursor_key)?;
         target.pending_reset = false;
         state.targets.insert(target_key.clone(), target.clone());
         save_replica_state(paths, &state)?;
@@ -500,12 +506,11 @@ pub fn pull_replica_with_identity(
             if target.server_epoch.is_some() && target.server_epoch.as_deref() != Some(ep.as_str())
             {
                 // Mid-pull server_epoch change: persist `pending_reset = true` BEFORE purging
-                // ONLY this target's old-epoch replicated rows, then clear `pending_reset`!
+                // ONLY this target's old-epoch replicated rows and ALL its epoch-scoped cursors!
                 epoch_restarts += 1;
                 if epoch_restarts > 3 {
                     anyhow::bail!("remote server_epoch changed repeatedly during pull-replica");
                 }
-                let old_cursor = analytics_cursor_key.clone();
                 target.server_epoch = Some(ep.clone());
                 target.pending_reset = true;
                 target.last_seq = 0;
@@ -521,7 +526,12 @@ pub fn pull_replica_with_identity(
                 state.targets.insert(target_key.clone(), target.clone());
                 save_replica_state(paths, &state)?;
 
-                purge_target_replicated_rows(paths, &target_prefix, &old_cursor)?;
+                purge_target_replicated_rows(
+                    paths,
+                    &target_ns,
+                    &target_prefix,
+                    &analytics_cursor_key,
+                )?;
                 target.pending_reset = false;
                 state.targets.insert(target_key.clone(), target.clone());
                 save_replica_state(paths, &state)?;
@@ -760,7 +770,7 @@ pub fn pull_replica_with_identity(
                 // `has_applied_foreign_records` so future idle ticks do not mistake an empty
                 // replica for a wiped local index!
                 target.has_applied_foreign_records =
-                    local_has_replicated_rows_for_prefix(paths, &target_prefix);
+                    local_has_replicated_rows_for_prefix(paths, &target_prefix)?;
             }
         }
 

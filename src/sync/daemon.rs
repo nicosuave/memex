@@ -112,11 +112,11 @@ fn run_sync_worker(paths: &Paths, interval: Duration, shutdown: &AtomicBool) {
     if !sleep_interruptible(Duration::from_secs(5).min(interval), shutdown) {
         return;
     }
-    // Pin one ephemeral identity for the lifetime of this daemon process so ephemeral mode does
-    // not mint a new UUID on every push/pull tick (avoiding duplicate machines & self-echoes!).
-    let mut ephemeral_identity: Option<MachineIdentity> = None;
+    // Pin one ephemeral UUID for the lifetime of this daemon process so ephemeral mode does not
+    // mint a new machine_id on every tick, while still honoring label updates on config reload!
+    let mut ephemeral_uuid: Option<String> = None;
     while !shutdown.load(Ordering::Relaxed) {
-        if let Err(error) = run_one_cycle(paths, &mut ephemeral_identity) {
+        if let Err(error) = run_one_cycle(paths, &mut ephemeral_uuid) {
             eprintln!("daemon sync cycle failed: {error:#}");
         }
         if !sleep_interruptible(interval, shutdown) {
@@ -125,7 +125,7 @@ fn run_sync_worker(paths: &Paths, interval: Duration, shutdown: &AtomicBool) {
     }
 }
 
-fn run_one_cycle(paths: &Paths, ephemeral_identity: &mut Option<MachineIdentity>) -> Result<()> {
+fn run_one_cycle(paths: &Paths, ephemeral_uuid: &mut Option<String>) -> Result<()> {
     let config = UserConfig::load(paths)?;
     let Some(url) = config.sync.resolved_url() else {
         return Ok(());
@@ -138,16 +138,17 @@ fn run_one_cycle(paths: &Paths, ephemeral_identity: &mut Option<MachineIdentity>
     let label = config.sync.resolved_label();
     let ephemeral = config.sync.is_ephemeral();
     let identity_override = if ephemeral {
-        if ephemeral_identity.is_none() {
-            *ephemeral_identity = Some(MachineIdentity::resolve(paths, true, label.as_deref())?);
-        }
-        ephemeral_identity.clone()
+        let mut resolved = MachineIdentity::resolve(paths, true, label.as_deref())?;
+        resolved.uuid = ephemeral_uuid.get_or_insert(resolved.uuid).clone();
+        Some(resolved)
     } else {
         None
     };
 
     let client = HubClient::new(&url, config.sync.resolved_token())?;
-    let is_cloud = client.is_cloud_backend().unwrap_or(false);
+    let is_cloud = client
+        .is_cloud_backend()
+        .context("detect sync backend via GET /v1/health")?;
     let mut first_err: Option<anyhow::Error> = None;
     if config.sync.auto_push() {
         let options = PushOptions {

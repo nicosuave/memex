@@ -117,10 +117,24 @@ impl HubClient {
                 http_req = http_req.header("Authorization", format!("Bearer {token}"));
             }
             match http_req.send_json(req) {
-                Ok(r) => {
+                Ok(mut r) => {
                     let status = r.status().as_u16();
                     if status == 409 {
-                        return Ok(None);
+                        let raw = r.body_mut().read_to_string().unwrap_or_default();
+                        let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok();
+                        let is_retryable = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("retryable").and_then(|b| b.as_bool()))
+                            .unwrap_or(false);
+                        if is_retryable {
+                            return Ok(None);
+                        }
+                        let msg = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("error").and_then(|e| e.as_str()))
+                            .map(ToString::to_string)
+                            .unwrap_or(raw);
+                        bail!("hub POST /v1/cloud/compact/commit rejected (HTTP 409): {msg}");
                     }
                     if (200..300).contains(&status) {
                         return Ok(Some(parse_json_body(r)?));

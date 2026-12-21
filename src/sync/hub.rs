@@ -21,22 +21,26 @@ use super::vectors::VectorShardRef;
 use crate::analytics::{AnalyticsStore, AnalyticsWriter, analytics_path};
 use crate::config::{Paths, UserConfig};
 use crate::index::{QueryOptions, SearchIndex, SessionScopeKey};
+use crate::lease::IngestLease;
+use crate::session_meta::session_meta_path;
 use crate::types::{Record, SourceFilter, SourceKind};
 use anyhow::{Context, Result, anyhow, bail};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use subtle::ConstantTimeEq;
 
 /// Maximum HTTP request body size accepted by the hub (256 MiB for large compressed pushes/blobs).
 const MAX_HUB_BODY_BYTES: usize = 256 * 1024 * 1024;
@@ -142,6 +146,10 @@ pub struct CloudCompactCommitResponse {
     pub peers_merged: usize,
     pub retired_segments_deleted: usize,
     pub retired_objects_deleted: usize,
+    #[serde(default)]
+    pub generation: Option<u64>,
+    #[serde(default)]
+    pub segments_after: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -590,10 +598,11 @@ fn init_hub_schema(conn: &mut Connection) -> Result<()> {
 #[derive(Clone)]
 pub struct Hub {
     inner: Arc<HubInner>,
-    /// Held outside `HubInner` so dropping all `Hub` handles closes the channel and exits
-    /// the background writer thread cleanly without an `Arc` reference cycle. `None` when
-    /// opened in catalog-only mode (`Hub::open_catalog_only`) for token CLI commands.
-    push_tx: Option<std::sync::mpsc::SyncSender<PushJob>>,
+    /// Held outside `HubInner` (never referenced by the worker thread!) so dropping all `Hub`
+    /// handles closes the channel and exits the background writer thread cleanly without an
+    /// `Arc` reference cycle. Shared via `Arc<Mutex<Option<_>>>` so `shutdown_and_drain()` can
+    /// close admission across every clone before joining the worker thread.
+    push_tx: Arc<Mutex<Option<std::sync::mpsc::SyncSender<PushJob>>>>,
 }
 
 struct PushJob {
@@ -608,12 +617,14 @@ struct HubInner {
     index_dir: PathBuf,
     db: Mutex<Connection>,
     write_lock: Mutex<()>,
+    worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     auth_enabled: bool,
     mirror: Option<RemoteStore>,
-    /// Exclusive cross-process writer lock (`<hub_dir>/serve.lock`), acquired BEFORE opening
-    /// mutable projections or replaying `record_log`, and held until BOTH the HTTP server and
-    /// background commit worker thread have exited and dropped their last `Arc<HubInner>`.
+    /// Exclusive cross-process writer lock (`<hub_dir>/serve.lock`) + `IngestLease`, acquired
+    /// BEFORE opening mutable projections or replaying `record_log`, and held until BOTH the
+    /// HTTP server and background commit worker thread have exited.
     _serve_lock: Option<fs::File>,
+    _ingest_lease: Option<IngestLease>,
 }
 
 /// Deterministic non-zero `doc_id` derived from `(record_log.seq, record_idx)` so replaying
@@ -822,6 +833,10 @@ impl HubInner {
             }
 
             let old_tantivy_seq = tantivy_seq;
+            // Track any incremental `record_log.seq` whose doc was ALREADY present in Tantivy
+            // (e.g., crash AFTER Tantivy published but BEFORE `tantivy_applied_seq` advanced!)
+            // so Analytics recovery recomputes those scopes cleanly instead of double-counting!
+            let mut tantivy_already_had_seqs: HashSet<i64> = HashSet::new();
             // 1. Catch up Tantivy projection.
             if batch_max_seq > tantivy_seq {
                 let index = SearchIndex::open_or_create_for_continuous_ingest(&self.index_dir)
@@ -910,6 +925,7 @@ impl HubInner {
                                 .map_err(ApiError::internal)?
                                 .is_some()
                         {
+                            tantivy_already_had_seqs.insert(row.seq);
                             continue;
                         }
                         rec.doc_id = doc_id;
@@ -935,15 +951,17 @@ impl HubInner {
 
             // 2. Catch up Analytics projection independently in ONE atomic SQLite transaction
             //    (staged deletes + session upserts + `hub_analytics_applied_seq` + `analytics_complete`)!
-            //    ONLY incremental rows with `row.seq <= old_tantivy_seq` (genuine crash/backfill
-            //    recovery where Tantivy was ALREADY ahead of Analytics!) inspect Tantivy and
-            //    recompute their scopes; normal live incremental appends stay O(1)!
+            //    ONLY incremental rows with `row.seq <= old_tantivy_seq` OR whose doc was already
+            //    discovered in Tantivy during Step 1 (genuine crash/backfill recovery!) inspect
+            //    Tantivy and recompute their scopes; normal live incremental appends stay O(1)!
             if batch_max_seq > analytics_seq {
                 let mut analytics =
                     AnalyticsWriter::open(&analytics_db).map_err(ApiError::internal)?;
-                let needs_tantivy_recovery_check = batch
-                    .iter()
-                    .any(|r| r.seq > analytics_seq && r.seq <= old_tantivy_seq && r.incremental);
+                let needs_tantivy_recovery_check = batch.iter().any(|r| {
+                    r.seq > analytics_seq
+                        && r.incremental
+                        && (r.seq <= old_tantivy_seq || tantivy_already_had_seqs.contains(&r.seq))
+                });
                 let tantivy_index = if needs_tantivy_recovery_check {
                     Some(SearchIndex::open_existing(&self.index_dir).map_err(ApiError::internal)?)
                 } else {
@@ -1028,7 +1046,8 @@ impl HubInner {
                                 hub_path.clone(),
                             ));
                         if row.incremental
-                            && row.seq <= old_tantivy_seq
+                            && (row.seq <= old_tantivy_seq
+                                || tantivy_already_had_seqs.contains(&row.seq))
                             && !was_invalidated_here
                             && let Some(ref idx) = tantivy_index
                             && idx
@@ -1194,9 +1213,13 @@ impl HubInner {
                         continue;
                     }
                     if let Ok(resp) = serde_json::from_str::<HubPushResponse>(&json) {
-                        // Guarantee projections are caught up to the journal before returning cached success!
-                        match self.catch_up_projections_locked() {
-                            Ok(_) => {
+                        // Guarantee projections & volume durability are caught up before returning
+                        // cached success!
+                        let recover_res = self
+                            .catch_up_projections_locked()
+                            .and_then(|_| self.persist_volume_state());
+                        match recover_res {
+                            Ok(()) => {
                                 let _ = job.reply.send(Ok(resp));
                             }
                             Err(err) => {
@@ -1847,18 +1870,22 @@ impl HubInner {
             Ok(())
         })();
 
-        // 4. Drive Tantivy & Analytics projections from the committed SQLite journal!
-        let proj_res = match db_commit_res {
-            Ok(()) => self.catch_up_projections_locked(),
-            Err(err) => Err(err),
-        };
-
-        // Checkpoint SQLite WAL BEFORE replying 200 OK when volume sync is enabled so
-        // volume-backed deployments (e.g. Modal Volumes v2) never expose uncommitted WAL frames
-        // after an acknowledged push.
-        if proj_res.is_ok() && volume_sync_enabled() {
-            self.checkpoint_sqlite_for_volume();
-        }
+        // 4. Drive Tantivy & Analytics projections, merge `session-metadata.sqlite`, and
+        //    checkpoint + commit Modal/volume state ALL BEFORE replying 200 OK!
+        let proj_res: Result<bool, ApiError> = (|| {
+            db_commit_res?;
+            let published = self.catch_up_projections_locked()?;
+            for item in &prepared {
+                if let Some(meta) = &item.metadata
+                    && !meta.session_meta.is_empty()
+                {
+                    merge_session_meta(&self.hub_paths, &meta.session_meta)
+                        .map_err(ApiError::internal)?;
+                }
+            }
+            self.persist_volume_state()?;
+            Ok(published)
+        })();
 
         let mut needs_post_commit_maintenance = false;
         for item in prepared {
@@ -1878,24 +1905,25 @@ impl HubInner {
                     }
                 }
             }
-            if let Some(meta) = &item.metadata
-                && !meta.session_meta.is_empty()
-            {
-                let _ = merge_session_meta(&self.hub_paths, &meta.session_meta);
-            }
             if let Some(mirror) = &self.mirror {
-                let mirror_manifest = super::manifest::MachineManifest {
-                    format: super::manifest::MANIFEST_FORMAT,
-                    encoding: super::manifest::ENCODING_ZSTD.to_string(),
-                    machine_id: item.machine_id.clone(),
-                    label: item.label.clone(),
-                    group: item.group.clone(),
-                    ephemeral: item.ephemeral,
-                    updated_ms: now,
-                    sessions: item.sessions.clone(),
-                };
-                if let Ok(json) = serde_json::to_vec(&mirror_manifest) {
-                    let _ = mirror.put(&super::manifest::manifest_key(&item.machine_id), json);
+                // Build the S3 mirror manifest from the COMPLETE committed SQLite catalog for
+                // this machine (never just `item.sessions`!), so partial pushes that deferred
+                // active sessions never overwrite the mirror manifest with an incomplete corpus!
+                let full_sessions = self.load_machine_sessions_for_mirror(&item.machine_id);
+                if let Ok(sessions_for_mirror) = full_sessions {
+                    let mirror_manifest = super::manifest::MachineManifest {
+                        format: super::manifest::MANIFEST_FORMAT,
+                        encoding: super::manifest::ENCODING_ZSTD.to_string(),
+                        machine_id: item.machine_id.clone(),
+                        label: item.label.clone(),
+                        group: item.group.clone(),
+                        ephemeral: item.ephemeral,
+                        updated_ms: now,
+                        sessions: sessions_for_mirror,
+                    };
+                    if let Ok(json) = serde_json::to_vec(&mirror_manifest) {
+                        let _ = mirror.put(&super::manifest::manifest_key(&item.machine_id), json);
+                    }
                 }
             }
             let resp = HubPushResponse {
@@ -1974,20 +2002,22 @@ impl Hub {
             vectors_dir,
             db: Mutex::new(conn),
             write_lock: Mutex::new(()),
+            worker_handle: Mutex::new(None),
             auth_enabled,
             mirror: None,
             _serve_lock: None,
+            _ingest_lease: None,
         });
         Ok(Self {
             inner,
-            push_tx: None,
+            push_tx: Arc::new(Mutex::new(None)),
         })
     }
 
-    /// Open a full serving Hub: acquires the exclusive cross-process `<hub_dir>/serve.lock`
-    /// FIRST before touching mutable projections, replaying `record_log`, or spawning the commit
-    /// worker. The lock stays held on `HubInner` until BOTH the HTTP server and commit worker
-    /// have completely exited.
+    /// Open a full serving Hub: acquires BOTH the exclusive cross-process `<hub_dir>/serve.lock`
+    /// AND the Hub projection directory's `IngestLease` FIRST before touching mutable projections,
+    /// replaying `record_log`, or spawning the commit worker. Both locks stay held until the HTTP
+    /// server and commit worker have completely exited.
     pub fn open(paths: &Paths, auth_enabled: bool, mirror: Option<RemoteStore>) -> Result<Self> {
         let dir = hub_dir(paths);
         let hub_paths = Paths::new(Some(dir.clone()))?;
@@ -2006,6 +2036,11 @@ impl Hub {
                 lock_path.display()
             )
         })?;
+        // Coordinate with `memex analytics backfill` / `memex index` targeting the Hub projection
+        // directory so external backfill can never race with live Hub projection updates.
+        let ingest_lease =
+            IngestLease::acquire(&hub_paths, "sync hub", std::time::Duration::from_secs(0))
+                .context("acquire ingest lease for sync hub projections")?;
 
         let blobs_dir = dir.join("blobs");
         fs::create_dir_all(&blobs_dir)?;
@@ -2021,9 +2056,11 @@ impl Hub {
             vectors_dir,
             db: Mutex::new(conn),
             write_lock: Mutex::new(()),
+            worker_handle: Mutex::new(None),
             auth_enabled,
             mirror,
             _serve_lock: Some(serve_lock),
+            _ingest_lease: Some(ingest_lease),
         });
 
         // Recover any committed SQLite journal entries that crashed before Tantivy/Analytics
@@ -2033,14 +2070,14 @@ impl Hub {
             inner
                 .catch_up_projections_locked()
                 .map_err(|e| anyhow!("hub startup projection recovery failed: {}", e.message))?;
-            if volume_sync_enabled() {
-                inner.checkpoint_sqlite_for_volume();
-            }
+            inner
+                .persist_volume_state()
+                .map_err(|e| anyhow!("hub startup volume persistence failed: {}", e.message))?;
         }
 
         let (push_tx, push_rx) = std::sync::mpsc::sync_channel::<PushJob>(256);
         let worker_inner = Arc::clone(&inner);
-        std::thread::Builder::new()
+        let worker_handle = std::thread::Builder::new()
             .name("memex-hub-writer".to_string())
             .spawn(move || {
                 while let Ok(first) = push_rx.recv() {
@@ -2055,10 +2092,11 @@ impl Hub {
                 }
             })
             .context("spawn hub commit worker")?;
+        *inner.worker_handle.lock().expect("worker handle") = Some(worker_handle);
 
         Ok(Self {
             inner,
-            push_tx: Some(push_tx),
+            push_tx: Arc::new(Mutex::new(Some(push_tx))),
         })
     }
 
@@ -2068,19 +2106,55 @@ impl Hub {
         if !self.inner.auth_enabled || env_bootstrap_token().is_some() {
             return Ok(None);
         }
-        let conn = self.inner.db.lock().expect("hub db");
-        if count_active_tokens(&conn)? == 0 {
-            let created = create_token(&conn, "bootstrap-admin", TokenRole::Admin, None, None)?;
-            return Ok(Some(created));
+        let created = {
+            let conn = self.inner.db.lock().expect("hub db");
+            if count_active_tokens(&conn)? == 0 {
+                Some(create_token(
+                    &conn,
+                    "bootstrap-admin",
+                    TokenRole::Admin,
+                    None,
+                    None,
+                )?)
+            } else {
+                None
+            }
+        };
+        if created.is_some() {
+            let _guard = self.inner.write_lock.lock().expect("hub write lock");
+            self.inner
+                .persist_volume_state()
+                .map_err(|e| anyhow!("bootstrap token persistence failed: {}", e.message))?;
         }
-        Ok(None)
+        Ok(created)
     }
 
-    /// Checkpoint `hub.sqlite` and `analytics.sqlite` (`PRAGMA wal_checkpoint(TRUNCATE)`) so
-    /// volume-backed deployments (e.g. Modal Volumes v2) always snapshot self-contained SQLite
-    /// files without dangling `-wal` frames.
-    pub fn checkpoint_sqlite_for_volume(&self) {
-        self.inner.checkpoint_sqlite_for_volume();
+    /// Checkpoint all Hub SQLite stores (`hub.sqlite`, `analytics.sqlite`,
+    /// `session-metadata.sqlite`) with verified `(busy == 0, log == 0)` and trigger the
+    /// synchronous volume commit hook if configured.
+    pub fn checkpoint_sqlite_for_volume(&self) -> Result<()> {
+        self.inner
+            .persist_volume_state()
+            .map_err(|e| anyhow!("{}", e.message))
+    }
+
+    /// Stop accepting new pushes, drain and join the commit worker thread completely, and run a
+    /// verified final SQLite WAL checkpoint + volume commit under `write_lock`.
+    pub fn shutdown_and_drain(&self) -> Result<()> {
+        self.push_tx.lock().expect("push_tx").take();
+        if let Some(handle) = self
+            .inner
+            .worker_handle
+            .lock()
+            .expect("worker handle")
+            .take()
+        {
+            let _ = handle.join();
+        }
+        let _guard = self.inner.write_lock.lock().expect("hub write lock");
+        self.inner
+            .persist_volume_state()
+            .map_err(|e| anyhow!("{}", e.message))
     }
 
     pub fn create_token(
@@ -2090,8 +2164,15 @@ impl Hub {
         group: Option<&str>,
         machine_id: Option<&str>,
     ) -> Result<CreatedToken> {
-        let conn = self.inner.db.lock().expect("hub db");
-        create_token(&conn, name, role, group, machine_id)
+        let _guard = self.inner.write_lock.lock().expect("hub write lock");
+        let created = {
+            let conn = self.inner.db.lock().expect("hub db");
+            create_token(&conn, name, role, group, machine_id)?
+        };
+        self.inner
+            .persist_volume_state()
+            .map_err(|e| anyhow!("token create volume persistence failed: {}", e.message))?;
+        Ok(created)
     }
 
     pub fn list_tokens(&self) -> Result<Vec<TokenRecord>> {
@@ -2100,8 +2181,17 @@ impl Hub {
     }
 
     pub fn revoke_token(&self, selector: &str) -> Result<usize> {
-        let conn = self.inner.db.lock().expect("hub db");
-        revoke_token(&conn, selector)
+        let _guard = self.inner.write_lock.lock().expect("hub write lock");
+        let count = {
+            let conn = self.inner.db.lock().expect("hub db");
+            revoke_token(&conn, selector)?
+        };
+        if count > 0 {
+            self.inner
+                .persist_volume_state()
+                .map_err(|e| anyhow!("token revoke volume persistence failed: {}", e.message))?;
+        }
+        Ok(count)
     }
 
     fn blob_path(&self, sha256: &str) -> Result<PathBuf> {
@@ -2225,28 +2315,29 @@ impl Hub {
                 shard.shard_sha, shard.shard_sha
             )));
         }
-        let conn = self.inner.db.lock().expect("hub db");
-        conn.execute(
-            "INSERT OR REPLACE INTO vector_shards
-             (shard_sha, model, dimensions, r2_key, vector_count, created_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                shard.shard_sha,
-                shard.model,
-                shard.dimensions as i64,
-                shard.r2_key,
-                shard.vector_count as i64,
-                if shard.created_ms > 0 {
-                    shard.created_ms
-                } else {
-                    super::now_ms()
-                },
-            ],
-        )
-        .map_err(|e| ApiError::internal(e.into()))?;
-        if volume_sync_enabled() {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let _guard = self.inner.write_lock.lock().expect("hub write lock");
+        {
+            let conn = self.inner.db.lock().expect("hub db");
+            conn.execute(
+                "INSERT OR REPLACE INTO vector_shards
+                 (shard_sha, model, dimensions, r2_key, vector_count, created_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    shard.shard_sha,
+                    shard.model,
+                    shard.dimensions as i64,
+                    shard.r2_key,
+                    shard.vector_count as i64,
+                    if shard.created_ms > 0 {
+                        shard.created_ms
+                    } else {
+                        super::now_ms()
+                    },
+                ],
+            )
+            .map_err(|e| ApiError::internal(e.into()))?;
         }
+        self.inner.persist_volume_state()?;
         Ok(())
     }
 
@@ -2295,7 +2386,8 @@ impl Hub {
         };
         if needs_drain && self.inner._serve_lock.is_some() {
             let _guard = self.inner.write_lock.lock().expect("hub write lock");
-            let _ = self.inner.catch_up_projections_locked();
+            self.inner.catch_up_projections_locked()?;
+            self.inner.persist_volume_state()?;
         }
 
         let conn = self.inner.db.lock().expect("hub db");
@@ -2398,6 +2490,9 @@ impl Hub {
             }
         }
         tx.commit().map_err(|e| ApiError::internal(e.into()))?;
+        if volume_sync_enabled() {
+            checkpoint_sqlite_conn(&conn, "hub.sqlite")?;
+        }
         Ok(())
     }
 
@@ -2411,7 +2506,7 @@ impl Hub {
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or_else(|| ApiError::unauthorized("missing Bearer token"))?;
         if let Some(expected) = env_bootstrap_token()
-            && constant_time_eq(header.as_bytes(), expected.as_bytes())
+            && constant_time_token_eq(header, &expected)
         {
             return Ok(Some(TokenRecord {
                 id: "bootstrap".to_string(),
@@ -2428,6 +2523,9 @@ impl Hub {
         let token = authenticate_token(&conn, header)
             .map_err(ApiError::internal)?
             .ok_or_else(|| ApiError::unauthorized("invalid or revoked token"))?;
+        if volume_sync_enabled() && conn.changes() > 0 {
+            checkpoint_sqlite_conn(&conn, "hub.sqlite")?;
+        }
         Ok(Some(token))
     }
 
@@ -2499,14 +2597,16 @@ impl Hub {
             .map_err(ApiError::bad_request)?;
         let tx_chan = self
             .push_tx
-            .as_ref()
-            .ok_or_else(|| ApiError::internal(anyhow!("hub opened in catalog-only mode")))?;
+            .lock()
+            .expect("push_tx")
+            .clone()
+            .ok_or_else(|| ApiError::service_unavailable("hub is shutting down or catalog-only"))?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx_chan
             .send(PushJob { req, reply: tx })
-            .map_err(|_| ApiError::internal(anyhow!("hub commit worker stopped")))?;
+            .map_err(|_| ApiError::service_unavailable("hub commit worker stopped"))?;
         rx.await
-            .map_err(|_| ApiError::internal(anyhow!("hub commit worker dropped reply")))?
+            .map_err(|_| ApiError::service_unavailable("hub commit worker dropped reply"))?
     }
 
     fn handle_rpc(&self, body: &[u8]) -> Result<Vec<u8>, ApiError> {
@@ -2937,6 +3037,7 @@ impl Hub {
                 && let Ok(report) = serde_json::from_str::<PruneReport>(&json)
             {
                 self.inner.catch_up_projections_locked()?;
+                self.inner.persist_volume_state()?;
                 return Ok(report);
             }
         }
@@ -3023,6 +3124,9 @@ impl Hub {
                     params![oid, resp_json, super::now_ms()],
                 )
                 .map_err(|e| ApiError::internal(e.into()))?;
+            }
+            if !req.dry_run {
+                self.inner.persist_volume_state()?;
             }
             return Ok(report);
         }
@@ -3230,9 +3334,7 @@ impl Hub {
             if !victims.is_empty() {
                 self.inner.catch_up_projections_locked()?;
             }
-            if volume_sync_enabled() {
-                self.inner.checkpoint_sqlite_for_volume();
-            }
+            self.inner.persist_volume_state()?;
         }
 
         Ok(report)
@@ -3529,6 +3631,8 @@ pub fn build_router(hub: Hub) -> Router {
         .route("/v1/sessions/files", get(api_session_files))
         .route("/v1/machines", get(api_machines))
         .route("/v1/prune", post(api_prune))
+        .route("/v1/tokens", get(api_list_tokens).post(api_create_token))
+        .route("/v1/tokens/{selector}", delete(api_revoke_token))
         .layer(DefaultBodyLimit::max(MAX_HUB_BODY_BYTES))
         .with_state(hub)
 }
@@ -3561,6 +3665,7 @@ pub fn spawn_background(hub: Hub, listen: SocketAddr) -> Result<RunningHub> {
         .with_context(|| format!("bind sync hub on {listen}"))?;
     std_listener.set_nonblocking(true)?;
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_hub = hub.clone();
     let handle = std::thread::Builder::new()
         .name("memex-sync-hub".to_string())
         .spawn(move || {
@@ -3574,6 +3679,7 @@ pub fn spawn_background(hub: Hub, listen: SocketAddr) -> Result<RunningHub> {
                         let _ = rx.await;
                     })
                     .await;
+                let _ = shutdown_hub.shutdown_and_drain();
             });
         })
         .context("spawn background sync hub")?;
@@ -3583,19 +3689,134 @@ pub fn spawn_background(hub: Hub, listen: SocketAddr) -> Result<RunningHub> {
     })
 }
 
-/// Bind and serve the Memex Sync Hub until Ctrl-C / SIGTERM. `hub` already owns
-/// `<hub_dir>/serve.lock` on `HubInner`, which stays held until the server and commit worker exit.
+fn checkpoint_sqlite_conn(conn: &Connection, label: &str) -> Result<(), ApiError> {
+    let mut last_busy = 0i64;
+    let mut last_log = 0i64;
+    let mut last_checkpointed = 0i64;
+    for attempt in 0..20 {
+        let (busy, log, checkpointed): (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| {
+                ApiError::internal(anyhow!("SQLite WAL checkpoint failed for {label}: {e}"))
+            })?;
+        last_busy = busy;
+        last_log = log;
+        last_checkpointed = checkpointed;
+        if busy == 0 && log == 0 {
+            return Ok(());
+        }
+        if attempt < 19 {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    Err(ApiError::internal(anyhow!(
+        "SQLite WAL checkpoint incomplete for {label}: busy={last_busy}, log={last_log}, checkpointed={last_checkpointed}"
+    )))
+}
+
 impl HubInner {
-    fn checkpoint_sqlite_for_volume(&self) {
-        if let Ok(conn) = self.db.lock() {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    fn load_machine_sessions_for_mirror(&self, machine_id: &str) -> Result<Vec<ArchivedSession>> {
+        let conn = self.db.lock().expect("hub db");
+        let mut stmt = conn.prepare(
+            "SELECT source, session_id, title, project, cwd, conversation_kind, parent_session_id,
+                    started_at, last_at, message_count, files_json
+             FROM sessions
+             WHERE machine_id = ?1
+             ORDER BY last_at DESC, source ASC, session_id ASC",
+        )?;
+        let rows = stmt.query_map(params![machine_id], |row| {
+            let files_json: String = row.get(10)?;
+            let files: Vec<ArchivedFile> = serde_json::from_str(&files_json).unwrap_or_default();
+            Ok(ArchivedSession {
+                source: row.get(0)?,
+                session_id: row.get(1)?,
+                title: row.get(2)?,
+                project: row.get(3)?,
+                repo_project: None,
+                git_root: None,
+                git_common_dir: None,
+                cwd: row.get(4)?,
+                conversation_kind: row.get(5)?,
+                parent_session_id: row.get(6)?,
+                started_at: row.get::<_, i64>(7)?.max(0) as u64,
+                last_at: row.get::<_, i64>(8)?.max(0) as u64,
+                message_count: row.get::<_, i64>(9)?.max(0) as u64,
+                files,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    fn checkpoint_all_sqlite(&self) -> Result<(), ApiError> {
+        {
+            let conn = self.db.lock().expect("hub db");
+            checkpoint_sqlite_conn(&conn, "hub.sqlite")?;
         }
         let an_db = analytics_path(&self.hub_paths.state);
-        if an_db.exists()
-            && let Ok(conn) = Connection::open(&an_db)
-        {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        if an_db.exists() {
+            let conn = Connection::open(&an_db).map_err(|e| {
+                ApiError::internal(anyhow!("open analytics.sqlite for checkpoint: {e}"))
+            })?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .map_err(|e| ApiError::internal(e.into()))?;
+            checkpoint_sqlite_conn(&conn, "analytics.sqlite")?;
         }
+        let meta_db = session_meta_path(&self.hub_paths.state);
+        if meta_db.exists() {
+            let conn = Connection::open(&meta_db).map_err(|e| {
+                ApiError::internal(anyhow!("open session-metadata.sqlite for checkpoint: {e}"))
+            })?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .map_err(|e| ApiError::internal(e.into()))?;
+            checkpoint_sqlite_conn(&conn, "session-metadata.sqlite")?;
+        }
+        Ok(())
+    }
+
+    fn notify_volume_commit_hook(&self) -> Result<(), ApiError> {
+        let Some(url) = volume_commit_url() else {
+            return Ok(());
+        };
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(15)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let mut req = agent.post(&url);
+        if let Some(secret) = volume_commit_secret() {
+            req = req.header("Authorization", &format!("Bearer {secret}"));
+        }
+        let mut resp = req.send_empty().map_err(|e| {
+            ApiError::service_unavailable(format!("modal volume commit hook failed: {e}"))
+        })?;
+        let status = resp.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let body = resp.body_mut().read_to_string().unwrap_or_default();
+        if status == 503 {
+            return Err(ApiError::service_unavailable(format!(
+                "modal volume commit rejected (503): {body}"
+            )));
+        }
+        Err(ApiError::internal(anyhow!(
+            "modal volume commit hook returned HTTP {status}: {body}"
+        )))
+    }
+
+    fn persist_volume_state(&self) -> Result<(), ApiError> {
+        if !volume_sync_enabled() && volume_commit_url().is_none() {
+            return Ok(());
+        }
+        self.checkpoint_all_sqlite()?;
+        self.notify_volume_commit_hook()?;
+        Ok(())
     }
 }
 
@@ -3605,6 +3826,20 @@ fn volume_sync_enabled() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+fn volume_commit_url() -> Option<String> {
+    std::env::var("MEMEX_HUB_VOLUME_COMMIT_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn volume_commit_secret() -> Option<String> {
+    std::env::var("MEMEX_HUB_VOLUME_COMMIT_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn env_bootstrap_token() -> Option<String> {
     std::env::var("MEMEX_HUB_BOOTSTRAP_TOKEN")
         .ok()
@@ -3612,15 +3847,11 @@ fn env_bootstrap_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+fn constant_time_token_eq(a: &str, b: &str) -> bool {
+    // Hash both inputs first so length differences never leak via timing, then compare with `subtle`.
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    da.as_slice().ct_eq(db.as_slice()).unwrap_u8() == 1
 }
 
 pub fn serve_blocking(hub: Hub, listen: SocketAddr) -> Result<()> {
@@ -3633,17 +3864,16 @@ pub fn serve_blocking(hub: Hub, listen: SocketAddr) -> Result<()> {
             .await
             .with_context(|| format!("bind sync hub on {listen}"))?;
         let router = build_router(hub);
-        let res = axum::serve(listener, router)
+        let serve_res = axum::serve(listener, router)
             .with_graceful_shutdown(wait_for_shutdown_signal())
             .await
             .context("serve sync hub");
-        // Wait for any in-flight commit batch to finish, then checkpoint SQLite WAL cleanly
-        // on shutdown (critical for Modal Volumes v2 & Docker!).
-        {
-            let _guard = shutdown_hub.inner.write_lock.lock();
-            shutdown_hub.checkpoint_sqlite_for_volume();
-        }
-        res
+        // Stop push admission, drain & join commit worker, then checkpoint + commit volume cleanly.
+        let shutdown_res = shutdown_hub
+            .shutdown_and_drain()
+            .context("drain commit worker and checkpoint SQLite on shutdown");
+        serve_res?;
+        shutdown_res
     })
 }
 
@@ -3707,6 +3937,13 @@ impl ApiError {
     fn conflict(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
+            message: msg.into(),
+        }
+    }
+
+    fn service_unavailable(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
             message: msg.into(),
         }
     }
@@ -3962,6 +4199,78 @@ async fn api_prune(
         return Err(ApiError::forbidden("prune requires an admin token"));
     }
     Ok(Json(hub.handle_prune(req)?))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateTokenRequest {
+    name: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    machine_id: Option<String>,
+}
+
+async fn api_list_tokens(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<TokenRecord>>, ApiError> {
+    let token = hub.auth(&headers)?;
+    if let Some(t) = token
+        && !t.role.can_admin()
+    {
+        return Err(ApiError::forbidden(
+            "listing tokens requires an admin token",
+        ));
+    }
+    let tokens = hub.list_tokens().map_err(ApiError::internal)?;
+    Ok(Json(tokens))
+}
+
+async fn api_create_token(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(req): Json<CreateTokenRequest>,
+) -> Result<Json<CreatedToken>, ApiError> {
+    let token = hub.auth(&headers)?;
+    if let Some(t) = token
+        && !t.role.can_admin()
+    {
+        return Err(ApiError::forbidden(
+            "creating tokens requires an admin token",
+        ));
+    }
+    let role = match req.role.as_deref() {
+        Some(raw) => TokenRole::parse(raw).map_err(ApiError::bad_request)?,
+        None => TokenRole::Sandbox,
+    };
+    let created = hub
+        .create_token(
+            &req.name,
+            role,
+            req.group.as_deref(),
+            req.machine_id.as_deref(),
+        )
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(created))
+}
+
+async fn api_revoke_token(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    AxumPath(selector): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let token = hub.auth(&headers)?;
+    if let Some(t) = token
+        && !t.role.can_admin()
+    {
+        return Err(ApiError::forbidden(
+            "revoking tokens requires an admin token",
+        ));
+    }
+    let revoked = hub.revoke_token(&selector).map_err(ApiError::bad_request)?;
+    Ok(Json(serde_json::json!({ "revoked": revoked })))
 }
 
 fn validate_sha256(sha: &str) -> Result<()> {

@@ -3544,9 +3544,10 @@ assert.equal(sweepBStatus, 409, "overlapping sweep B MUST be rejected with 409")
 
 // Probe 3 (P0.2): Publish s1, prune, zero-grace compact away s1, replay original initial push s1 -> MUST return 409!
 const sha3 = "3".repeat(64);
+const seg1Id = "00000000000000000000000000000001";
 assert.equal((await call("PUT", `/v1/blobs/${{sha3}}`, new Uint8Array([7, 8, 9]))).status, 204);
-await r2.put("tenants/default/index/segments/seg1/data.bin", new Uint8Array([1]));
-await r2.put("tenants/default/index/hotcache/seg1.zst", new Uint8Array([2]));
+await r2.put(`tenants/default/index/segments/${{seg1Id}}/${{seg1Id}}.store`, new Uint8Array([1]));
+await r2.put(`tenants/default/index/hotcache/${{seg1Id}}.zst`, new Uint8Array([2]));
 const initBody = {{
   op_id: "op_init_s1",
   machine_id: "m_resurrect",
@@ -3555,7 +3556,7 @@ const initBody = {{
   schema_fingerprint: "sf_v1",
   sessions: [{{ source: "claude", session_id: "s1", files: [{{ origin_path: "/a", sha256: sha3, raw_size: 3 }}] }}],
   session_records: [{{ source: "claude", session_id: "s1", fingerprint: "fp1", records: [{{ text: "hello" }}] }}],
-  segment: {{ segment_id: "seg1", segment_meta: {{ segment_id: "seg1" }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/hotcache/seg1.zst", hotcache_bytes: 1 }},
+  segment: {{ segment_id: seg1Id, segment_meta: {{ segment_id: seg1Id, max_doc: 1 }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ [`${{seg1Id}}.store`]: 1 }}, hotcache_key: `index/hotcache/${{seg1Id}}.zst`, hotcache_bytes: 1 }},
 }};
 const p1 = await call("POST", "/v1/cloud/push", initBody);
 assert.equal(p1.status, 200);
@@ -3569,7 +3570,7 @@ const idxNow = await (await call("GET", "/v1/cloud/index")).json();
 const comp = await call("POST", "/v1/cloud/compact/commit", {{
   base_generation: idxNow.generation,
   schema_fingerprint: "sf_v1",
-  peer_ids: ["seg1"],
+  peer_ids: [seg1Id],
   merged_segment: null,
   allow_empty_merge: true,
   gc_grace_ms: 0,
@@ -3831,8 +3832,30 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
   const {{ r2, call }} = makeHarness();
   const sha = "c".repeat(64);
   assert.equal((await call("PUT", `/v1/blobs/${{sha}}`, new Uint8Array([9, 9]))).status, 204);
-  await r2.put("tenants/default/index/segments/seg_live/data.bin", new Uint8Array([1]));
-  await r2.put("tenants/default/index/hotcache/seg_live.zst", new Uint8Array([2]));
+  const segLiveId = "00000000000000000000000000000011";
+  const segMissingId = "00000000000000000000000000000022";
+  const segBadlenId = "00000000000000000000000000000033";
+  const segOtherId = "00000000000000000000000000000044";
+  const segUnkId = "00000000000000000000000000000055";
+  const segMixedId = "00000000000000000000000000000066";
+  const segFullTombOutId = "00000000000000000000000000000077";
+  const mkSeg = (id, maxDoc = 1, storeSize = 1, extra = {{}}) => ({{
+    segment_id: id,
+    segment_meta: {{ segment_id: id, max_doc: maxDoc }},
+    max_doc: maxDoc,
+    total_bytes: storeSize,
+    added_gen: 0,
+    added_ms: 0,
+    files: {{ [`${{id}}.store`]: storeSize }},
+    hotcache_key: `index/hotcache/${{id}}.zst`,
+    hotcache_bytes: 1,
+    ...extra,
+  }});
+  assert.equal((await call("PUT", `/v1/r2/index/segments/${{segLiveId}}/${{segLiveId}}.store`, new Uint8Array([1]))).status, 204);
+  // Byte-identical retry of immutable segment file returns 204; same-length different bytes MUST return 409!
+  assert.equal((await call("PUT", `/v1/r2/index/segments/${{segLiveId}}/${{segLiveId}}.store`, new Uint8Array([1]))).status, 204);
+  assert.equal((await call("PUT", `/v1/r2/index/segments/${{segLiveId}}/${{segLiveId}}.store`, new Uint8Array([9]))).status, 409, "overwriting live .store with different same-length bytes MUST return 409");
+  assert.equal((await call("PUT", `/v1/r2/index/hotcache/${{segLiveId}}.zst`, new Uint8Array([2]))).status, 204);
   const pInit = await call("POST", "/v1/cloud/push", {{
     op_id: "op_init_reuse",
     machine_id: "m_reuse",
@@ -3842,7 +3865,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     sessions: [{{ source: "claude", session_id: "s1", project: "orig_proj", files: [{{ origin_path: "/x", sha256: sha, raw_size: 2 }}] }}],
     session_records: [{{ source: "claude", session_id: "s1", fingerprint: "fp1", incremental: false, records: [{{ source_path: "/x", text: "hello" }}] }}],
     metadata: {{ session_meta: {{ projects: [{{ machine_id: "m_reuse", source: "claude", session_id: "s1", project: "assigned_proj", updated_at: 100, deleted: false }}], tags: [] }} }},
-    segment: {{ segment_id: "seg_live", segment_meta: {{ segment_id: "seg_live" }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/hotcache/seg_live.zst", hotcache_bytes: 1 }},
+    segment: mkSeg(segLiveId),
   }});
   assert.equal(pInit.status, 200);
   const pInitJson = await pInit.json();
@@ -3905,7 +3928,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
   }});
   assert.equal(partialPush.status, 409, "partial precondition on live machine MUST return 409 (4.1)");
 
-  // P0.4: republishing live seg_live ID -> 409!
+  // P0.4: republishing live segLiveId -> 409!
   const repubLiveSeg = await call("POST", "/v1/cloud/push", {{
     op_id: "op_repub_seg",
     machine_id: "m_reuse",
@@ -3915,17 +3938,17 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     schema_fingerprint: "sf1",
     sessions: [],
     session_records: [],
-    segment: {{ segment_id: "seg_live", segment_meta: {{ segment_id: "seg_live" }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/hotcache/seg_live.zst", hotcache_bytes: 1 }},
+    segment: mkSeg(segLiveId),
   }});
   assert.equal(repubLiveSeg.status, 409, "republishing an already-live segment_id MUST return 409 (P0.4)");
 
-  // P0.4 compaction validations:
+  // P0.4 compaction & descriptor validations:
   const idxBefore = await (await call("GET", "/v1/cloud/index")).json();
   // (a) duplicate peer_ids -> 400
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
-    peer_ids: ["seg_live", "seg_live"],
+    peer_ids: [segLiveId, segLiveId],
     merged_segment: null,
     allow_empty_merge: true,
     gc_grace_ms: 0,
@@ -3934,67 +3957,97 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
-    peer_ids: ["seg_live"],
+    peer_ids: [segLiveId],
     merged_segment: null,
     gc_grace_ms: 0,
   }})).status, 400);
-  // (c) allow_empty_merge: true with NO tombstones covering seg_live -> 409
+  // (c) allow_empty_merge: true with NO tombstones covering segLiveId -> 409
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
-    peer_ids: ["seg_live"],
+    peer_ids: [segLiveId],
     merged_segment: null,
     allow_empty_merge: true,
     gc_grace_ms: 0,
   }})).status, 409);
-  // (d) compacting into own peer ID seg_live -> 409
+  // (d) compacting into own peer ID segLiveId -> 409
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
-    peer_ids: ["seg_live"],
-    merged_segment: {{ segment_id: "seg_live", segment_meta: {{ segment_id: "seg_live" }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/hotcache/seg_live.zst", hotcache_bytes: 1 }},
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg(segLiveId),
     gc_grace_ms: 0,
   }})).status, 409);
-  // (e) missing merged_segment in R2 -> 409 and peer stays live
-  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+  // (e) missing merged_segment in R2 -> 409 (non-retryable!) and peer stays live
+  const missResp = await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
-    peer_ids: ["seg_live"],
-    merged_segment: {{ segment_id: "seg_missing", segment_meta: {{ segment_id: "seg_missing" }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ "absent.bin": 1 }}, hotcache_key: "index/hotcache/seg_missing.zst", hotcache_bytes: 1 }},
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg(segMissingId),
     gc_grace_ms: 0,
-  }})).status, 409);
+  }});
+  assert.equal(missResp.status, 409);
+  assert.notEqual((await missResp.json()).retryable, true, "missing R2 object must not request retryable rebuild");
   // (f) wrong file length in R2 -> 409
-  await r2.put("tenants/default/index/segments/seg_badlen/data.bin", new Uint8Array([1, 2, 3]));
-  await r2.put("tenants/default/index/hotcache/seg_badlen.zst", new Uint8Array([4]));
+  await r2.put(`tenants/default/index/segments/${{segBadlenId}}/${{segBadlenId}}.store`, new Uint8Array([1, 2, 3]));
+  await r2.put(`tenants/default/index/hotcache/${{segBadlenId}}.zst`, new Uint8Array([4]));
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
-    peer_ids: ["seg_live"],
-    merged_segment: {{ segment_id: "seg_badlen", segment_meta: {{ segment_id: "seg_badlen" }}, max_doc: 1, total_bytes: 999, added_gen: 0, added_ms: 0, files: {{ "data.bin": 999 }}, hotcache_key: "index/hotcache/seg_badlen.zst", hotcache_bytes: 1 }},
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg(segBadlenId, 1, 999),
     gc_grace_ms: 0,
   }})).status, 409);
-  // (g) mismatched Tantivy segment_meta.segment_id -> 400
+  // (g) mismatched Tantivy segment_meta.segment_id / missing max_doc / u32 overflow / non-UUID / missing .store -> 400
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
-    peer_ids: ["seg_live"],
-    merged_segment: {{ segment_id: "seg_badlen", segment_meta: {{ segment_id: "wrong-uuid-id" }}, max_doc: 1, total_bytes: 3, added_gen: 0, added_ms: 0, files: {{ "data.bin": 3 }}, hotcache_key: "index/hotcache/seg_badlen.zst", hotcache_bytes: 1 }},
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg(segBadlenId, 1, 3, {{ segment_meta: {{ segment_id: "00000000000000000000000000000099", max_doc: 1 }} }}),
     gc_grace_ms: 0,
   }})).status, 400);
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxBefore.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg(segBadlenId, 1, 3, {{ segment_meta: {{ segment_id: segBadlenId }} }}),
+    gc_grace_ms: 0,
+  }})).status, 400, "missing segment_meta.max_doc MUST return 400");
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxBefore.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg(segBadlenId, 0x100000000, 3),
+    gc_grace_ms: 0,
+  }})).status, 400, "max_doc >= 2^32 MUST return 400");
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxBefore.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg("NOT_A_UUID", 1, 3),
+    gc_grace_ms: 0,
+  }})).status, 400, "non-UUID segment_id MUST return 400");
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxBefore.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg(segBadlenId, 1, 3, {{ files: {{ [`${{segBadlenId}}.term`]: 3 }} }}),
+    gc_grace_ms: 0,
+  }})).status, 400, "segment missing .store MUST return 400");
   // (h) non-canonical hotcache_key pointing at another segment's file -> 400
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
-    peer_ids: ["seg_live"],
-    merged_segment: {{ segment_id: "seg_badlen", segment_meta: {{ segment_id: "seg_badlen" }}, max_doc: 1, total_bytes: 3, added_gen: 0, added_ms: 0, files: {{ "data.bin": 3 }}, hotcache_key: "index/segments/seg_live/data.bin", hotcache_bytes: 1 }},
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg(segBadlenId, 1, 3, {{ hotcache_key: `index/segments/${{segLiveId}}/${{segLiveId}}.store` }}),
     gc_grace_ms: 0,
   }})).status, 400);
-  assert.equal((await (await call("GET", "/v1/cloud/index")).json()).segments.length, 1, "peer seg_live must remain live after all rejected compactions");
+  assert.equal((await (await call("GET", "/v1/cloud/index")).json()).segments.length, 1, "peer segLiveId must remain live after all rejected compactions");
 
-  // (i) Two publishers (m_reuse + m_other): prune ONLY m_reuse -> allow_empty_merge on [seg_other]
-  //     or [seg_live, seg_other] MUST return 409 (unrelated live publisher CANNOT be empty-merged)!
-  await r2.put("tenants/default/index/segments/seg_other/data.bin", new Uint8Array([5]));
-  await r2.put("tenants/default/index/hotcache/seg_other.zst", new Uint8Array([6]));
+  // (i) Two publishers (m_reuse + m_other): prune ONLY m_reuse -> allow_empty_merge on [segOtherId]
+  //     or [segLiveId, segOtherId] MUST return 409 (unrelated live publisher CANNOT be empty-merged)!
+  await r2.put(`tenants/default/index/segments/${{segOtherId}}/${{segOtherId}}.store`, new Uint8Array([5]));
+  await r2.put(`tenants/default/index/hotcache/${{segOtherId}}.zst`, new Uint8Array([6]));
   assert.equal((await call("POST", "/v1/cloud/push", {{
     op_id: "op_other_init",
     machine_id: "m_other",
@@ -4003,43 +4056,93 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     schema_fingerprint: "sf1",
     sessions: [{{ source: "claude", session_id: "s_other", files: [{{ origin_path: "/z", sha256: sha, raw_size: 2 }}] }}],
     session_records: [{{ source: "claude", session_id: "s_other", fingerprint: "fp_o", incremental: false, records: [{{ source_path: "/z", text: "other" }}] }}],
-    segment: {{ segment_id: "seg_other", segment_meta: {{ segment_id: "seg_other" }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ "data.bin": 1 }}, hotcache_key: "index/hotcache/seg_other.zst", hotcache_bytes: 1 }},
+    segment: mkSeg(segOtherId),
   }})).status, 200);
-  // Reject selecting peer seg_other (added at gen 2) while claiming base_generation = 1!
-  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+  // Reject selecting peer segOtherId (added at gen 2) while claiming base_generation = 1!
+  const futureResp = await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
-    peer_ids: ["seg_other"],
+    peer_ids: [segOtherId],
     merged_segment: null,
     allow_empty_merge: true,
     gc_grace_ms: 0,
-  }})).status, 409);
+  }});
+  assert.equal(futureResp.status, 409);
+  assert.equal((await futureResp.json()).retryable, true, "stale peer conflict must be marked retryable");
+
+  // (j) Mixed unknown-scope compaction MUST preserve unknown taint so subsequent prune + allow_empty_merge returns 409!
+  const segKnownMixId = "00000000000000000000000000000088";
+  await r2.put(`tenants/default/index/segments/${{segUnkId}}/${{segUnkId}}.store`, new Uint8Array([7]));
+  await r2.put(`tenants/default/index/hotcache/${{segUnkId}}.zst`, new Uint8Array([8]));
+  assert.equal((await call("POST", "/v1/cloud/push", {{
+    op_id: "op_unk_init",
+    machine_id: "m_unk",
+    label: "m_unk",
+    expected_revision: 0,
+    schema_fingerprint: "sf1",
+    sessions: [],
+    session_records: [],
+    segment: mkSeg(segUnkId),
+  }})).status, 200);
+  await r2.put(`tenants/default/index/segments/${{segKnownMixId}}/${{segKnownMixId}}.store`, new Uint8Array([9]));
+  await r2.put(`tenants/default/index/hotcache/${{segKnownMixId}}.zst`, new Uint8Array([10]));
+  assert.equal((await call("POST", "/v1/cloud/push", {{
+    op_id: "op_known_mix_init",
+    machine_id: "m_known_mix",
+    label: "m_known_mix",
+    expected_revision: 0,
+    schema_fingerprint: "sf1",
+    sessions: [{{ source: "claude", session_id: "s_km", files: [{{ origin_path: "/km", sha256: sha, raw_size: 2 }}] }}],
+    session_records: [{{ source: "claude", session_id: "s_km", fingerprint: "fp_km", incremental: false, records: [{{ source_path: "/km", text: "km" }}] }}],
+    segment: mkSeg(segKnownMixId),
+  }})).status, 200);
+  const idxBeforeMix = await (await call("GET", "/v1/cloud/index")).json();
+  await r2.put(`tenants/default/index/segments/${{segMixedId}}/${{segMixedId}}.store`, new Uint8Array([1, 2]));
+  await r2.put(`tenants/default/index/hotcache/${{segMixedId}}.zst`, new Uint8Array([3]));
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxBeforeMix.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: [segUnkId, segKnownMixId],
+    merged_segment: mkSeg(segMixedId, 2, 2),
+    gc_grace_ms: 0,
+  }})).status, 200);
+  assert.equal((await call("POST", "/v1/prune", {{ op_id: "pr_m_known_mix", machine: "m_known_mix" }})).status, 200);
+  const idxAfterPruneMix = await (await call("GET", "/v1/cloud/index")).json();
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxAfterPruneMix.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: [segMixedId],
+    merged_segment: null,
+    allow_empty_merge: true,
+    gc_grace_ms: 0,
+  }})).status, 409, "mixed merge containing unknown-scope peer MUST stay protected from empty retirement");
 
   // 4.2/4.3: negative and fractional older_than_days -> 400!
   assert.equal((await call("POST", "/v1/prune", {{ older_than_days: -1 }})).status, 400);
   assert.equal((await call("POST", "/v1/prune", {{ older_than_days: 0.5 }})).status, 400);
 
   // Prune m_reuse with op_id='op_shared', verify tombstoned exact-ID precedence blocks label fallback,
-  // AND verify allow_empty_merge on [seg_live, seg_other] returns 409 while [seg_live] returns 200!
+  // verify non-empty merged output for all-tombstoned peers returns 409, AND verify allow_empty_merge!
   assert.equal((await call("POST", "/v1/prune", {{ op_id: "op_shared", machine: "m_reuse" }})).status, 200);
   const idxAfterPrune = await (await call("GET", "/v1/cloud/index")).json();
+  await r2.put(`tenants/default/index/segments/${{segFullTombOutId}}/${{segFullTombOutId}}.store`, new Uint8Array([4]));
+  await r2.put(`tenants/default/index/hotcache/${{segFullTombOutId}}.zst`, new Uint8Array([5]));
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxAfterPrune.generation,
     schema_fingerprint: "sf1",
-    peer_ids: ["seg_live", "seg_other"],
-    merged_segment: null,
-    allow_empty_merge: true,
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg(segFullTombOutId, 1, 1),
     gc_grace_ms: 0,
-  }})).status, 409, "empty merge including unrelated live publisher seg_other MUST return 409");
+  }})).status, 409, "non-empty merged_segment when all input scopes are tombstoned MUST return 409");
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxAfterPrune.generation,
     schema_fingerprint: "sf1",
-    peer_ids: ["seg_other"],
+    peer_ids: [segLiveId, segMixedId],
     merged_segment: null,
     allow_empty_merge: true,
     gc_grace_ms: 0,
-  }})).status, 409, "empty merge of only unrelated live publisher seg_other MUST return 409");
-  // Empty merge of fully-tombstoned [seg_live] succeeds, and failed R2.delete retries cleanly!
+  }})).status, 409, "empty merge including segMixedId MUST return 409");
+  // Empty merge of fully-tombstoned [segLiveId] succeeds, and failed R2.delete retries cleanly!
   let failOnce = true;
   r2.deleteHook = async () => {{
     if (failOnce) {{
@@ -4052,7 +4155,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     await call("POST", "/v1/cloud/compact/commit", {{
       base_generation: idxAfterPrune.generation,
       schema_fingerprint: "sf1",
-      peer_ids: ["seg_live"],
+      peer_ids: [segLiveId],
       merged_segment: null,
       allow_empty_merge: true,
       gc_grace_ms: 0,
@@ -4062,16 +4165,18 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
   }}
   assert.ok(threw, "simulated R2.delete error should bubble");
   r2.deleteHook = null;
-  const retryGc = await (await call("POST", "/v1/cloud/compact/commit", {{
-    peer_ids: [],
-    merged_segment: null,
-    gc_grace_ms: 0,
-  }})).json();
-  assert.equal(retryGc.retired_segments_deleted, 1, "failed retired-segment GC must retry cleanly on next call");
+  // Two concurrent GC sweeps MUST NOT double-delete or double-count the single retired segment!
+  const [gcA, gcB] = await Promise.all([
+    call("POST", "/v1/cloud/compact/commit", {{ peer_ids: [], merged_segment: null, gc_grace_ms: 0 }}).then((r) => r.json()),
+    call("POST", "/v1/cloud/compact/commit", {{ peer_ids: [], merged_segment: null, gc_grace_ms: 0 }}).then((r) => r.json()),
+  ]);
+  assert.equal(gcA.retired_segments_deleted + gcB.retired_segments_deleted, 1, "concurrent GC must delete retired segment exactly once");
+  assert.equal(typeof gcA.generation, "number");
+  assert.equal(typeof gcA.segments_after, "number");
 
   const prTombAgain = await call("POST", "/v1/prune", {{ op_id: "op_diff_tomb", machine: "m_reuse" }});
   assert.equal(prTombAgain.status, 200);
-  assert.deepEqual((await prTombAgain.json()).machines_deleted, [], "tombstoned exact machine_id must block label fallback to m_other");
+  assert.deepEqual((await prTombAgain.json()).machines_deleted, [], "tombstoned exact machine_id must block label fallback");
 
   const stTomb = await (await call("GET", "/v1/push/state?machine_id=m_reuse")).json();
   assert.equal(stTomb.deleted, true);
@@ -4320,48 +4425,122 @@ console.log("ALL_PASS6_WORKER_PROBES_OK");
     }
 
     // 3. Standalone Modal Hub (`deploy/modal/memex_hub.py`) + `MEMEX_HUB_BOOTSTRAP_TOKEN`
-    //    + `MEMEX_SYNC_VOLUME_SYNC=1` WAL-checkpoint durability!
+    //    + `MEMEX_SYNC_VOLUME_SYNC=1` + synchronous loopback commit hook + HTTP `/v1/tokens`
+    //    + clean SIGTERM shutdown + cold-start persistence verification!
     {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
         let hub_home = tempfile::tempdir().unwrap();
         let hub_root = hub_home.path().join("modal-hub");
         let hub_claude = hub_home.path().join("claude");
         let hub_codex = hub_home.path().join("codex");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
+        let env_tok = "mmx_modal_bootstrap_test_token_12345";
+        let commit_secret = "modal_commit_secret_98765";
+
+        // Start a real loopback commit hook server simulating Modal's `HUB_VOLUME.commit()`!
+        let commit_calls = Arc::new(AtomicUsize::new(0));
+        let reject_commit = Arc::new(AtomicBool::new(false));
+        let hook_server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let hook_addr = hook_server.server_addr().to_ip().unwrap();
+        let hook_url = format!("http://{hook_addr}/commit");
+        let hook_stop = Arc::new(AtomicBool::new(false));
+        let hook_calls_bg = Arc::clone(&commit_calls);
+        let hook_reject_bg = Arc::clone(&reject_commit);
+        let hook_stop_bg = Arc::clone(&hook_stop);
+        let hook_thread = std::thread::spawn(move || {
+            while !hook_stop_bg.load(Ordering::Relaxed) {
+                match hook_server.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(Some(req)) => {
+                        let auth_ok = req.headers().iter().any(|h| {
+                            h.field.equiv("Authorization")
+                                && h.value.as_str() == format!("Bearer {commit_secret}")
+                        });
+                        if !auth_ok {
+                            let _ = req.respond(
+                                tiny_http::Response::from_string("unauthorized")
+                                    .with_status_code(401),
+                            );
+                            continue;
+                        }
+                        hook_calls_bg.fetch_add(1, Ordering::SeqCst);
+                        if hook_reject_bg.load(Ordering::SeqCst) {
+                            let _ = req.respond(
+                                tiny_http::Response::from_string("lease lost")
+                                    .with_status_code(503),
+                            );
+                        } else {
+                            let _ = req.respond(
+                                tiny_http::Response::from_string(r#"{"ok":true}"#)
+                                    .with_status_code(200),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let spawn_modal_hub = |port: u16| {
+            let addr = format!("127.0.0.1:{port}");
+            memex_cmd(hub_home.path(), &hub_claude, &hub_codex)
+                .env("MEMEX_HUB_BOOTSTRAP_TOKEN", env_tok)
+                .env("MEMEX_SYNC_VOLUME_SYNC", "1")
+                .env("MEMEX_HUB_VOLUME_COMMIT_URL", &hook_url)
+                .env("MEMEX_HUB_VOLUME_COMMIT_SECRET", commit_secret)
+                .args([
+                    "sync",
+                    "serve",
+                    "--listen",
+                    &addr,
+                    "--root",
+                    hub_root.to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+
+        let port1 = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        let addr = format!("127.0.0.1:{port}");
-        let url = format!("http://{addr}");
-        let env_tok = "mmx_modal_bootstrap_test_token_12345";
-        let mut child = memex_cmd(hub_home.path(), &hub_claude, &hub_codex)
-            .env("MEMEX_HUB_BOOTSTRAP_TOKEN", env_tok)
-            .env("MEMEX_SYNC_VOLUME_SYNC", "1")
-            .args([
-                "sync",
-                "serve",
-                "--listen",
-                &addr,
-                "--root",
-                hub_root.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let client = HubClient::new(&url, Some(env_tok.to_string())).unwrap();
+        let url1 = format!("http://127.0.0.1:{port1}");
+        let mut child1 = spawn_modal_hub(port1);
+        let admin_client = HubClient::new(&url1, Some(env_tok.to_string())).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
-            if client.health().is_ok() {
+            if admin_client.health().is_ok() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(
-            client.health().is_ok(),
-            "hub with MEMEX_HUB_BOOTSTRAP_TOKEN must start healthy"
+            admin_client.health().is_ok(),
+            "modal hub must start healthy"
         );
-        client
+
+        // Mint a scoped sandbox token via HTTP `POST /v1/tokens`, verify it works, push real
+        // records + session metadata so ALL 3 SQLite DBs exist and get WAL-truncated!
+        let http = reqwest::blocking::Client::new();
+        let created_tok: serde_json::Value = http
+            .post(format!("{url1}/v1/tokens"))
+            .bearer_auth(env_tok)
+            .json(&serde_json::json!({ "name": "modal-sb", "role": "sandbox" }))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        let sb_token = created_tok["secret"].as_str().unwrap().to_string();
+        let sb_tok_id = created_tok["record"]["id"].as_str().unwrap().to_string();
+        let sb_client = HubClient::new(&url1, Some(sb_token)).unwrap();
+
+        let calls_before = commit_calls.load(Ordering::SeqCst);
+        let push_resp = sb_client
             .push(&HubPushRequest {
                 op_id: Some("op_modal_vol_sync_1".to_string()),
                 machine_id: "modal-test-mac".to_string(),
@@ -4370,30 +4549,191 @@ console.log("ALL_PASS6_WORKER_PROBES_OK");
                 ephemeral: false,
                 expected_incarnation: None,
                 expected_revision: Some(0),
-                sessions: Vec::new(),
-                session_records: Vec::new(),
-                metadata: None,
+                sessions: vec![memex::sync::manifest::ArchivedSession {
+                    source: "claude".to_string(),
+                    session_id: "modal-sess-1".to_string(),
+                    title: Some("Modal durability test".to_string()),
+                    project: Some("modal-proj".to_string()),
+                    repo_project: None,
+                    git_root: None,
+                    git_common_dir: None,
+                    cwd: Some("/work".to_string()),
+                    conversation_kind: Some("main".to_string()),
+                    parent_session_id: None,
+                    started_at: 1_700_000_000_000,
+                    last_at: 1_700_000_001_000,
+                    message_count: 1,
+                    files: Vec::new(),
+                }],
+                session_records: vec![memex::sync::hub::HubSessionRecords {
+                    source: "claude".to_string(),
+                    session_id: "modal-sess-1".to_string(),
+                    cwd: Some("/work".to_string()),
+                    fingerprint: "fp_modal_1".to_string(),
+                    incremental: false,
+                    records: vec![memex::types::Record {
+                        doc_id: 1,
+                        ts: 1_700_000_000_000,
+                        project: "modal-proj".to_string(),
+                        source: memex::types::SourceKind::Claude,
+                        session_id: "modal-sess-1".to_string(),
+                        turn_id: 0,
+                        role: "user".to_string(),
+                        text: "modal volume durability sync needle".to_string(),
+                        tool_name: None,
+                        tool_input: None,
+                        tool_output: None,
+                        source_path: "/work/modal.jsonl".to_string(),
+                        links: Default::default(),
+                    }],
+                }],
+                metadata: Some(memex::sync::meta::MetadataSyncPayload {
+                    session_meta: memex::sync::meta::SessionMetaBundle {
+                        projects: vec![memex::sync::meta::SyncedProjectOverride {
+                            machine_id: "modal-test-mac".to_string(),
+                            source: "claude".to_string(),
+                            session_id: "modal-sess-1".to_string(),
+                            project: "modal-override-proj".to_string(),
+                            updated_at: 1_700_000_002_000,
+                            deleted: false,
+                        }],
+                        tags: Vec::new(),
+                    },
+                    ..Default::default()
+                }),
                 vector_shard: None,
             })
             .unwrap();
-        let wal_path = hub_root.join("sync").join("hub").join("hub.sqlite-wal");
-        let wal_len = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
-        assert_eq!(
-            wal_len, 0,
-            "MEMEX_SYNC_VOLUME_SYNC=1 must truncate hub.sqlite-wal after commit"
+        assert_eq!(push_resp.records_indexed, 1);
+        assert!(
+            commit_calls.load(Ordering::SeqCst) > calls_before,
+            "synchronous volume commit hook MUST run before push returns 200 OK"
         );
-        let _ = child.kill();
-        let _ = child.wait();
+        // Verify ALL THREE SQLite stores (`hub.sqlite`, `analytics.sqlite`, `session-metadata.sqlite`)
+        // have truncated 0-byte WAL files immediately upon receiving 200 OK!
+        let hub_dir = hub_root.join("sync").join("hub");
+        for wal in [
+            hub_dir.join("hub.sqlite-wal"),
+            hub_dir.join("state").join("analytics.sqlite-wal"),
+            hub_dir.join("state").join("session-metadata.sqlite-wal"),
+        ] {
+            if let Ok(m) = fs::metadata(&wal) {
+                assert_eq!(
+                    m.len(),
+                    0,
+                    "MEMEX_SYNC_VOLUME_SYNC=1 must truncate {} to 0 bytes before 200 OK",
+                    wal.display()
+                );
+            }
+        }
+
+        // Simulate writer lease loss (commit hook returns 503): push MUST NOT return 200 OK!
+        reject_commit.store(true, Ordering::SeqCst);
+        let rejected_push = sb_client.push(&HubPushRequest {
+            op_id: Some("op_modal_lease_lost".to_string()),
+            machine_id: "modal-test-mac".to_string(),
+            label: "modal-test-mac".to_string(),
+            group: None,
+            ephemeral: false,
+            expected_incarnation: push_resp.incarnation.clone(),
+            expected_revision: Some(push_resp.revision),
+            sessions: Vec::new(),
+            session_records: Vec::new(),
+            metadata: None,
+            vector_shard: None,
+        });
+        assert!(
+            rejected_push.is_err(),
+            "push MUST fail when Modal volume commit hook rejects with 503 (lease lost)"
+        );
+        reject_commit.store(false, Ordering::SeqCst);
+
+        // Revoke scoped token via HTTP DELETE /v1/tokens/{id} and verify it is rejected!
+        assert!(
+            http.delete(format!("{url1}/v1/tokens/{sb_tok_id}"))
+                .bearer_auth(env_tok)
+                .send()
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(
+            sb_client.machines(None, false).is_err(),
+            "revoked scoped token must be rejected"
+        );
+
+        // Graceful SIGTERM shutdown: verify exit code 0!
+        #[cfg(unix)]
+        {
+            unsafe {
+                libc::kill(child1.id() as libc::pid_t, libc::SIGTERM);
+            }
+            let status = child1.wait().unwrap();
+            assert!(
+                status.success(),
+                "memex sync serve must exit 0 cleanly on SIGTERM (got {status})"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child1.kill();
+            let _ = child1.wait();
+        }
+
+        // Cold-start restart on the SAME volume directory: verify committed data survived!
+        let port2 = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url2 = format!("http://127.0.0.1:{port2}");
+        let mut child2 = spawn_modal_hub(port2);
+        let client2 = HubClient::new(&url2, Some(env_tok.to_string())).unwrap();
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline2 {
+            if client2.health().is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let search = client2
+            .search(&memex::sync::hub::HubSearchRequest {
+                query: "modal volume durability sync needle".to_string(),
+                machines: Vec::new(),
+                group: None,
+                project: None,
+                roles: Vec::new(),
+                tool: None,
+                session_id: None,
+                source: None,
+                since: None,
+                until: None,
+                limit: 5,
+            })
+            .unwrap();
+        assert_eq!(
+            search.hits.len(),
+            1,
+            "committed session must survive SIGTERM + cold-start restart on Modal volume"
+        );
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(child2.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let _ = child2.wait();
+        hook_stop.store(true, Ordering::Relaxed);
+        let _ = hook_thread.join();
     }
 
     let modal_py = repo_root.join("deploy/modal/memex_hub.py");
     let py_check = format!(
         r#"
-import importlib.util, os, sys, types
+import importlib.util, os, sys, threading, time, types, urllib.error, urllib.request
 
 modal_stub = types.ModuleType("modal")
 seen_cls_kw = dict()
 seen_vol_kw = dict()
+seen_secret_kw = dict()
 seen_concurrent_kw = dict()
 class _StubApp:
     def __init__(self, *a, **kw): pass
@@ -4408,8 +4748,9 @@ class _StubImg:
     def run_commands(self, *a, **kw): return self
 modal_stub.App = _StubApp
 modal_stub.Image = _StubImg
-modal_stub.Secret = types.SimpleNamespace(from_name=lambda *a, **kw: None)
+modal_stub.Secret = types.SimpleNamespace(from_name=lambda *a, **kw: seen_secret_kw.update(kw))
 modal_stub.Volume = types.SimpleNamespace(from_name=lambda *a, **kw: seen_vol_kw.update(kw))
+modal_stub.Dict = types.SimpleNamespace(from_name=lambda *a, **kw: None)
 modal_stub.concurrent = lambda *a, **kw: (seen_concurrent_kw.update(kw) or (lambda cls: cls))
 modal_stub.enter = lambda *a, **kw: (lambda fn: fn)
 modal_stub.exit = lambda *a, **kw: (lambda fn: fn)
@@ -4423,7 +4764,72 @@ spec.loader.exec_module(mod)
 
 assert seen_cls_kw.get("max_containers") == 1, seen_cls_kw
 assert seen_vol_kw.get("version") == 2, seen_vol_kw
+assert seen_secret_kw.get("required_keys") == ["MEMEX_HUB_BOOTSTRAP_TOKEN"], seen_secret_kw
 assert seen_concurrent_kw.get("max_inputs", 0) >= 10, seen_concurrent_kw
+
+# Reject blank bootstrap token!
+try:
+    mod._require_bootstrap_token(dict(MEMEX_HUB_BOOTSTRAP_TOKEN="   "))
+    raise AssertionError("blank bootstrap token should fail")
+except RuntimeError:
+    pass
+assert mod._require_bootstrap_token(dict(MEMEX_HUB_BOOTSTRAP_TOKEN="mmx_ok")) == "mmx_ok"
+
+# Verify atomic writer lease exclusion, epoch-fenced stale reclamation, and loopback commit fencing!
+class _FakeDict:
+    def __init__(self):
+        self._d = dict()
+    def put(self, k, v, skip_if_exists=False):
+        if skip_if_exists and k in self._d:
+            return False
+        self._d[k] = v
+        return True
+    def get(self, k):
+        return self._d.get(k)
+    def pop(self, k, default=None):
+        return self._d.pop(k, default)
+
+ld = _FakeDict()
+ep1 = mod._acquire_writer_lease(ld, "owner-a", ttl_secs=2.0, timeout_secs=1.0, poll_secs=0.05)
+assert ep1 == 1
+# Second writer cannot steal unexpired lease!
+try:
+    mod._acquire_writer_lease(ld, "owner-b", ttl_secs=2.0, timeout_secs=0.15, poll_secs=0.05)
+    raise AssertionError("second writer must block/fail while lease is active")
+except RuntimeError:
+    pass
+# After expiry, second writer reclaims with incremented epoch, and owner-a's renewal fails!
+ld._d[mod.LEASE_KEY]["expires_at"] = time.time() - 1.0
+ep2 = mod._acquire_writer_lease(ld, "owner-b", ttl_secs=5.0, timeout_secs=1.0, poll_secs=0.05)
+assert ep2 == 2
+assert not mod._renew_writer_lease(ld, "owner-a", ep1)
+assert mod._renew_writer_lease(ld, "owner-b", ep2)
+
+# Verify loopback commit hook enforces auth, runs volume.commit() under active lease, and 503s if lease lost!
+commits = []
+lost = []
+vol_stub = types.SimpleNamespace(commit=lambda: commits.append(1))
+srv, thr, url = mod._start_commit_hook_server(
+    vol_stub, ld, "owner-b", ep2, "sec123", threading.Lock(), lambda: lost.append(1)
+)
+try:
+    req = urllib.request.Request(url, method="POST", headers=dict(Authorization="Bearer sec123"))
+    with urllib.request.urlopen(req, timeout=2.0) as resp:
+        assert resp.status == 200
+    assert len(commits) == 1
+    # Simulate another writer taking the lease: commit hook MUST return 503 and NOT call volume.commit()!
+    ld._d[mod.LEASE_KEY] = dict(owner="owner-c", epoch=3, expires_at=time.time() + 10.0)
+    try:
+        urllib.request.urlopen(req, timeout=2.0)
+        raise AssertionError("commit hook must reject 503 when lease lost")
+    except urllib.error.HTTPError as e:
+        assert e.code == 503
+    assert len(commits) == 1
+    assert len(lost) == 1
+finally:
+    srv.shutdown()
+    srv.server_close()
+
 os.environ.pop("MEMEX_SYNC_MIRROR", None)
 assert mod._build_serve_cmd() == ["memex", "sync", "serve", "--listen", "0.0.0.0:8080", "--root", "/data/memex"]
 os.environ["MEMEX_SYNC_MIRROR"] = "s3://my-bucket/memex"

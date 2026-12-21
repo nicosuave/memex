@@ -208,6 +208,11 @@ pub(super) struct TargetPushState {
     /// Cached `("source:session_id" -> content-aware pushed record revisions)` for incremental delta pushes.
     #[serde(default)]
     pub(super) hub_session_pushed_ids: HashMap<String, Vec<String>>,
+    /// Previously acknowledged file paths per logical session (`"source:session_id"` -> sorted
+    /// `origin_path`s), preventing partial analytics inventories (e.g. missing subagent child row
+    /// while the child file still exists on disk) from shrinking a complete remote archive.
+    #[serde(default)]
+    pub(super) session_files: HashMap<String, Vec<String>>,
     /// Digest of the last corpus + metadata pushed to this target; when unchanged, idle ticks do
     /// 0 network writes and 0 writes to `push-state.json`.
     #[serde(default)]
@@ -273,6 +278,7 @@ pub(super) fn reconcile_remote_push_state(
         target.pending_op = None;
         target.hub_session_fingerprints.clear();
         target.hub_session_pushed_ids.clear();
+        target.session_files.clear();
         target.machine_incarnation = None;
         target.machine_revision = 0;
         target.server_epoch = Some(ep.clone());
@@ -1049,6 +1055,16 @@ pub fn push_to_hub(
         // and ambiguous completion can be reconciled accurately via `GET /v1/push/state`!
         save_push_state(paths, &state)?;
 
+        let sessions_for_state: Vec<(String, Vec<String>)> = sessions
+            .iter()
+            .map(|s| {
+                let mut paths: Vec<String> =
+                    s.files.iter().map(|f| f.origin_path.clone()).collect();
+                paths.sort();
+                paths.dedup();
+                (format!("{}:{}", s.source, s.session_id), paths)
+            })
+            .collect();
         let resp = client.push(&HubPushRequest {
             op_id: Some(op_id),
             machine_id: identity.uuid,
@@ -1066,6 +1082,11 @@ pub fn push_to_hub(
         report.index_published = resp.records_indexed > 0;
         report.index_unchanged = resp.records_indexed == 0 && resp.sessions_unchanged > 0;
         let target_state = state.targets.entry(target_key).or_default();
+        for (k, file_paths) in sessions_for_state {
+            if !file_paths.is_empty() {
+                target_state.session_files.insert(k, file_paths);
+            }
+        }
         if !options.raw_only {
             for (k, fp, ids) in extracted.new_fingerprints {
                 target_state.hub_session_fingerprints.insert(k.clone(), fp);
@@ -1329,10 +1350,14 @@ pub(super) fn collect_local_corpus(
         let origin_str = disk_path.to_string_lossy().into_owned();
         let cached_append = target_state.append_files.get(&origin_str).cloned();
         // Never pin a legacy 4-tuple SQLite entry whose exact backup `raw_size` is unverified!
+        // Also for shared active SQLite stores (e.g. OpenClaw/OpenCode), NEVER pair a newly
+        // created or updated session (`row.last_at > cached.mtime_ms`) with an older cached
+        // physical DB snapshot that predates that session's records!
         let cached_raw = target_state
             .raw_files
             .get(&origin_str)
             .filter(|c| !(is_sqlite && c.legacy_raw_size_unverified))
+            .filter(|c| !(is_sqlite && (row.last_at as i64) > c.mtime_ms))
             .cloned();
         let is_actively_streaming =
             settle_ms > 0 && mtime_ms > 0 && now_ms.saturating_sub(mtime_ms) < settle_ms;
@@ -1405,6 +1430,23 @@ pub(super) fn collect_local_corpus(
             pinned_append,
             pinned_raw,
         });
+    }
+
+    // Guard against incomplete analytics inventories: if a logical session previously pushed
+    // additional files (e.g. parent + subagent child files) and any omitted file STILL exists
+    // on disk (and is not excluded), defer this session instead of shrinking its remote archive!
+    for (session_key, cur_paths) in &seen_paths {
+        let skey = format!("{}:{}", session_key.0, session_key.1);
+        if let Some(prev_paths) = target_state.session_files.get(&skey) {
+            let missing_live_file = prev_paths.iter().any(|prev| {
+                !cur_paths.contains(prev)
+                    && !excluder.is_excluded(Path::new(prev))
+                    && Path::new(prev).is_file()
+            });
+            if missing_live_file {
+                incomplete_sessions.insert(session_key.clone());
+            }
+        }
     }
 
     if !incomplete_sessions.is_empty() {

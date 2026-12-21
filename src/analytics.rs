@@ -329,6 +329,7 @@ pub struct AnalyticsWriter {
     encoded_project_dirs: HashMap<String, Option<crate::sources::claude::ProjectDirMatch>>,
     pending_delete_prefixes: Vec<String>,
     pending_delete_scopes: Vec<(SourceKind, SessionScope)>,
+    pending_meta_delete_prefixes: Vec<String>,
     pending_meta_updates: Vec<(String, String)>,
     mark_complete_on_commit: bool,
 }
@@ -1463,6 +1464,7 @@ impl AnalyticsWriter {
             codex_checkpoints: HashMap::new(),
             pending_delete_prefixes: Vec::new(),
             pending_delete_scopes: Vec::new(),
+            pending_meta_delete_prefixes: Vec::new(),
             pending_meta_updates: Vec::new(),
             mark_complete_on_commit: false,
         })
@@ -1509,6 +1511,13 @@ impl AnalyticsWriter {
     /// atomically in the exact same SQLite transaction as all staged deletes and session upserts.
     pub fn set_meta(&mut self, key: impl Into<String>, value: impl Into<String>) {
         self.pending_meta_updates.push((key.into(), value.into()));
+    }
+
+    /// Stage deletion of all `meta` keys starting with `prefix` inside the same atomic SQLite
+    /// transaction as staged deletes and cursor updates (prevents stale epoch cursors surviving
+    /// A -> B -> A resets).
+    pub fn delete_meta_prefix(&mut self, prefix: impl Into<String>) {
+        self.pending_meta_delete_prefixes.push(prefix.into());
     }
 
     /// Stage `analytics_complete = '1'` to commit atomically inside `flush()`.
@@ -1846,6 +1855,7 @@ impl PreparedAnalytics<'_> {
         crate::profiling::span!("analytics.persist");
         let has_staged = !self.writer.pending_delete_prefixes.is_empty()
             || !self.writer.pending_delete_scopes.is_empty()
+            || !self.writer.pending_meta_delete_prefixes.is_empty()
             || !self.writer.pending_meta_updates.is_empty()
             || self.writer.mark_complete_on_commit;
         if self.rows.is_empty()
@@ -1888,7 +1898,11 @@ impl PreparedAnalytics<'_> {
                 )
                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                 ON CONFLICT(source, session_id, source_path) DO UPDATE SET
-                    project = excluded.project,
+                    project = CASE
+                        WHEN excluded.last_at >= sessions.last_at AND excluded.project != ''
+                            THEN excluded.project
+                        ELSE sessions.project
+                    END,
                     cwd = excluded.cwd,
                     git_root = excluded.git_root,
                     git_common_dir = excluded.git_common_dir,
@@ -1897,12 +1911,16 @@ impl PreparedAnalytics<'_> {
                     last_at = MAX(sessions.last_at, excluded.last_at),
                     message_count = sessions.message_count + excluded.message_count,
                     resolution_status = excluded.resolution_status,
-                    -- The stored label/kind describe the session's opening and
-                    -- survive incremental deltas, which only see mid-session
-                    -- records. Corrections flow through parser-version bumps,
-                    -- which delete the row first (delete_first) and recompute.
+                    -- The stored label describes the session's opening and
+                    -- survives incremental deltas. For conversation_kind, an
+                    -- explicit "main" record promotes the session identically
+                    -- to single-batch aggregation.
                     label = COALESCE(sessions.label, excluded.label),
-                    conversation_kind = COALESCE(sessions.conversation_kind, excluded.conversation_kind),
+                    conversation_kind = CASE
+                        WHEN sessions.conversation_kind = 'main' OR excluded.conversation_kind = 'main'
+                            THEN 'main'
+                        ELSE COALESCE(sessions.conversation_kind, excluded.conversation_kind)
+                    END,
                     parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id)
                 "#)?;
             for PreparedSession {
@@ -1931,6 +1949,13 @@ impl PreparedAnalytics<'_> {
                 ])?;
             }
         }
+        for prefix in &self.writer.pending_meta_delete_prefixes {
+            let prefix_chars = prefix.chars().count() as i64;
+            tx.execute(
+                "DELETE FROM meta WHERE substr(key, 1, ?2) = ?1",
+                params![prefix, prefix_chars],
+            )?;
+        }
         for (key, value) in &self.writer.pending_meta_updates {
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES(?1, ?2)
@@ -1949,6 +1974,7 @@ impl PreparedAnalytics<'_> {
         self.writer.sessions.clear();
         self.writer.pending_delete_prefixes.clear();
         self.writer.pending_delete_scopes.clear();
+        self.writer.pending_meta_delete_prefixes.clear();
         self.writer.pending_meta_updates.clear();
         self.writer.mark_complete_on_commit = false;
         Ok(())

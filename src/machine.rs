@@ -4484,7 +4484,10 @@ fn rpc(
     if let Some(hub_url) = machine.hub_url() {
         validate_machine(machine)?;
         let client = crate::sync::client::HubClient::new(hub_url, machine.hub_token())?;
-        if client.is_cloud_backend().unwrap_or(false) {
+        if client
+            .is_cloud_backend()
+            .with_context(|| format!("detect backend for machine '{}'", machine.id))?
+        {
             return handle_cloud_rpc(paths, &client, operation);
         }
         let request = serde_json::to_vec(&RpcRequest {

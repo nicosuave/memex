@@ -157,8 +157,8 @@ impl CasIndexManifest {
         self.tombstones.iter().any(|t| {
             seg_added_gen < t.replaced_at_gen
                 && t.machine_id == machine_id
-                && (t.source.is_empty() || t.source == source)
-                && (t.session_id.is_empty() || t.session_id == session_id)
+                && ((t.source.is_empty() && t.session_id.is_empty())
+                    || (!t.source.is_empty() && t.source == source && t.session_id == session_id))
         })
     }
 }
@@ -511,6 +511,16 @@ pub fn push_to_cloud(
         // Persist `pending_op` before sending so an interrupted retry reuses the exact op_id.
         save_push_state(paths, &state)?;
 
+        let sessions_for_state: Vec<(String, Vec<String>)> = sessions
+            .iter()
+            .map(|s| {
+                let mut paths: Vec<String> =
+                    s.files.iter().map(|f| f.origin_path.clone()).collect();
+                paths.sort();
+                paths.dedup();
+                (format!("{}:{}", s.source, s.session_id), paths)
+            })
+            .collect();
         let resp = client.cloud_push(&CloudPushRequest {
             op_id: Some(op_id),
             memex_version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -533,6 +543,11 @@ pub fn push_to_cloud(
         report.index_unchanged = resp.records_indexed == 0;
 
         let target_state = state.targets.entry(target_key).or_default();
+        for (k, file_paths) in sessions_for_state {
+            if !file_paths.is_empty() {
+                target_state.session_files.insert(k, file_paths);
+            }
+        }
         if !options.raw_only {
             for (k, fp, ids) in extracted.new_fingerprints {
                 target_state.hub_session_fingerprints.insert(k.clone(), fp);
@@ -822,12 +837,18 @@ pub fn compact_cloud(client: &HubClient, force: bool, gc_grace_ms: i64) -> Resul
         report.docs_dropped_by_tombstones = dropped;
         report.retired_segments_deleted = commit_resp.retired_segments_deleted;
         report.retired_objects_deleted = commit_resp.retired_objects_deleted;
-        if commit_resp.peers_merged > 0 {
+        if let Some(next_gen) = commit_resp.generation {
+            report.generation = next_gen;
+        } else if commit_resp.peers_merged > 0 {
+            report.generation = manifest.generation.saturating_add(1);
+        }
+        if let Some(seg_after) = commit_resp.segments_after {
+            report.segments_after = seg_after;
+        } else if commit_resp.peers_merged > 0 {
             let added = usize::from(docs_written > 0);
             report.segments_after = segments_before
                 .saturating_sub(commit_resp.peers_merged)
                 .saturating_add(added);
-            report.generation = manifest.generation.saturating_add(1);
         }
         return Ok(report);
     }
