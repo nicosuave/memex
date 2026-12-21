@@ -7,7 +7,9 @@ use crate::types::{Record, RecordLinks, SourceKind};
 use crate::usage::{TokenBuckets, UsageEvent};
 use anyhow::{Context, Result, anyhow};
 use chrono::DateTime;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::Value as SqlValue};
+#[cfg(test)]
+use rusqlite::OpenFlags;
+use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -480,13 +482,8 @@ pub(crate) fn parse_index_records(
 }
 
 fn open_read_only(path: &Path) -> Result<Connection> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| format!("open Hermes store {}", path.display()))?;
-    connection.busy_timeout(Duration::from_secs(1))?;
-    Ok(connection)
+    crate::sqlite::open_read_only(path, Some(Duration::from_secs(1)))
+        .with_context(|| format!("open Hermes store {}", path.display()))
 }
 
 fn table_columns(connection: &Connection, table: &str) -> Result<HashSet<String>> {
@@ -841,7 +838,7 @@ pub(crate) fn parse_usage_file(path: &Path) -> Result<crate::sources::UsageParse
     wal.push("-wal");
     let wal = PathBuf::from(wal);
     let wal_before = crate::sources::UsageDependency::from_path_or_absent(&wal);
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let conn = crate::sqlite::open_read_only(path, None)
         .with_context(|| format!("open Hermes SQLite database {}", path.display()))?;
     let transaction = conn.unchecked_transaction()?;
     let tables = table_names(&transaction)?;

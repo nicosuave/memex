@@ -9,7 +9,7 @@ use anyhow::Result;
 use memchr::{memchr, memmem};
 use once_cell::sync::Lazy;
 use regex::Regex;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use simd_json::BorrowedValue;
 use simd_json::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -211,10 +211,7 @@ pub(crate) fn session_title_metadata_in(
     }
     for home in roots {
         for path in state_database_paths(home) {
-            let Ok(connection) = Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            ) else {
+            let Ok(connection) = crate::sqlite::open_read_only(&path, None) else {
                 continue;
             };
             let Some(query) = title_metadata_query(&connection) else {

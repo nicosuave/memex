@@ -1,7 +1,7 @@
 //! Offline, content-addressed transfer of existing vectors; never runs model inference.
 use crate::{index::SearchIndex, types::Record, vector::VectorIndex};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fs, path::Path};
@@ -168,7 +168,7 @@ pub fn export(root: &Path, cache: &Path) -> Result<Report> {
 }
 
 fn cache_for_import(cache: &Path, model: &str, dimensions: usize) -> Result<Connection> {
-    let db = Connection::open_with_flags(cache, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = crate::sqlite::open_read_only(cache, Some(std::time::Duration::from_secs(2)))?;
     let (saved_model, saved_dimensions, _, format, complete) = metadata(&db)?;
     ensure!(
         complete,

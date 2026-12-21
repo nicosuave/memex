@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Schema name the analytics connection attaches this store under.
-const ATTACHED_SCHEMA: &str = "user_meta";
+pub(crate) const ATTACHED_SCHEMA: &str = "user_meta";
 const MAX_TAG_CHARS: usize = 64;
 const MAX_PROJECT_CHARS: usize = 200;
 
@@ -51,24 +51,23 @@ fn create_tables(conn: &Connection, schema: &str) -> Result<()> {
     Ok(())
 }
 
-/// Attach the assignment store to an analytics connection. Queries name its tables
-/// unqualified, which SQLite resolves to the attached store. A read-only connection
-/// whose store does not exist yet gets empty TEMP tables instead, so queries can
-/// always reference them without creating the file.
-pub(crate) fn attach(conn: &Connection, state_dir: &Path, read_only: bool) -> Result<()> {
+/// Attach the assignment store to a writable analytics connection. Queries name
+/// its tables unqualified, which SQLite resolves to the attached store.
+pub(crate) fn attach(conn: &Connection, state_dir: &Path) -> Result<()> {
     let path = session_meta_path(state_dir);
-    if !read_only {
-        conn.execute(
-            &format!("ATTACH DATABASE ?1 AS {ATTACHED_SCHEMA}"),
-            params![path.to_string_lossy()],
-        )?;
-        return create_tables(conn, ATTACHED_SCHEMA);
-    }
-    if path.exists() {
-        conn.execute(
-            &format!("ATTACH DATABASE ?1 AS {ATTACHED_SCHEMA}"),
-            params![format!("file:{}?mode=ro", uri_path(&path))],
-        )?;
+    conn.execute(
+        &format!("ATTACH DATABASE ?1 AS {ATTACHED_SCHEMA}"),
+        params![path.to_string_lossy()],
+    )?;
+    create_tables(conn, ATTACHED_SCHEMA)
+}
+
+/// Finish setting up the assignment tables on a read-only analytics connection.
+/// If the attached store lacks both assignment tables, detach it and fall back
+/// to empty `TEMP` tables so queries can always reference them without creating
+/// or modifying the file.
+pub(crate) fn finalize_read_only_attach(conn: &Connection, attached: bool) -> Result<()> {
+    if attached {
         let tables: i64 = conn.query_row(
             &format!(
                 "SELECT count(*) FROM {ATTACHED_SCHEMA}.sqlite_master
@@ -83,18 +82,6 @@ pub(crate) fn attach(conn: &Connection, state_dir: &Path, read_only: bool) -> Re
         conn.execute(&format!("DETACH DATABASE {ATTACHED_SCHEMA}"), [])?;
     }
     create_tables(conn, "temp")
-}
-
-fn uri_path(path: &Path) -> String {
-    let mut out = String::new();
-    for byte in path.to_string_lossy().bytes() {
-        match byte {
-            b'?' | b'#' | b'%' => out.push_str(&format!("%{byte:02X}")),
-            b'!'..=b'~' => out.push(byte as char),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }
 
 /// Lowercased, trimmed tag. Tags are case-insensitive labels without commas or

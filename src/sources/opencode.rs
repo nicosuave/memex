@@ -3,7 +3,7 @@ use crate::state::{OpencodeDatabaseState, OpencodeSessionCursor};
 use crate::types::{Record, RecordLinks, SourceKind};
 use crate::usage::{TokenBuckets, UsageEvent};
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use simd_json::BorrowedValue;
 use simd_json::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -174,18 +174,8 @@ pub(crate) fn discover_databases_from_roots(roots: &[PathBuf]) -> anyhow::Result
 /// In particular, this helper does not set journal mode or run checkpoints: those operations
 /// can write beside a database even when the main connection is read-only.
 pub(crate) fn open_read_only_database(path: &Path) -> Result<Connection> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| format!("open OpenCode database read-only: {}", path.display()))?;
-    connection
-        .busy_timeout(Duration::from_millis(1_000))
-        .with_context(|| format!("set OpenCode database busy timeout: {}", path.display()))?;
-    connection
-        .execute_batch("PRAGMA query_only = ON")
-        .with_context(|| format!("enable SQLite query_only for {}", path.display()))?;
-    Ok(connection)
+    crate::sqlite::open_read_only(path, Some(Duration::from_millis(1_000)))
+        .with_context(|| format!("open OpenCode database read-only: {}", path.display()))
 }
 
 const MODERN_SESSION_COLUMNS: &[&str] = &[
