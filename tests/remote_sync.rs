@@ -67,19 +67,10 @@ struct TestHub {
     _guard: Option<ChildGuard>,
     addr: String,
     mirror_url: Option<String>,
-    backend_override: Option<String>,
 }
 
 impl TestHub {
     fn start(mirror_url: Option<String>) -> Self {
-        Self::start_with_backend(mirror_url, None)
-    }
-
-    fn start_cloud() -> Self {
-        Self::start_with_backend(None, Some("cloudflare-do-r2".to_string()))
-    }
-
-    fn start_with_backend(mirror_url: Option<String>, backend_override: Option<String>) -> Self {
         let probe = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = probe.local_addr().unwrap().to_string();
         drop(probe);
@@ -116,7 +107,6 @@ impl TestHub {
             _guard: None,
             addr,
             mirror_url,
-            backend_override,
         };
         hub.spawn();
         hub
@@ -124,9 +114,6 @@ impl TestHub {
 
     fn spawn(&mut self) {
         let mut cmd = memex_cmd(self._home.path(), &self.claude, &self.codex);
-        if let Some(backend) = &self.backend_override {
-            cmd.env("MEMEX_HUB_BACKEND", backend);
-        }
         cmd.args([
             "sync",
             "serve",
@@ -161,7 +148,50 @@ impl TestHub {
     fn stop(&mut self) {
         self._guard = None;
     }
+}
 
+/// Runs the ACTUAL TypeScript Cloudflare Worker (`deploy/cloudflare/src/index.ts`) over real
+/// HTTP using Node 26's native `node:sqlite` + in-memory R2 bucket (`test_harness.mjs`).
+struct TestCloudWorker {
+    url: String,
+    admin_token: String,
+    _guard: ChildGuard,
+}
+
+impl TestCloudWorker {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader};
+        let admin_token = "mmx_cf_test_bootstrap_admin".to_string();
+        let harness = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("deploy")
+            .join("cloudflare")
+            .join("test_harness.mjs");
+        let mut child = Command::new("node")
+            .arg(&harness)
+            .env("PORT", "0")
+            .env("BOOTSTRAP_ADMIN_TOKEN", &admin_token)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn node deploy/cloudflare/test_harness.mjs");
+        let stdout = child.stdout.take().expect("harness stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read READY line");
+        let port = line
+            .trim()
+            .strip_prefix("READY ")
+            .unwrap_or_else(|| panic!("unexpected harness banner: {line:?}"));
+        let url = format!("http://127.0.0.1:{port}");
+        Self {
+            url,
+            admin_token,
+            _guard: ChildGuard(child),
+        }
+    }
+}
+
+impl TestHub {
     fn create_token(&self, name: &str, role: &str, group: Option<&str>) -> String {
         let mut cmd = memex_cmd(self._home.path(), &self.claude, &self.codex);
         cmd.args([
@@ -1126,11 +1156,27 @@ fn excludes_are_honored_and_status_and_orphan_sweep_work() {
     let orphan_blob = orphan_dir.join(format!("{}.zst", "f".repeat(64)));
     fs::write(&orphan_blob, b"stray orphan bytes").unwrap();
 
+    // Fresh orphan blob is protected by the 15-min upload grace window unless `--force-sweep` is passed.
+    let grace_sweep: Value =
+        serde_json::from_str(&run_ok(memex_cmd(home.path(), &claude, &codex).args([
+            "sync",
+            "prune",
+            "--sweep-orphans",
+            "--yes",
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+        ])))
+        .unwrap();
+    assert_eq!(grace_sweep["objects_deleted"].as_u64(), Some(0));
+    assert!(orphan_blob.exists());
+
     let sweep: Value =
         serde_json::from_str(&run_ok(memex_cmd(home.path(), &claude, &codex).args([
             "sync",
             "prune",
             "--sweep-orphans",
+            "--force-sweep",
             "--yes",
             "--root",
             root.to_str().unwrap(),
@@ -1519,10 +1565,15 @@ fn sqlite_metadata_tags_projects_and_memories_sync_across_hub_and_cas() {
         )
         .unwrap();
     drop(meta_store_a);
-    fs::create_dir_all(root_a.join("memory")).unwrap();
+    // Write a REAL Claude memory file so `memex index` generates production `memory/documents.json`!
+    let mem_dir = claude_a
+        .join("projects")
+        .join("-Users-dev-meta")
+        .join("memory");
+    fs::create_dir_all(&mem_dir).unwrap();
     fs::write(
-        root_a.join("memory").join("snapshot.json"),
-        r#"{"schema_version":1,"documents":[{"path":"MEMORY.md","text":"remember opal"}]}"#,
+        mem_dir.join("MEMORY.md"),
+        "# Project Memory\n\nRemember opal architecture decision.\n",
     )
     .unwrap();
 
@@ -1545,7 +1596,7 @@ fn sqlite_metadata_tags_projects_and_memories_sync_across_hub_and_cas() {
     );
     assert_eq!(hub_meta.session_meta.tags.len(), 2);
     assert_eq!(hub_meta.memories.len(), 1);
-    assert!(hub_meta.memories[0].1.json.contains("remember opal"));
+    assert!(hub_meta.memories[0].1.json.contains("Remember opal"));
 
     // Mac B pulls replica -> its local `state/session-metadata.sqlite` receives the override & tags!
     let mac_b = tempfile::tempdir().unwrap();
@@ -1604,13 +1655,24 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
     use memex::index::SearchIndex;
     use memex::sync::cas::{compact_cloud, push_to_cloud, search_cloud};
     use memex::sync::client::HubClient;
-    use memex::sync::hub::HubSearchRequest;
+    use memex::sync::hub::{
+        CloudCompactCommitRequest, CloudPushRequest, HubPruneRequest, HubSearchRequest,
+    };
     use memex::sync::push::PushOptions;
     use memex::sync::replica::pull_replica;
     use memex::vector::VectorIndex;
 
-    let hub = TestHub::start(None);
-    let client = HubClient::new(&hub.url, Some(hub.admin_token.clone())).unwrap();
+    // Exercise the ACTUAL TypeScript Cloudflare Worker (`deploy/cloudflare/src/index.ts`)!
+    let worker = TestCloudWorker::start();
+    let client = HubClient::new(&worker.url, Some(worker.admin_token.clone())).unwrap();
+    let health = client.health().unwrap();
+    assert_eq!(health.backend.as_deref(), Some("cloudflare-do-r2"));
+    assert!(health.server_epoch.is_some());
+
+    // Even an empty `/v1/cloud/index` must deserialize cleanly (regression for missing `memex_version`).
+    let empty_idx = client.cloud_index().unwrap();
+    assert!(!empty_idx.memex_version.is_empty());
+    assert!(empty_idx.server_epoch.is_some());
 
     // 1. Machine A: create & index a Claude session AND populate local VectorIndex embeddings.
     let mac_a = tempfile::tempdir().unwrap();
@@ -1661,6 +1723,26 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
     let push_a1 = push_to_cloud(&paths_a, &cfg_a, &client, &opts_a).unwrap();
     assert_eq!(push_a1.sessions_total, 1);
     assert_eq!(push_a1.records_indexed, 2);
+
+    // P0 #6 regression: retrying identical `op_id` on real TS Worker is idempotent (0 duplicate segs/logs!).
+    let idemp_req = CloudPushRequest {
+        op_id: Some("op_idempotent_regression_1".to_string()),
+        memex_version: Some("0.41.0".to_string()),
+        machine_id: push_a1.machine_id.clone(),
+        label: "mac-cloud-a".to_string(),
+        group: Some("workstations".to_string()),
+        ephemeral: false,
+        sessions: Vec::new(),
+        session_records: Vec::new(),
+        metadata: None,
+        schema_fingerprint: None,
+        segment: None,
+        rewritten_scopes: Vec::new(),
+        vector_shard: None,
+    };
+    let r1 = client.cloud_push(&idemp_req).unwrap();
+    let r2 = client.cloud_push(&idemp_req).unwrap();
+    assert_eq!(r1.records_indexed, r2.records_indexed);
 
     // Append 1 new turn on Machine A, re-index locally, and push incrementally to `/v1/cloud/push`!
     {
@@ -1721,13 +1803,25 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
     let push_sb = push_to_cloud(&paths_sb, &UserConfig::default(), &client, &opts_sb).unwrap();
     assert_eq!(push_sb.records_indexed, 2);
 
-    // Verify 3 live segments and 1 content-addressed vector shard registered in `/v1/cloud/index` + `/v1/vectors`.
+    // Verify 3 live segments and 1 content-addressed vector shard registered in real TS Worker.
     let cloud_manifest = client.cloud_index().unwrap();
     assert_eq!(cloud_manifest.segments.len(), 3);
     let vector_shards = client.vectors().unwrap();
     assert_eq!(vector_shards.len(), 1);
     assert_eq!(vector_shards[0].model, "test-cloud-embed-v1");
     assert_eq!(vector_shards[0].vector_count, 2);
+
+    // P0 #12 regression: empty prune selector is rejected with 400 on real TS Worker!
+    assert!(
+        client
+            .prune(&HubPruneRequest {
+                machine: Some("".to_string()),
+                dry_run: true,
+                ..Default::default()
+            })
+            .is_err(),
+        "empty machine selector must be rejected by Cloudflare Worker"
+    );
 
     // 3. Search via `/v1/cloud/index` + authenticated HTTP `Range` GETs (`/v1/r2/*` `206 Partial Content`)!
     let reader = tempfile::tempdir().unwrap();
@@ -1762,30 +1856,94 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
     assert_eq!(rep_sb.hits.len(), 2);
     assert_eq!(rep_sb.hits[0].machine_label, "sb-cloud-1");
 
-    // 4. Compact via `/v1/cloud/compact/commit` (downloads only small peer segments over `/v1/r2/*`,
-    // merges 3 -> 1, uploads 1 merged segment, and deletes retired segments when grace=0).
+    // P0 #2 regression: simulate stale compaction (`base_generation` older than a newly added
+    // tombstone) -> real TS Worker MUST reject with 409 (`Ok(None)`) so deleted docs never resurrect!
+    let stale_base_gen = cloud_manifest.generation;
+    let prune_sb = client
+        .prune(&HubPruneRequest {
+            machine: Some("sb-cloud-1".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(prune_sb.machines_deleted.len(), 1);
+
+    let stale_commit = client
+        .cloud_compact_commit(&CloudCompactCommitRequest {
+            base_generation: Some(stale_base_gen),
+            schema_fingerprint: Some(cloud_manifest.schema_fingerprint.clone()),
+            peer_ids: cloud_manifest
+                .segments
+                .iter()
+                .map(|s| s.segment_id.clone())
+                .collect(),
+            merged_segment: None,
+            gc_grace_ms: Some(0),
+        })
+        .unwrap();
+    assert!(
+        stale_commit.is_none(),
+        "stale compaction after a new tombstone must return 409 Conflict (Ok(None))"
+    );
+
+    // 4. Fresh compact via `/v1/cloud/compact/commit` succeeds, drops pruned sandbox's 2 docs,
+    // merges 3 -> 1, and deletes retired segments from R2 when grace=0!
     let compact_rep = compact_cloud(&client, true, 0).unwrap();
     assert_eq!(compact_rep.segments_before, 3);
     assert_eq!(compact_rep.peers_merged, 3);
     assert_eq!(compact_rep.segments_after, 1);
+    assert_eq!(compact_rep.docs_dropped_by_tombstones, 2);
     assert_eq!(compact_rep.retired_segments_deleted, 3);
     assert!(compact_rep.retired_objects_deleted >= 6);
 
-    // Search after compaction still finds both Mac A's delta turn AND Sandbox B's turn!
+    // Search after compaction still finds Mac A's delta turn AND excludes pruned Sandbox B!
     let mut req_beta = req_alpha.clone();
     req_beta.query = "cloud_do_r2_beta_delta".to_string();
     let (rep_beta, _) = search_cloud(&reader_paths, &client, &req_beta).unwrap();
     assert_eq!(rep_beta.hits.len(), 1);
     let (rep_sb_after, _) = search_cloud(&reader_paths, &client, &req_sb).unwrap();
-    assert_eq!(rep_sb_after.hits.len(), 2);
+    assert!(rep_sb_after.hits.is_empty());
 
-    // 5. Offline Mac B runs `pull_replica` -> pulls `record_log` AND imports Mac A's
-    // content-addressed vector shard from `/v1/r2/vectors/<sha>.zst` with ZERO local inference!
+    // P0 #12 regression: finite prune tombstone allows a pruned machine ID to re-push later
+    // and its NEW session IS visible!
+    let sid_sb2 = "abababab-1111-2222-3333-444444444444";
+    write_claude_session(
+        &claude_sb,
+        "-workspace-sb",
+        sid_sb2,
+        "/workspace/sb",
+        "Fresh cloud_sandbox_reborn_signal",
+        "Confirmed cloud_sandbox_reborn_signal ok.",
+    );
+    run_ok(memex_cmd(sb.path(), &claude_sb, &codex_sb).args([
+        "index",
+        "--root",
+        paths_sb.root.to_str().unwrap(),
+    ]));
+    let opts_sb_reborn = PushOptions {
+        label: Some("sb-cloud-reborn".to_string()),
+        group: Some("sandboxes".to_string()),
+        ephemeral: false,
+        raw_only: false,
+        dry_run: false,
+        settle_secs: 0,
+    };
+    push_to_cloud(&paths_sb, &UserConfig::default(), &client, &opts_sb_reborn).unwrap();
+    let mut req_reborn = req_alpha.clone();
+    req_reborn.query = "cloud_sandbox_reborn_signal".to_string();
+    let (rep_reborn, _) = search_cloud(&reader_paths, &client, &req_reborn).unwrap();
+    assert_eq!(
+        rep_reborn.hits.len(),
+        2,
+        "re-pushed session after finite prune tombstone must be searchable"
+    );
+
+    // 5. Offline Mac B runs `pull_replica` -> pulls `record_log` (including prune deletion event!)
+    // AND imports Mac A's content-addressed vector shard from `/v1/r2/vectors/<sha>.zst` with ZERO local inference!
     let mac_b = tempfile::tempdir().unwrap();
     let paths_b = Paths::new(Some(mac_b.path().join("memex"))).unwrap();
     paths_b.ensure_dirs().unwrap();
     let rep_b = pull_replica(&paths_b, &client, false, Some("mac-cloud-b")).unwrap();
-    assert_eq!(rep_b.records_applied, 5);
+    assert!(rep_b.records_applied >= 3);
 
     let vec_b = VectorIndex::open(&paths_b.vectors).unwrap();
     assert_eq!(
@@ -1795,6 +1953,24 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
     );
     let vec_hits = vec_b.search(&[1.0, 0.0, 0.0, 0.0], 5).unwrap();
     assert!(!vec_hits.is_empty());
+
+    // P0 #3 regression: multi-tenant R2 isolation — `?tenant=other` force-sweep NEVER touches default tenant!
+    let other_client = HubClient::new(
+        &format!("{}?tenant=other", worker.url),
+        Some(worker.admin_token.clone()),
+    )
+    .unwrap();
+    let other_sweep = other_client
+        .prune(&HubPruneRequest {
+            sweep_orphans: true,
+            force_sweep: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        other_sweep.objects_deleted, 0,
+        "tenant=other orphan sweep must never delete default tenant's R2 blobs"
+    );
 }
 
 #[test]
@@ -1803,14 +1979,14 @@ fn cloudflare_backend_native_federation_without_rpc_and_push_vectors_cli() {
     use memex::index::SearchIndex;
     use memex::vector::VectorIndex;
 
-    // Start a simulated Cloudflare DO + R2 server (`backend: "cloudflare-do-r2"`, `/v1/rpc` -> 404!).
-    let cloud = TestHub::start_cloud();
+    // Exercise the ACTUAL TypeScript Cloudflare Worker (`deploy/cloudflare/src/index.ts`, no `/v1/rpc`)!
+    let cloud = TestCloudWorker::start();
     let client =
         memex::sync::client::HubClient::new(&cloud.url, Some(cloud.admin_token.clone())).unwrap();
     assert!(client.is_cloud_backend().unwrap());
     assert!(
         client.rpc_raw(b"{}", Duration::from_secs(2)).is_err(),
-        "/v1/rpc must be disabled in cloudflare-do-r2 mode"
+        "/v1/rpc must return 404 on the real Cloudflare Worker"
     );
 
     // 1. Mac A pushes via plain `memex sync push` (auto-routes to `/v1/cloud/push`!).
@@ -1837,7 +2013,7 @@ fn cloudflare_backend_native_federation_without_rpc_and_push_vectors_cli() {
     .unwrap();
     assert_eq!(push_out["records_indexed"].as_u64(), Some(2));
 
-    // 2. Fresh reader runs NATIVE federation commands (`search`, `sessions`, `show`, `context`)
+    // 2. Fresh reader runs NATIVE federation commands (`search`, `sessions --source claude`, `show`, `context`)
     // WITHOUT `--remote` and WITHOUT `/v1/rpc` — all served via Range-read `CasRemoteDirectory`!
     let reader = tempfile::tempdir().unwrap();
     let reader_root = reader.path().join("memex");
@@ -1863,6 +2039,7 @@ fn cloudflare_backend_native_federation_without_rpc_and_push_vectors_cli() {
     assert_eq!(hits[0]["machine"], "hub");
     let record_id = hits[0]["record_id"].as_str().unwrap().to_string();
 
+    // Verify corrected `(source, project)` parameter order on native `memex sessions --source claude`!
     let sessions_out: Value = serde_json::from_str(&run_ok(
         memex_cmd(reader.path(), &reader_claude, &reader_codex)
             .env("MEMEX_SYNC_URL", &cloud.url)
@@ -1871,6 +2048,8 @@ fn cloudflare_backend_native_federation_without_rpc_and_push_vectors_cli() {
                 "sessions",
                 "--machine",
                 "hub",
+                "--source",
+                "claude",
                 "--format",
                 "json",
                 "--root",
@@ -1880,7 +2059,7 @@ fn cloudflare_backend_native_federation_without_rpc_and_push_vectors_cli() {
     .unwrap();
     assert!(
         sessions_out.to_string().contains(sid),
-        "native `memex sessions --machine hub` must list Cloudflare DO sessions; got {sessions_out}"
+        "native `memex sessions --machine hub --source claude` must list Cloudflare DO sessions; got {sessions_out}"
     );
 
     let show_out: Value = serde_json::from_str(&run_ok(

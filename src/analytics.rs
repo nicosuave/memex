@@ -629,6 +629,27 @@ impl AnalyticsStore {
         delete_scope(&self.conn, scope)
     }
 
+    pub fn delete_session_for_source(
+        &self,
+        source: SourceKind,
+        scope: &SessionScope,
+    ) -> Result<()> {
+        let _rows_deleted = self.conn.execute(
+            "DELETE FROM sessions WHERE source = ?1 AND source_path = ?2 AND session_id = ?3",
+            params![source.storage_label(), scope.source_path, scope.session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_source_path_prefix(&self, prefix: &str) -> Result<()> {
+        let like = format!("{prefix}%");
+        let _rows_deleted = self.conn.execute(
+            "DELETE FROM sessions WHERE source_path LIKE ?1",
+            params![like],
+        )?;
+        Ok(())
+    }
+
     pub fn query_sessions(
         &self,
         source: Option<SourceFilter>,
@@ -1430,6 +1451,25 @@ impl AnalyticsWriter {
 
     pub fn delete_session_scope(&self, scope: &SessionScope) -> Result<()> {
         self.store.delete_session_scope(scope)
+    }
+
+    pub fn delete_session_for_source(
+        &mut self,
+        source: SourceKind,
+        scope: &SessionScope,
+    ) -> Result<()> {
+        self.sessions.remove(&SessionKey {
+            source,
+            session_id: scope.session_id.clone(),
+            source_path: scope.source_path.clone(),
+        });
+        self.store.delete_session_for_source(source, scope)
+    }
+
+    pub fn delete_source_path_prefix(&mut self, prefix: &str) -> Result<()> {
+        self.sessions
+            .retain(|k, _| !k.source_path.starts_with(prefix));
+        self.store.delete_source_path_prefix(prefix)
     }
 
     pub(crate) fn set_codex_metadata_checkpoint(

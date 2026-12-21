@@ -50,6 +50,20 @@ impl HubClient {
         &self.base_url
     }
 
+    fn endpoint_url(&self, path: &str, extra_query: &[(&str, &str)]) -> Result<String> {
+        let mut parsed = url::Url::parse(&self.base_url)?;
+        let base_path = parsed.path().trim_end_matches('/');
+        let rel = path.trim_start_matches('/');
+        parsed.set_path(&format!("{base_path}/{rel}"));
+        if !extra_query.is_empty() {
+            let mut pairs = parsed.query_pairs_mut();
+            for (k, v) in extra_query {
+                pairs.append_pair(k, v);
+            }
+        }
+        Ok(parsed.into())
+    }
+
     pub fn token_fingerprint(&self) -> String {
         match &self.token {
             Some(tok) => super::sha256_hex(tok.as_bytes()),
@@ -78,11 +92,43 @@ impl HubClient {
         self.post_json("/v1/cloud/push", payload)
     }
 
+    /// Returns `Ok(None)` when the control plane rejects the commit with `409 Conflict`
+    /// (stale `base_generation` due to concurrent tombstones or already-retired peers),
+    /// signaling the caller to re-fetch `/v1/cloud/index` and rebuild.
     pub fn cloud_compact_commit(
         &self,
         req: &CloudCompactCommitRequest,
-    ) -> Result<CloudCompactCommitResponse> {
-        self.post_json("/v1/cloud/compact/commit", req)
+    ) -> Result<Option<CloudCompactCommitResponse>> {
+        let url = self.endpoint_url("/v1/cloud/compact/commit", &[])?;
+        for attempt in 1..=MAX_RETRIES {
+            let mut http_req = self.agent.post(&url);
+            if let Some(token) = &self.token {
+                http_req = http_req.header("Authorization", format!("Bearer {token}"));
+            }
+            match http_req.send_json(req) {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if status == 409 {
+                        return Ok(None);
+                    }
+                    if (200..300).contains(&status) {
+                        return Ok(Some(parse_json_body(r)?));
+                    }
+                    let msg = read_error_body(r);
+                    if is_transient_status(status) && attempt < MAX_RETRIES {
+                        std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                        continue;
+                    }
+                    bail!("hub POST /v1/cloud/compact/commit failed (HTTP {status}): {msg}");
+                }
+                Err(err) if attempt < MAX_RETRIES => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                }
+                Err(err) => return Err(anyhow!("hub POST /v1/cloud/compact/commit: {err}")),
+            }
+        }
+        unreachable!()
     }
 
     pub fn vectors(&self) -> Result<Vec<VectorShardRef>> {
@@ -96,7 +142,7 @@ impl HubClient {
 
     pub fn put_r2(&self, key: &str, data: &[u8]) -> Result<()> {
         let trimmed = key.trim_start_matches('/');
-        let url = format!("{}/v1/r2/{trimmed}", self.base_url);
+        let url = self.endpoint_url(&format!("/v1/r2/{trimmed}"), &[])?;
         for attempt in 1..=MAX_RETRIES {
             let mut req = self.agent.put(&url);
             if let Some(token) = &self.token {
@@ -130,7 +176,7 @@ impl HubClient {
 
     pub fn get_r2(&self, key: &str) -> Result<Option<Bytes>> {
         let trimmed = key.trim_start_matches('/');
-        let url = format!("{}/v1/r2/{trimmed}", self.base_url);
+        let url = self.endpoint_url(&format!("/v1/r2/{trimmed}"), &[])?;
         for attempt in 1..=MAX_RETRIES {
             let mut req = self.agent.get(&url);
             if let Some(token) = &self.token {
@@ -172,9 +218,10 @@ impl HubClient {
             return Ok(Bytes::new());
         }
         let trimmed = key.trim_start_matches('/');
-        let url = format!("{}/v1/r2/{trimmed}", self.base_url);
+        let url = self.endpoint_url(&format!("/v1/r2/{trimmed}"), &[])?;
         let expected = (range.end - range.start) as usize;
         let range_hdr = format!("bytes={}-{}", range.start, range.end - 1);
+        let expected_prefix = format!("bytes {}-{}/", range.start, range.end - 1);
         for attempt in 1..=MAX_RETRIES {
             let mut req = self.agent.get(&url).header("Range", &range_hdr);
             if let Some(token) = &self.token {
@@ -184,6 +231,17 @@ impl HubClient {
                 Ok(r) => {
                     let status = r.status().as_u16();
                     if status == 206 || status == 200 {
+                        if status == 206
+                            && let Some(cr) = r
+                                .headers()
+                                .get("content-range")
+                                .and_then(|v| v.to_str().ok())
+                            && !cr.starts_with(&expected_prefix)
+                        {
+                            bail!(
+                                "ranged GET /v1/r2/{trimmed} returned unexpected Content-Range {cr:?}, expected prefix {expected_prefix:?}"
+                            );
+                        }
                         let mut bytes = Vec::with_capacity(expected);
                         r.into_body()
                             .as_reader()
@@ -229,16 +287,14 @@ impl HubClient {
         limit: usize,
         exclude_machine: Option<&str>,
     ) -> Result<HubRecordLogResponse> {
-        let mut url = url::Url::parse(&format!("{}/v1/records", self.base_url))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("since", &since.to_string());
-            pairs.append_pair("limit", &limit.to_string());
-            if let Some(m) = exclude_machine {
-                pairs.append_pair("exclude_machine", m);
-            }
+        let since_s = since.to_string();
+        let limit_s = limit.to_string();
+        let mut q: Vec<(&str, &str)> = vec![("since", &since_s), ("limit", &limit_s)];
+        if let Some(m) = exclude_machine {
+            q.push(("exclude_machine", m));
         }
-        self.get_json_url(url.as_str())
+        let url = self.endpoint_url("/v1/records", &q)?;
+        self.get_json_url(&url)
     }
 
     pub fn check_blobs(&self, sha256s: Vec<String>) -> Result<Vec<String>> {
@@ -251,7 +307,7 @@ impl HubClient {
     }
 
     pub fn put_blob(&self, sha256: &str, compressed: &[u8]) -> Result<()> {
-        let url = format!("{}/v1/blobs/{sha256}", self.base_url);
+        let url = self.endpoint_url(&format!("/v1/blobs/{sha256}"), &[])?;
         for attempt in 1..=MAX_RETRIES {
             let mut req = self.agent.put(&url);
             if let Some(token) = &self.token {
@@ -286,7 +342,7 @@ impl HubClient {
     }
 
     pub fn get_blob(&self, sha256: &str) -> Result<Vec<u8>> {
-        let url = format!("{}/v1/blobs/{sha256}", self.base_url);
+        let url = self.endpoint_url(&format!("/v1/blobs/{sha256}"), &[])?;
         for attempt in 1..=MAX_RETRIES {
             let mut req = self.agent.get(&url);
             if let Some(token) = &self.token {
@@ -323,7 +379,7 @@ impl HubClient {
     pub fn push(&self, payload: &HubPushRequest) -> Result<HubPushResponse> {
         let json = serde_json::to_vec(payload)?;
         let compressed = zstd::encode_all(json.as_slice(), 3)?;
-        let url = format!("{}/v1/push", self.base_url);
+        let url = self.endpoint_url("/v1/push", &[])?;
         for attempt in 1..=MAX_RETRIES {
             let mut req = self.agent.post(&url);
             if let Some(token) = &self.token {
@@ -368,36 +424,32 @@ impl HubClient {
         project: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RemoteSessionEntry>> {
-        let mut url = url::Url::parse(&format!("{}/v1/sessions", self.base_url))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("limit", &limit.to_string());
-            if let Some(m) = machine {
-                pairs.append_pair("machine", m);
-            }
-            if let Some(g) = group {
-                pairs.append_pair("group", g);
-            }
-            if let Some(s) = source {
-                pairs.append_pair("source", s);
-            }
-            if let Some(p) = project {
-                pairs.append_pair("project", p);
-            }
+        let limit_s = limit.to_string();
+        let mut q: Vec<(&str, &str)> = vec![("limit", &limit_s)];
+        if let Some(m) = machine {
+            q.push(("machine", m));
         }
-        self.get_json_url(url.as_str())
+        if let Some(g) = group {
+            q.push(("group", g));
+        }
+        if let Some(s) = source {
+            q.push(("source", s));
+        }
+        if let Some(p) = project {
+            q.push(("project", p));
+        }
+        let url = self.endpoint_url("/v1/sessions", &q)?;
+        self.get_json_url(&url)
     }
 
     pub fn machines(&self, group: Option<&str>, expand: bool) -> Result<MachinesReport> {
-        let mut url = url::Url::parse(&format!("{}/v1/machines", self.base_url))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("expand", if expand { "true" } else { "false" });
-            if let Some(g) = group {
-                pairs.append_pair("group", g);
-            }
+        let exp = if expand { "true" } else { "false" };
+        let mut q: Vec<(&str, &str)> = vec![("expand", exp)];
+        if let Some(g) = group {
+            q.push(("group", g));
         }
-        self.get_json_url(url.as_str())
+        let url = self.endpoint_url("/v1/machines", &q)?;
+        self.get_json_url(&url)
     }
 
     pub fn session_files(
@@ -406,20 +458,18 @@ impl HubClient {
         machine: Option<&str>,
         group: Option<&str>,
     ) -> Result<Vec<HubSessionMatch>> {
-        let mut url = url::Url::parse(&format!("{}/v1/sessions/files", self.base_url))?;
-        {
-            let mut pairs = url.query_pairs_mut();
-            if let Some(sid) = session_id {
-                pairs.append_pair("session_id", sid);
-            }
-            if let Some(m) = machine {
-                pairs.append_pair("machine", m);
-            }
-            if let Some(g) = group {
-                pairs.append_pair("group", g);
-            }
+        let mut q: Vec<(&str, &str)> = Vec::new();
+        if let Some(sid) = session_id {
+            q.push(("session_id", sid));
         }
-        self.get_json_url(url.as_str())
+        if let Some(m) = machine {
+            q.push(("machine", m));
+        }
+        if let Some(g) = group {
+            q.push(("group", g));
+        }
+        let url = self.endpoint_url("/v1/sessions/files", &q)?;
+        self.get_json_url(&url)
     }
 
     pub fn prune(&self, req: &HubPruneRequest) -> Result<PruneReport> {
@@ -434,7 +484,7 @@ impl HubClient {
             .http_status_as_error(false)
             .build();
         let agent = Agent::new_with_config(config);
-        let url = format!("{}/v1/rpc", self.base_url);
+        let url = self.endpoint_url("/v1/rpc", &[])?;
         for attempt in 1..=MAX_RETRIES {
             let mut req = agent.post(&url);
             if let Some(token) = &self.token {
@@ -472,7 +522,7 @@ impl HubClient {
     }
 
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let url = format!("{}{path}", self.base_url);
+        let url = self.endpoint_url(path, &[])?;
         self.get_json_url(&url)
     }
 
@@ -506,7 +556,7 @@ impl HubClient {
     }
 
     fn post_json<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
-        let url = format!("{}{path}", self.base_url);
+        let url = self.endpoint_url(path, &[])?;
         for attempt in 1..=MAX_RETRIES {
             let mut req = self.agent.post(&url);
             if let Some(token) = &self.token {

@@ -1,14 +1,21 @@
 //! Cursor-based incremental pull-replica for persistent workstations (`[sync] pull_replica = true`).
 //!
-//! Ephemeral sandboxes keep `pull_replica = false` (0 local download; federated HTTP RPC to the
-//! hub). Persistent laptops that want 100% offline search across all machines opt into
-//! `pull_replica = true`: each cycle pulls only new entries from `GET /v1/records?since=<seq>`
-//! and applies them directly into the local `SearchIndex` and `AnalyticsStore` under
-//! `hub://<machine_id>/<origin_path>` using non-colliding high-bit `doc_id`s.
+//! Durability & concurrency guarantees:
+//! - Holds `IngestLease` across loading `replica-state.json`, applying each page, and durably
+//!   persisting `replica-state.json` (fail-closed: checkpoint errors propagate).
+//! - Commits page-by-page so catch-up memory stays bounded.
+//! - Tracks `server_epoch` so replacing a remote hub/DO cleanly resets the cursor instead of
+//!   inheriting a stale sequence number.
+//! - Derives deterministic high-bit `doc_id`s from `(server_epoch, seq, record_idx)` so multiple
+//!   hubs can never collide in the local index.
+//! - Applies explicit `deleted: true` log entries from remote prunes so pruned machines disappear
+//!   from offline replicas too.
+//! - Syncs metadata and unseen vector shards independently of record arrival, acquiring the shared
+//!   embedding lease (`IngestLease::acquire_embedding`) around vector publication.
 
 use super::client::HubClient;
-use super::hub::{HUB_PATH_PREFIX, HubRecordLogEntry, encode_hub_path};
-use crate::analytics::{AnalyticsStore, AnalyticsWriter, analytics_path};
+use super::hub::{HUB_PATH_PREFIX, encode_hub_path};
+use crate::analytics::{AnalyticsWriter, analytics_path};
 use crate::config::Paths;
 use crate::index::SearchIndex;
 use crate::lease::IngestLease;
@@ -16,14 +23,12 @@ use crate::machine_identity::MachineIdentity;
 use crate::types::SourceKind;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::time::Duration;
 
-/// High-bit namespace for replicated remote documents so their `doc_id`s can never collide with
-/// local `IngestState.next_doc_id` allocations (which start at 1).
-const REPLICA_DOC_ID_BASE: u64 = 1u64 << 62;
 const REPLICA_PAGE_LIMIT: usize = 64;
 const REPLICA_LEASE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -45,7 +50,14 @@ struct ReplicaState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ReplicaTargetState {
     last_seq: i64,
-    next_doc_offset: u64,
+    #[serde(default)]
+    server_epoch: Option<String>,
+    #[serde(default)]
+    has_applied_foreign_records: bool,
+    #[serde(default)]
+    last_meta_digest: Option<String>,
+    #[serde(default)]
+    imported_vector_shards: HashSet<String>,
 }
 
 fn load_replica_state(paths: &Paths) -> ReplicaState {
@@ -56,18 +68,33 @@ fn load_replica_state(paths: &Paths) -> ReplicaState {
         .unwrap_or_default()
 }
 
-fn save_replica_state(paths: &Paths, state: &ReplicaState) {
+fn save_replica_state(paths: &Paths, state: &ReplicaState) -> Result<()> {
     let sync_dir = paths.root.join("sync");
-    if fs::create_dir_all(&sync_dir).is_err() {
-        return;
-    }
+    fs::create_dir_all(&sync_dir).with_context(|| format!("create {}", sync_dir.display()))?;
     let target = sync_dir.join("replica-state.json");
-    if let Ok(json) = serde_json::to_vec(state)
-        && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&sync_dir)
-        && tmp.write_all(&json).is_ok()
-    {
-        let _ = tmp.persist(target);
-    }
+    let json = serde_json::to_vec(state)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&sync_dir)?;
+    tmp.write_all(&json)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&target)
+        .map_err(|e| e.error)
+        .with_context(|| format!("persist {}", target.display()))?;
+    Ok(())
+}
+
+/// Deterministic, globally unique high-bit `doc_id` derived from `(server_epoch, seq, idx)` so
+/// multiple hubs never collide and replaying the same event yields the exact same `doc_id`.
+fn replica_doc_id(server_epoch: &str, seq: i64, idx: usize) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(server_epoch.as_bytes());
+    hasher.update(b":");
+    hasher.update(seq.to_le_bytes());
+    hasher.update(b":");
+    hasher.update((idx as u64).to_le_bytes());
+    let digest = hasher.finalize();
+    let raw = u64::from_le_bytes(digest[..8].try_into().expect("8 bytes"));
+    // Reserve top bit (`1 << 63`) so replica doc IDs are strictly disjoint from local IDs.
+    (1u64 << 63) | (raw & ((1u64 << 63) - 1)).max(1)
 }
 
 /// Detect whether the local index/analytics store was rebuilt or wiped since our last pull
@@ -95,11 +122,43 @@ fn local_has_replicated_rows(paths: &Paths) -> bool {
     .is_ok()
 }
 
+fn collect_hub_paths_for_machine(paths: &Paths, machine_prefix: &str) -> Vec<String> {
+    let db_path = analytics_path(&paths.state);
+    let mut out = HashSet::new();
+    if db_path.exists()
+        && let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        && let Ok(mut stmt) =
+            conn.prepare("SELECT DISTINCT source_path FROM sessions WHERE source_path LIKE ?1")
+    {
+        let like = format!("{machine_prefix}%");
+        if let Ok(rows) = stmt.query_map(rusqlite::params![like], |r| r.get::<_, String>(0)) {
+            for sp in rows.flatten() {
+                out.insert(sp);
+            }
+        }
+    }
+    if out.is_empty()
+        && SearchIndex::exists(&paths.index)
+        && let Ok(idx) = SearchIndex::open_existing(&paths.index)
+    {
+        let _ = idx.for_each_record(|rec| {
+            if rec.source_path.starts_with(machine_prefix) {
+                out.insert(rec.source_path);
+            }
+            Ok(())
+        });
+    }
+    out.into_iter().collect()
+}
+
 /// Pull incremental remote records from `GET /v1/records?since=<seq>` into the local index so
 /// normal `memex search`, `memex sessions`, `memex show`, and `memex context` work 100% offline.
 ///
-/// When already caught up, performs 0 local disk writes (never touches Tantivy, Analytics, or
-/// `replica-state.json`).
+/// When already caught up (same seq, metadata digest, and vector shard set), performs 0 local
+/// disk writes.
 pub fn pull_replica(
     paths: &Paths,
     client: &HubClient,
@@ -107,140 +166,265 @@ pub fn pull_replica(
     label: Option<&str>,
 ) -> Result<PullReplicaReport> {
     let identity = MachineIdentity::resolve(paths, ephemeral, label)?;
-    let mut state = load_replica_state(paths);
     let target_key = format!("hub:{}", client.base_url());
-    let target = state.targets.entry(target_key).or_default();
 
-    // Auto-recover if the local index was rebuilt since the last replica pull.
-    if target.last_seq > 0 && !local_has_replicated_rows(paths) {
+    // Fast read-only peek BEFORE acquiring any write lock so an idle laptop does 0 disk writes
+    // (not even creating/touching lock files when nothing changed!).
+    let peek_state = load_replica_state(paths);
+    let peek_target = peek_state.targets.get(&target_key);
+    let peek_seq = peek_target.map(|t| t.last_seq).unwrap_or(0);
+    let peek_epoch = peek_target.and_then(|t| t.server_epoch.as_deref());
+    let peek_needs_rebuild = peek_target.is_some_and(|t| {
+        t.last_seq > 0 && t.has_applied_foreign_records && !local_has_replicated_rows(paths)
+    });
+
+    let first_page = client.records(
+        if peek_needs_rebuild { 0 } else { peek_seq },
+        REPLICA_PAGE_LIMIT,
+        Some(&identity.uuid),
+    )?;
+    let epoch_changed = first_page
+        .server_epoch
+        .as_deref()
+        .is_some_and(|ep| peek_epoch.is_some() && peek_epoch != Some(ep));
+
+    // Check independent metadata & vector shard freshness too (never skip metadata-only or
+    // late vector updates when 0 new records arrived!).
+    let remote_meta = client.metadata().ok();
+    let meta_digest = remote_meta.as_ref().map(|m| {
+        let payload = super::meta::MetadataSyncPayload {
+            session_meta: m.session_meta.clone(),
+            ..Default::default()
+        };
+        payload.digest()
+    });
+    let meta_changed = meta_digest.as_deref().is_some_and(|d| {
+        !remote_meta
+            .as_ref()
+            .is_none_or(|m| m.session_meta.is_empty())
+            && peek_target.and_then(|t| t.last_meta_digest.as_deref()) != Some(d)
+    });
+    let unseen_shards: Vec<super::vectors::VectorShardRef> = client
+        .vectors()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !peek_target.is_some_and(|t| t.imported_vector_shards.contains(&s.shard_sha)))
+        .collect();
+
+    let records_idle = !peek_needs_rebuild
+        && !epoch_changed
+        && first_page.entries.is_empty()
+        && first_page.next_seq == peek_seq;
+    if records_idle && !meta_changed && unseen_shards.is_empty() {
+        return Ok(PullReplicaReport {
+            entries_applied: 0,
+            records_applied: 0,
+            previous_seq: peek_seq,
+            current_seq: peek_seq,
+            up_to_date: true,
+        });
+    }
+
+    // Hold `IngestLease` across loading authoritative `replica-state.json`, page-by-page apply,
+    // and durable checkpoint save!
+    paths.ensure_dirs()?;
+    let lease = IngestLease::acquire(paths, "sync pull-replica", REPLICA_LEASE_TIMEOUT)
+        .context("acquire ingest lease for sync pull-replica")?;
+
+    let mut state = load_replica_state(paths);
+    let mut target = state.targets.remove(&target_key).unwrap_or_default();
+
+    // Auto-recover if the local index was rebuilt OR the remote server_epoch changed.
+    let remote_epoch_now = first_page.server_epoch.clone();
+    let epoch_reset = remote_epoch_now.as_deref().is_some_and(|ep| {
+        target.server_epoch.is_some() && target.server_epoch.as_deref() != Some(ep)
+    });
+    let local_wiped = target.last_seq > 0
+        && target.has_applied_foreign_records
+        && !local_has_replicated_rows(paths);
+    if epoch_reset || local_wiped {
         target.last_seq = 0;
-        target.next_doc_offset = 0;
+        target.has_applied_foreign_records = false;
+        target.imported_vector_shards.clear();
+        target.last_meta_digest = None;
+    }
+    if let Some(ep) = remote_epoch_now {
+        target.server_epoch = Some(ep);
     }
 
     let previous_seq = target.last_seq;
     let mut cursor = previous_seq;
-    let mut entries: Vec<HubRecordLogEntry> = Vec::new();
+    let mut total_entries = 0usize;
+    let mut total_records = 0usize;
+    let mut state_dirty = false;
 
+    let epoch_key = target
+        .server_epoch
+        .clone()
+        .unwrap_or_else(|| client.base_url().to_string());
+
+    // Ensure local ingest checkpoint exists before populating a fresh index.
+    let state_path = paths.state.join("ingest.json");
+    if !crate::state::checkpoint::has_authority(&state_path)? {
+        let _ = crate::state::checkpoint::CheckpointWriter::open(&state_path, &lease, true)?;
+    }
+
+    // Apply pages incrementally and persist `replica-state.json` after EVERY committed page!
+    let mut cached_first =
+        (!epoch_reset && !local_wiped && cursor == peek_seq).then_some(first_page);
     loop {
-        let page = client.records(cursor, REPLICA_PAGE_LIMIT, Some(&identity.uuid))?;
+        let page = match cached_first.take() {
+            Some(p) => p,
+            None => client.records(cursor, REPLICA_PAGE_LIMIT, Some(&identity.uuid))?,
+        };
+        if let Some(ep) = &page.server_epoch
+            && target.server_epoch.as_deref() != Some(ep.as_str())
+        {
+            target.server_epoch = Some(ep.clone());
+            state_dirty = true;
+        }
         let advanced = page.next_seq > cursor;
-        cursor = page.next_seq;
-        entries.extend(page.entries);
+        let next_cursor = page.next_seq;
+
+        if !page.entries.is_empty() {
+            let index = SearchIndex::open_or_create_for_continuous_ingest(&paths.index)?;
+            let mut writer = index.writer()?;
+            let mut analytics = AnalyticsWriter::open(analytics_path(&paths.state))?;
+
+            for entry in page.entries {
+                total_entries += 1;
+                if entry.deleted {
+                    // Explicit prune deletion event: purge all replicated records for this machine!
+                    let prefix = format!("{HUB_PATH_PREFIX}{}/", entry.machine_id);
+                    for sp in collect_hub_paths_for_machine(paths, &prefix) {
+                        index.delete_by_source_path(&mut writer, &sp);
+                    }
+                    analytics.delete_source_path_prefix(&prefix)?;
+                    continue;
+                }
+
+                let Some(source_kind) = SourceKind::from_label(&entry.source) else {
+                    continue;
+                };
+                let paths_for_entry: HashSet<String> = entry
+                    .records
+                    .iter()
+                    .map(|r| encode_hub_path(&entry.machine_id, &r.source_path))
+                    .collect();
+                for hub_path in &paths_for_entry {
+                    if !entry.incremental {
+                        let scope = crate::state::SessionScope {
+                            session_id: entry.session_id.clone(),
+                            source_path: hub_path.clone(),
+                        };
+                        index.delete_by_source_scope(&mut writer, &scope)?;
+                        analytics.delete_session_for_source(source_kind, &scope)?;
+                    }
+                    if let Some(cwd_str) = &entry.cwd {
+                        analytics.set_session_cwd(
+                            source_kind,
+                            hub_path,
+                            &entry.session_id,
+                            cwd_str,
+                        );
+                    }
+                }
+
+                let mut seen_ids = HashSet::with_capacity(entry.records.len());
+                for (rec_idx, mut record) in entry.records.into_iter().enumerate() {
+                    let cid = crate::retrieval::canonical_record_id(&record);
+                    if !seen_ids.insert(cid) {
+                        continue;
+                    }
+                    record.doc_id = replica_doc_id(&epoch_key, entry.seq, rec_idx);
+                    record.source_path = encode_hub_path(&entry.machine_id, &record.source_path);
+                    analytics.record(&record)?;
+                    index.add_record_owned(&mut writer, record)?;
+                    total_records += 1;
+                    target.has_applied_foreign_records = true;
+                }
+            }
+
+            writer.commit()?;
+            index.publish_generation()?;
+            analytics.flush()?;
+        }
+
+        if advanced || total_entries > 0 {
+            cursor = next_cursor;
+            target.last_seq = cursor;
+            state_dirty = true;
+            state.targets.insert(target_key.clone(), target.clone());
+            save_replica_state(paths, &state)?;
+        }
+
         if !page.has_more || !advanced {
             break;
         }
     }
 
-    // Idle short-circuit: nothing new on the hub → 0 disk writes.
-    if entries.is_empty() && cursor == previous_seq {
-        return Ok(PullReplicaReport {
-            entries_applied: 0,
-            records_applied: 0,
-            previous_seq,
-            current_seq: cursor,
-            up_to_date: true,
-        });
+    if total_records > 0
+        && let Ok(live) = SearchIndex::open_existing(&paths.index)
+        && live.needs_compaction().unwrap_or(false)
+        && let Ok(compact) = SearchIndex::open_or_create_for_continuous_ingest(&paths.index)
+        && compact
+            .compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)
+            .unwrap_or(0)
+            > 0
+    {
+        let _ = compact.publish_generation();
     }
 
-    let mut records_applied = 0usize;
-    let entries_applied = entries.len();
+    // Merge remote user metadata (LWW projects + tags with deletion tombstones).
+    if let Some(ref remote_meta) = remote_meta
+        && !remote_meta.session_meta.is_empty()
+        && let Some(ref d) = meta_digest
+        && target.last_meta_digest.as_deref() != Some(d.as_str())
+    {
+        super::meta::merge_session_meta(paths, &remote_meta.session_meta)?;
+        target.last_meta_digest = Some(d.clone());
+        state_dirty = true;
+    }
 
-    if !entries.is_empty() {
-        // Pull and merge user-owned `session-metadata.sqlite` (LWW project overrides + tags)
-        // alongside the replicated search records so offline laptops see remote tags/projects too!
-        if let Ok(remote_meta) = client.metadata()
-            && !remote_meta.session_meta.is_empty()
-        {
-            let _ = super::meta::merge_session_meta(paths, &remote_meta.session_meta);
-        }
-        paths.ensure_dirs()?;
-        let lease = IngestLease::acquire(paths, "sync pull-replica", REPLICA_LEASE_TIMEOUT)
-            .context("acquire ingest lease for sync pull-replica")?;
-        // Ensure the local ingest checkpoint exists before populating a fresh index so
-        // subsequent `memex index` / `memex sync push` runs see a valid initialized checkpoint.
-        let state_path = paths.state.join("ingest.json");
-        if !crate::state::checkpoint::has_authority(&state_path)? {
-            let _ = crate::state::checkpoint::CheckpointWriter::open(&state_path, &lease, true)?;
-        }
-
-        let index = SearchIndex::open_or_create_for_continuous_ingest(&paths.index)?;
-        let mut writer = index.writer()?;
-        let mut analytics = AnalyticsWriter::open(analytics_path(&paths.state))?;
-
-        for entry in entries {
-            let Some(source_kind) = SourceKind::from_label(&entry.source) else {
-                continue;
-            };
-            let paths_for_entry: HashSet<String> = entry
-                .records
-                .iter()
-                .map(|r| encode_hub_path(&entry.machine_id, &r.source_path))
-                .collect();
-            for hub_path in &paths_for_entry {
-                if !entry.incremental {
-                    let scope = crate::state::SessionScope {
-                        session_id: entry.session_id.clone(),
-                        source_path: hub_path.clone(),
-                    };
-                    index.delete_by_source_scope(&mut writer, &scope)?;
-                    analytics.delete_session_scope(&scope)?;
-                }
-                if let Some(cwd_str) = &entry.cwd {
-                    analytics.set_session_cwd(source_kind, hub_path, &entry.session_id, cwd_str);
-                }
-            }
-
-            let mut seen_ids = HashSet::with_capacity(entry.records.len());
-            for mut record in entry.records {
-                let cid = crate::retrieval::canonical_record_id(&record);
-                if !seen_ids.insert(cid) {
-                    continue;
-                }
-                target.next_doc_offset = target.next_doc_offset.saturating_add(1);
-                record.doc_id = REPLICA_DOC_ID_BASE.saturating_add(target.next_doc_offset);
-                record.source_path = encode_hub_path(&entry.machine_id, &record.source_path);
-                analytics.record(&record)?;
-                index.add_record_owned(&mut writer, record)?;
-                records_applied += 1;
+    // Pull and import unseen content-addressed vector shards under the shared EMBEDDING lease
+    // (one single batch save -> one vector generation, never racing the background embedder!).
+    if !unseen_shards.is_empty() && SearchIndex::exists(&paths.index) {
+        let mut decoded = Vec::new();
+        let mut fetched_shas = Vec::new();
+        for shard_ref in unseen_shards {
+            if let Ok(Some(bytes)) = client.get_r2(&shard_ref.r2_key)
+                && let Ok(shard) = super::vectors::VectorShard::decode_zst(&bytes)
+            {
+                decoded.push(shard);
+                fetched_shas.push(shard_ref.shard_sha);
             }
         }
-
-        writer.commit()?;
-        index.publish_generation()?;
-        if let Ok(live) = SearchIndex::open_existing(&paths.index)
-            && live.needs_compaction().unwrap_or(false)
-            && let Ok(compact) = SearchIndex::open_or_create_for_continuous_ingest(&paths.index)
-            && compact
-                .compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)
-                .unwrap_or(0)
-                > 0
-        {
-            let _ = compact.publish_generation();
-        }
-        analytics.flush()?;
-        let store = AnalyticsStore::open(analytics_path(&paths.state))?;
-        store.mark_complete()?;
-
-        // Pull and import any content-addressed vector shards from the hub/DO without inference.
-        if let Ok(shards) = client.vectors() {
-            for shard_ref in shards {
-                if let Ok(Some(bytes)) = client.get_r2(&shard_ref.r2_key)
-                    && let Ok(shard) = super::vectors::VectorShard::decode_zst(&bytes)
-                {
-                    let _ = super::vectors::import_shard(paths, &shard);
-                }
+        if !decoded.is_empty() {
+            let _embed_lease = IngestLease::acquire_embedding(
+                paths,
+                "sync pull-replica vector import",
+                REPLICA_LEASE_TIMEOUT,
+            )
+            .context("acquire embedding lease for vector shard import")?;
+            super::vectors::import_shards_batch(paths, &decoded)?;
+            for sha in fetched_shas {
+                target.imported_vector_shards.insert(sha);
             }
+            state_dirty = true;
         }
     }
 
-    target.last_seq = cursor;
-    save_replica_state(paths, &state);
+    if state_dirty {
+        state.targets.insert(target_key, target);
+        save_replica_state(paths, &state)?;
+    }
+    drop(lease);
 
     Ok(PullReplicaReport {
-        entries_applied,
-        records_applied,
+        entries_applied: total_entries,
+        records_applied: total_records,
         previous_seq,
         current_seq: cursor,
-        up_to_date: entries_applied == 0,
+        up_to_date: total_entries == 0 && !meta_changed,
     })
 }

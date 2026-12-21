@@ -3886,6 +3886,40 @@ fn cloud_session_listing(entry: crate::sync::hub::RemoteSessionEntry) -> Session
     }
 }
 
+fn cloud_record_is_live(
+    manifest: &crate::sync::cas::CasIndexManifest,
+    seg_gen_map: &HashMap<String, u64>,
+    record: &Record,
+    seg_id: Option<&str>,
+) -> bool {
+    let (machine_id, _) = crate::sync::hub::decode_hub_path(&record.source_path);
+    let seg_gen = seg_id
+        .and_then(|id| seg_gen_map.get(id).copied())
+        .unwrap_or(0);
+    !manifest.is_tombstoned(
+        &machine_id,
+        record.source.storage_label(),
+        &record.session_id,
+        seg_gen,
+    )
+}
+
+fn cloud_latest_record_gen(manifest: &crate::sync::cas::CasIndexManifest, record: &Record) -> bool {
+    let (machine_id, _) = crate::sync::hub::decode_hub_path(&record.source_path);
+    let max_seg_gen = manifest
+        .segments
+        .iter()
+        .map(|s| s.added_gen)
+        .max()
+        .unwrap_or(0);
+    !manifest.is_tombstoned(
+        &machine_id,
+        record.source.storage_label(),
+        &record.session_id,
+        max_seg_gen,
+    )
+}
+
 /// Serve native federation (`memex search`, `sessions`, `session`, `show`, `context`, etc.)
 /// directly against a Cloudflare DO + R2 control plane by Range-reading the unified Tantivy
 /// index via `/v1/cloud/index` + `/v1/r2/*` (no `POST /v1/rpc` needed on the Worker!).
@@ -3913,44 +3947,53 @@ fn handle_cloud_rpc(
                 .iter()
                 .map(|s| (s.segment_id.clone(), s.added_gen))
                 .collect();
-            let mut opts = spec.query_options();
-            let fetch_limit = if manifest.tombstones.is_empty() {
-                spec.limit.max(1)
+            let want = spec.limit.max(1);
+            let mut fetch_limit = if manifest.tombstones.is_empty() {
+                want
             } else {
-                spec.limit.max(1).saturating_mul(4).max(40)
+                want.saturating_mul(4).max(40)
             };
-            opts.limit = fetch_limit;
-            let raw = index.search_with_segment_ids(&opts)?;
+            let max_fetch = want.saturating_mul(16).max(200);
             let mut records: Vec<(f32, Record)> = Vec::new();
-            for (score, seg_id, record) in raw {
-                let (machine_id, _) = crate::sync::hub::decode_hub_path(&record.source_path);
-                let seg_gen = seg_gen_map.get(&seg_id).copied().unwrap_or(0);
-                if manifest.is_tombstoned(
-                    &machine_id,
-                    record.source.storage_label(),
-                    &record.session_id,
-                    seg_gen,
-                ) {
-                    continue;
+            loop {
+                let mut opts = spec.query_options();
+                opts.limit = fetch_limit;
+                let raw = index.search_with_segment_ids(&opts)?;
+                let raw_len = raw.len();
+                records.clear();
+                for (score, seg_id, record) in raw {
+                    if !cloud_record_is_live(&manifest, &seg_gen_map, &record, Some(&seg_id)) {
+                        continue;
+                    }
+                    records.push((score, record));
+                    if records.len() >= want {
+                        break;
+                    }
                 }
-                records.push((score, record));
-                if records.len() >= spec.limit.max(1) {
+                if records.len() >= want || raw_len < fetch_limit || fetch_limit >= max_fetch {
                     break;
                 }
+                fetch_limit = fetch_limit.saturating_mul(2).min(max_fetch);
             }
             spec.abbreviate(&mut records);
             Ok(RpcPayload::Records { records })
         }
         RpcOperation::Recent { limit, .. } => {
-            let Some((index, _manifest)) = crate::sync::cas::open_cloud_index(paths, client)?
-            else {
+            let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 return Ok(RpcPayload::Records {
                     records: Vec::new(),
                 });
             };
+            let fetch = if manifest.tombstones.is_empty() {
+                limit
+            } else {
+                limit.saturating_mul(4).max(40)
+            };
             let records = index
-                .recent_records(limit)?
+                .recent_records(fetch)?
                 .into_iter()
+                .filter(|r| cloud_latest_record_gen(&manifest, r))
+                .take(limit)
                 .map(|r| (0.0, r))
                 .collect();
             Ok(RpcPayload::Records { records })
@@ -3968,7 +4011,8 @@ fn handle_cloud_rpc(
                     spec.project_grouping,
                 ),
             };
-            let rows = client.sessions(None, None, project.as_deref(), source.as_deref(), limit)?;
+            // NOTE: `client.sessions(machine, group, source, project, limit)` — source before project!
+            let rows = client.sessions(None, None, source.as_deref(), project.as_deref(), limit)?;
             let sessions = rows
                 .into_iter()
                 .map(|r| serde_json::to_value(cloud_session_listing(r)))
@@ -3982,8 +4026,8 @@ fn handle_cloud_rpc(
             let rows = client.sessions(
                 None,
                 None,
-                request.project.as_deref(),
                 request.source.as_deref(),
+                request.project.as_deref(),
                 500,
             )?;
             let count: crate::cli::SessionCount =
@@ -3992,7 +4036,7 @@ fn handle_cloud_rpc(
         }
         RpcOperation::Projects { source, .. } => {
             let src_str = source.map(|s| s.as_str().to_string());
-            let rows = client.sessions(None, None, None, src_str.as_deref(), 500)?;
+            let rows = client.sessions(None, None, src_str.as_deref(), None, 500)?;
             let mut counts: std::collections::BTreeMap<String, (u64, u64)> =
                 std::collections::BTreeMap::new();
             for row in rows {
@@ -4019,7 +4063,7 @@ fn handle_cloud_rpc(
             session_id,
             source_path,
         } => {
-            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+            let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 return Ok(RpcPayload::Session {
                     context: SessionContext::new(
                         Vec::new(),
@@ -4029,37 +4073,49 @@ fn handle_cloud_rpc(
                     ),
                 });
             };
-            let records = records_for_session(&index, &session_id, &source_path)?;
+            let records: Vec<Record> = records_for_session(&index, &session_id, &source_path)?
+                .into_iter()
+                .filter(|r| cloud_latest_record_gen(&manifest, r))
+                .collect();
             Ok(RpcPayload::Session {
                 context: SessionContext::new(records, &source_path, &session_id, &default_cfg),
             })
         }
         RpcOperation::Show { doc_id } => {
-            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+            let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 bail!("doc_id not found");
             };
             let record = index
                 .get_by_doc_id(doc_id)?
+                .filter(|r| cloud_latest_record_gen(&manifest, r))
                 .ok_or_else(|| anyhow!("doc_id not found"))?;
             Ok(RpcPayload::Record {
                 record: Box::new(record),
             })
         }
         RpcOperation::ResolveRecord { selector } => {
-            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+            let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 bail!("record not found");
             };
+            let rec = resolve_record(&index, &selector)?;
+            if !cloud_latest_record_gen(&manifest, &rec) {
+                bail!("record not found");
+            }
             Ok(RpcPayload::Record {
-                record: Box::new(resolve_record(&index, &selector)?),
+                record: Box::new(rec),
             })
         }
         RpcOperation::Context { selector, options } => {
-            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+            let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 bail!("record not found");
             };
-            Ok(RpcPayload::Context {
-                context: context_records(&index, &selector, options)?,
-            })
+            let mut ctx = context_records(&index, &selector, options)?;
+            ctx.records
+                .retain(|r| cloud_latest_record_gen(&manifest, &r.record));
+            if ctx.records.is_empty() {
+                bail!("record not found");
+            }
+            Ok(RpcPayload::Context { context: ctx })
         }
         RpcOperation::ReadRecord {
             selector,
@@ -4071,10 +4127,13 @@ fn handle_cloud_rpc(
             if max_chars == 0 {
                 bail!("max_chars must be greater than zero for a record read");
             }
-            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+            let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 bail!("record not found");
             };
             let record = resolve_record(&index, &selector)?;
+            if !cloud_latest_record_gen(&manifest, &record) {
+                bail!("record not found");
+            }
             let mut budget = ReadBudget::from_remaining(Some(max_chars));
             Ok(RpcPayload::BoundedRecord {
                 record: Box::new(apply_record_budget(
@@ -4092,17 +4151,23 @@ fn handle_cloud_rpc(
             max_chars,
         } => {
             validate_context_selector(&selector)?;
-            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+            let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 bail!("record not found");
             };
-            let context = context_records(&index, &selector, options)?;
+            let mut context = context_records(&index, &selector, options)?;
+            context
+                .records
+                .retain(|r| cloud_latest_record_gen(&manifest, &r.record));
+            if context.records.is_empty() {
+                bail!("record not found");
+            }
             Ok(RpcPayload::BoundedContext {
                 context: apply_context_budget(context, offset, Some(max_chars))?,
             })
         }
         RpcOperation::SessionPage { request } => {
             validate_session_page_request(&request)?;
-            let Some((index, _)) = crate::sync::cas::open_cloud_index(paths, client)? else {
+            let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 return Ok(RpcPayload::SessionPage {
                     context: SessionPageContext {
                         session_id: request.session_id,
@@ -4115,7 +4180,8 @@ fn handle_cloud_rpc(
                     },
                 });
             };
-            let (records, total) = records_for_session_page(&index, &request)?;
+            let (mut records, total) = records_for_session_page(&index, &request)?;
+            records.retain(|r| cloud_latest_record_gen(&manifest, r));
             let next_offset =
                 (request.offset + records.len() < total).then_some(request.offset + records.len());
             Ok(RpcPayload::SessionPage {
@@ -4132,13 +4198,16 @@ fn handle_cloud_rpc(
         }
         RpcOperation::SessionBatch { requests } => {
             validate_session_batch(&requests)?;
-            let index = crate::sync::cas::open_cloud_index(paths, client)?.map(|(idx, _)| idx);
+            let opened = crate::sync::cas::open_cloud_index(paths, client)?;
             let mut contexts = Vec::with_capacity(requests.len());
             for req in requests {
-                let (records, total) = match &index {
-                    Some(idx) => records_for_session_page(idx, &req)?,
+                let (mut records, total) = match &opened {
+                    Some((idx, _)) => records_for_session_page(idx, &req)?,
                     None => (Vec::new(), 0),
                 };
+                if let Some((_, manifest)) = &opened {
+                    records.retain(|r| cloud_latest_record_gen(manifest, r));
+                }
                 let next_offset =
                     (req.offset + records.len() < total).then_some(req.offset + records.len());
                 contexts.push(SessionPageContext {
@@ -4158,13 +4227,16 @@ fn handle_cloud_rpc(
             max_chars,
         } => {
             validate_session_batch(&requests)?;
-            let index = crate::sync::cas::open_cloud_index(paths, client)?.map(|(idx, _)| idx);
+            let opened = crate::sync::cas::open_cloud_index(paths, client)?;
             let mut contexts = Vec::with_capacity(requests.len());
             for req in requests {
-                let (records, total) = match &index {
-                    Some(idx) => records_for_session_page(idx, &req)?,
+                let (mut records, total) = match &opened {
+                    Some((idx, _)) => records_for_session_page(idx, &req)?,
                     None => (Vec::new(), 0),
                 };
+                if let Some((_, manifest)) = &opened {
+                    records.retain(|r| cloud_latest_record_gen(manifest, r));
+                }
                 let next_offset =
                     (req.offset + records.len() < total).then_some(req.offset + records.len());
                 contexts.push(SessionPageContext {

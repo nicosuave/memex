@@ -112,8 +112,11 @@ pub fn segment_hotcache_key(seg_id: &str) -> String {
 pub struct CasIndexManifest {
     pub format: u32,
     pub generation: u64,
+    #[serde(default)]
     pub memex_version: String,
     pub schema_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_epoch: Option<String>,
     pub updated_ms: i64,
     #[serde(default)]
     pub segments: Vec<CasSegmentEntry>,
@@ -167,6 +170,7 @@ impl CasIndexManifest {
             generation: 0,
             memex_version: env!("CARGO_PKG_VERSION").to_string(),
             schema_fingerprint,
+            server_epoch: Some(format!("ep_{}", uuid::Uuid::new_v4().simple())),
             updated_ms: super::now_ms(),
             segments: Vec::new(),
             tombstones: Vec::new(),
@@ -195,8 +199,7 @@ impl CasIndexManifest {
             self.tombstones.clear();
             return;
         };
-        self.tombstones
-            .retain(|t| t.replaced_at_gen == u64::MAX || t.replaced_at_gen > min_gen);
+        self.tombstones.retain(|t| t.replaced_at_gen > min_gen);
     }
 }
 
@@ -667,54 +670,56 @@ fn select_byte_size_peers<'a>(
 /// 4. Physically deletes any `retired_segments` older than `gc_grace_ms` (default 15 min) so
 ///    in-flight Range-read queries never see a 404.
 pub fn compact_cas(store: &RemoteStore, force: bool, gc_grace_ms: i64) -> Result<CompactReport> {
-    let Some((manifest, _)) = load_cas_manifest(store)? else {
-        return Ok(CompactReport::default());
-    };
-    let segments_before = manifest.segments.len();
+    let mut report = CompactReport::default();
 
-    let min_peers = if force {
-        2
-    } else {
-        CAS_COMPACTION_MIN_BG_PEERS
-    };
-    let candidates = if force {
-        small_cas_segments(&manifest, 0, true)
-    } else {
-        small_cas_segments(&manifest, CAS_KEEP_LARGEST_SEGMENTS, false)
-    };
-    let mut peers = select_byte_size_peers(&candidates, min_peers);
-    // When `force` is requested and sizes span > 2x (e.g. a small test corpus or tombstone purge),
-    // fall back to merging the smallest `<= CAS_COMPACTION_MAX_PEERS` segments under the byte cap.
-    if force && peers.is_empty() && manifest.segments.len() >= 2 {
-        let mut by_size: Vec<&CasSegmentEntry> = manifest.segments.iter().collect();
-        by_size.sort_by_key(|s| s.total_bytes);
-        let mut acc = 0u64;
-        for seg in by_size {
-            if peers.len() >= CAS_COMPACTION_MAX_PEERS {
-                break;
+    // Up to 4 rebuild rounds if new tombstones arrive while compacting (prevents resurrecting
+    // records deleted/rewritten between reading the manifest and committing the merged segment!).
+    for _rebuild in 0..4 {
+        let Some((manifest, _)) = load_cas_manifest(store)? else {
+            return Ok(CompactReport::default());
+        };
+        let base_generation = manifest.generation;
+        let segments_before = manifest.segments.len();
+        report.generation = manifest.generation;
+        report.segments_before = segments_before;
+        report.segments_after = segments_before;
+
+        let min_peers = if force {
+            2
+        } else {
+            CAS_COMPACTION_MIN_BG_PEERS
+        };
+        let candidates = if force {
+            small_cas_segments(&manifest, 0, true)
+        } else {
+            small_cas_segments(&manifest, CAS_KEEP_LARGEST_SEGMENTS, false)
+        };
+        let mut peers = select_byte_size_peers(&candidates, min_peers);
+        if force && peers.is_empty() && manifest.segments.len() >= 2 {
+            let mut by_size: Vec<&CasSegmentEntry> = manifest.segments.iter().collect();
+            by_size.sort_by_key(|s| s.total_bytes);
+            let mut acc = 0u64;
+            for seg in by_size {
+                if peers.len() >= CAS_COMPACTION_MAX_PEERS {
+                    break;
+                }
+                if !peers.is_empty()
+                    && acc.saturating_add(seg.total_bytes) > CAS_COMPACTION_MAX_MERGE_BYTES
+                {
+                    break;
+                }
+                acc = acc.saturating_add(seg.total_bytes);
+                peers.push(seg);
             }
-            if !peers.is_empty()
-                && acc.saturating_add(seg.total_bytes) > CAS_COMPACTION_MAX_MERGE_BYTES
-            {
-                break;
-            }
-            acc = acc.saturating_add(seg.total_bytes);
-            peers.push(seg);
         }
-    }
 
-    let mut report = CompactReport {
-        generation: manifest.generation,
-        segments_before,
-        segments_after: segments_before,
-        ..Default::default()
-    };
+        if peers.len() < 2 {
+            break;
+        }
 
-    if peers.len() >= 2 {
         let peer_ids: HashSet<String> = peers.iter().map(|s| s.segment_id.clone()).collect();
         let bytes_merged: u64 = peers.iter().map(|s| s.total_bytes).sum();
 
-        // Download ONLY the selected small peer segments concurrently.
         let mut download_plan: Vec<(String, String)> = Vec::new();
         for seg in &peers {
             for fname in seg.files.keys() {
@@ -731,8 +736,6 @@ pub fn compact_cas(store: &RemoteStore, force: bool, gc_grace_ms: i64) -> Result
             fs::write(stage.path().join(&fname), &bytes)?;
         }
 
-        // Iterate each downloaded peer segment individually so every record is checked against
-        // its exact `seg.added_gen` when applying `manifest.tombstones`!
         let mut live_records = Vec::new();
         let mut seen_cids = HashSet::new();
         let mut dropped = 0usize;
@@ -776,18 +779,22 @@ pub fn compact_cas(store: &RemoteStore, force: bool, gc_grace_ms: i64) -> Result
             None
         };
 
-        // CAS-swap `peer_ids -> [merged_seg]` in `index/CURRENT.json`, preserving any concurrent appends!
+        let mut need_rebuild = false;
         let mut committed = false;
         for attempt in 0..CAS_MAX_RETRIES {
             let Some((mut latest, ver)) = load_cas_manifest(store)? else {
                 break;
             };
-            // Verify all input peers are still live (another compactor might have already swapped them!).
             let all_present = peer_ids
                 .iter()
                 .all(|pid| latest.segments.iter().any(|s| &s.segment_id == pid));
-            if !all_present {
-                // Clean up our unused merged segment and abort cleanly without error.
+            let has_newer_tombstone = latest
+                .tombstones
+                .iter()
+                .any(|t| t.replaced_at_gen > base_generation);
+            let schema_changed = latest.schema_fingerprint != manifest.schema_fingerprint;
+
+            if !all_present || has_newer_tombstone || schema_changed {
                 if let Some(seg) = &merged_seg {
                     delete_segment_objects(
                         store,
@@ -795,6 +802,9 @@ pub fn compact_cas(store: &RemoteStore, force: bool, gc_grace_ms: i64) -> Result
                         seg.files.keys().cloned(),
                         &seg.hotcache_key,
                     );
+                }
+                if has_newer_tombstone && all_present && !schema_changed {
+                    need_rebuild = true;
                 }
                 break;
             }
@@ -838,8 +848,8 @@ pub fn compact_cas(store: &RemoteStore, force: bool, gc_grace_ms: i64) -> Result
                 CasResult::PreconditionFailed => cas_backoff(attempt),
             }
         }
-        if !committed && report.peers_merged == 0 {
-            // Another compactor won cleanly; fall through to GC check.
+        if committed || !need_rebuild {
+            break;
         }
     }
 
@@ -1006,6 +1016,18 @@ pub fn push_to_cloud(
         ..Default::default()
     };
 
+    // Check server_epoch before trusting cached local fingerprints/digests: if the remote
+    // DO/workspace was replaced or recreated, invalidate cached push state automatically.
+    let remote_epoch = client.health().ok().and_then(|h| h.server_epoch);
+    if let Some(ref ep) = remote_epoch
+        && target_state.server_epoch.as_deref() != Some(ep.as_str())
+    {
+        target_state.last_hub_corpus_digest = None;
+        target_state.hub_session_fingerprints.clear();
+        target_state.hub_session_pushed_ids.clear();
+        target_state.server_epoch = Some(ep.clone());
+    }
+
     let (sessions_by_key, collected_files) = collect_local_corpus(
         paths,
         config,
@@ -1019,7 +1041,11 @@ pub fn push_to_cloud(
     let corpus_digest = compute_corpus_digest(
         &identity,
         options,
-        &format!("{}:{meta_digest}", client.token_fingerprint()),
+        &format!(
+            "{}:{}:{meta_digest}",
+            client.token_fingerprint(),
+            remote_epoch.as_deref().unwrap_or("")
+        ),
         &sessions_by_key,
         &collected_files,
     );
@@ -1073,7 +1099,10 @@ pub fn push_to_cloud(
                 None
             };
 
+        let op_id = format!("op_{}", &corpus_digest[..32.min(corpus_digest.len())]);
         let resp = client.cloud_push(&CloudPushRequest {
+            op_id: Some(op_id),
+            memex_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             machine_id: identity.uuid,
             label: identity.label,
             group: options.group.clone(),
@@ -1090,9 +1119,11 @@ pub fn push_to_cloud(
         report.index_published = resp.records_indexed > 0;
         report.index_unchanged = resp.records_indexed == 0;
 
-        for (k, fp, ids) in extracted.new_fingerprints {
-            target_state.hub_session_fingerprints.insert(k.clone(), fp);
-            target_state.hub_session_pushed_ids.insert(k, ids);
+        if !options.raw_only {
+            for (k, fp, ids) in extracted.new_fingerprints {
+                target_state.hub_session_fingerprints.insert(k.clone(), fp);
+                target_state.hub_session_pushed_ids.insert(k, ids);
+            }
         }
         target_state.last_hub_corpus_digest = Some(corpus_digest);
         save_push_state(paths, &state);
@@ -1234,130 +1265,143 @@ pub fn search_cloud(
 
 /// Compact small factor-of-2 peer segments on a Cloudflare DO + R2 control plane (downloading
 /// only small peers via `/v1/r2/*`, merging + dropping tombstones, uploading 1 merged segment,
-/// and committing atomically via `POST /v1/cloud/compact/commit`).
+/// and committing atomically via `POST /v1/cloud/compact/commit`). Retries cleanly on `409 Conflict`
+/// if new tombstones arrived while compacting so rewritten/pruned docs are never resurrected.
 pub fn compact_cloud(client: &HubClient, force: bool, gc_grace_ms: i64) -> Result<CompactReport> {
-    let manifest = client.cloud_index()?;
-    let segments_before = manifest.segments.len();
-    let min_peers = if force {
-        2
-    } else {
-        CAS_COMPACTION_MIN_BG_PEERS
-    };
-    let candidates = if force {
-        small_cas_segments(&manifest, 0, true)
-    } else {
-        small_cas_segments(&manifest, CAS_KEEP_LARGEST_SEGMENTS, false)
-    };
-    let mut peers = select_byte_size_peers(&candidates, min_peers);
-    if force && peers.is_empty() && manifest.segments.len() >= 2 {
-        let mut by_size: Vec<&CasSegmentEntry> = manifest.segments.iter().collect();
-        by_size.sort_by_key(|s| s.total_bytes);
-        let mut acc = 0u64;
-        for seg in by_size {
-            if peers.len() >= CAS_COMPACTION_MAX_PEERS {
-                break;
-            }
-            if !peers.is_empty()
-                && acc.saturating_add(seg.total_bytes) > CAS_COMPACTION_MAX_MERGE_BYTES
-            {
-                break;
-            }
-            acc = acc.saturating_add(seg.total_bytes);
-            peers.push(seg);
-        }
-    }
-
-    let mut report = CompactReport {
-        generation: manifest.generation,
-        segments_before,
-        segments_after: segments_before,
-        ..Default::default()
-    };
-
     let backend = CasObjectBackend::Cloud(client.clone());
-    let (peer_ids, merged_seg, bytes_merged, docs_written, dropped) = if peers.len() >= 2 {
-        let bytes_merged: u64 = peers.iter().map(|s| s.total_bytes).sum();
-        let mut download_plan: Vec<(String, String)> = Vec::new();
-        for seg in &peers {
-            for fname in seg.files.keys() {
-                download_plan.push((segment_file_key(&seg.segment_id, fname), fname.clone()));
+    for _rebuild in 0..4 {
+        let manifest = client.cloud_index()?;
+        let segments_before = manifest.segments.len();
+        let min_peers = if force {
+            2
+        } else {
+            CAS_COMPACTION_MIN_BG_PEERS
+        };
+        let candidates = if force {
+            small_cas_segments(&manifest, 0, true)
+        } else {
+            small_cas_segments(&manifest, CAS_KEEP_LARGEST_SEGMENTS, false)
+        };
+        let mut peers = select_byte_size_peers(&candidates, min_peers);
+        if force && peers.is_empty() && manifest.segments.len() >= 2 {
+            let mut by_size: Vec<&CasSegmentEntry> = manifest.segments.iter().collect();
+            by_size.sort_by_key(|s| s.total_bytes);
+            let mut acc = 0u64;
+            for seg in by_size {
+                if peers.len() >= CAS_COMPACTION_MAX_PEERS {
+                    break;
+                }
+                if !peers.is_empty()
+                    && acc.saturating_add(seg.total_bytes) > CAS_COMPACTION_MAX_MERGE_BYTES
+                {
+                    break;
+                }
+                acc = acc.saturating_add(seg.total_bytes);
+                peers.push(seg);
             }
         }
-        let keys: Vec<String> = download_plan.iter().map(|(k, _)| k.clone()).collect();
-        let payloads = backend.get_many_concurrent(keys, 32)?;
 
-        let stage = tempfile::tempdir()?;
-        for ((key, fname), maybe_bytes) in download_plan.into_iter().zip(payloads) {
-            let bytes = maybe_bytes
-                .ok_or_else(|| anyhow!("missing peer segment object {key} during cloud compact"))?;
-            fs::write(stage.path().join(&fname), &bytes)?;
-        }
-
-        let mut live_records = Vec::new();
-        let mut seen_cids = HashSet::new();
-        let mut dropped = 0usize;
-        let empty_meta = SearchIndex::empty_meta_template()?;
-
-        for seg in &peers {
-            let mut single_meta = empty_meta.clone();
-            single_meta["segments"] = serde_json::Value::Array(vec![seg.segment_meta.clone()]);
-            single_meta["opstamp"] = serde_json::json!(seg.added_gen);
-            fs::write(
-                stage.path().join("meta.json"),
-                serde_json::to_vec(&single_meta)?,
-            )?;
-            let mmap = MmapDirectory::open(stage.path())?;
-            let single_index = SearchIndex::open_read_only_directory(
-                Box::new(mmap),
-                format!("cloud-peer-{}", seg.segment_id),
-            )?;
-            single_index.for_each_record(|rec| {
-                let (mid, _) = decode_hub_path(&rec.source_path);
-                let src = rec.source.storage_label();
-                if manifest.is_tombstoned(&mid, src, &rec.session_id, seg.added_gen) {
-                    dropped += 1;
-                    return Ok(());
-                }
-                let cid = format!("{}:{}", mid, crate::retrieval::canonical_record_id(&rec));
-                if seen_cids.insert(cid) {
-                    live_records.push(rec);
-                }
-                Ok(())
-            })?;
-        }
-
-        let docs_written = live_records.len();
-        let merged = if !live_records.is_empty() {
-            Some(build_and_upload_segment(&backend, live_records)?)
-        } else {
-            None
+        let mut report = CompactReport {
+            generation: manifest.generation,
+            segments_before,
+            segments_after: segments_before,
+            ..Default::default()
         };
-        let peer_ids: Vec<String> = peers.iter().map(|s| s.segment_id.clone()).collect();
-        (peer_ids, merged, bytes_merged, docs_written, dropped)
-    } else {
-        (Vec::new(), None, 0, 0, 0)
-    };
 
-    let commit_resp = client.cloud_compact_commit(&CloudCompactCommitRequest {
-        peer_ids,
-        merged_segment: merged_seg,
-        gc_grace_ms: Some(gc_grace_ms),
-    })?;
+        let (peer_ids, merged_seg, bytes_merged, docs_written, dropped) = if peers.len() >= 2 {
+            let bytes_merged: u64 = peers.iter().map(|s| s.total_bytes).sum();
+            let mut download_plan: Vec<(String, String)> = Vec::new();
+            for seg in &peers {
+                for fname in seg.files.keys() {
+                    download_plan.push((segment_file_key(&seg.segment_id, fname), fname.clone()));
+                }
+            }
+            let keys: Vec<String> = download_plan.iter().map(|(k, _)| k.clone()).collect();
+            let payloads = backend.get_many_concurrent(keys, 32)?;
 
-    report.peers_merged = commit_resp.peers_merged;
-    report.bytes_merged = bytes_merged;
-    report.docs_written = docs_written;
-    report.docs_dropped_by_tombstones = dropped;
-    report.retired_segments_deleted = commit_resp.retired_segments_deleted;
-    report.retired_objects_deleted = commit_resp.retired_objects_deleted;
-    if commit_resp.peers_merged > 0 {
-        let added = usize::from(docs_written > 0);
-        report.segments_after = segments_before
-            .saturating_sub(commit_resp.peers_merged)
-            .saturating_add(added);
-        report.generation = manifest.generation.saturating_add(1);
+            let stage = tempfile::tempdir()?;
+            for ((key, fname), maybe_bytes) in download_plan.into_iter().zip(payloads) {
+                let bytes = maybe_bytes.ok_or_else(|| {
+                    anyhow!("missing peer segment object {key} during cloud compact")
+                })?;
+                fs::write(stage.path().join(&fname), &bytes)?;
+            }
+
+            let mut live_records = Vec::new();
+            let mut seen_cids = HashSet::new();
+            let mut dropped = 0usize;
+            let empty_meta = SearchIndex::empty_meta_template()?;
+
+            for seg in &peers {
+                let mut single_meta = empty_meta.clone();
+                single_meta["segments"] = serde_json::Value::Array(vec![seg.segment_meta.clone()]);
+                single_meta["opstamp"] = serde_json::json!(seg.added_gen);
+                fs::write(
+                    stage.path().join("meta.json"),
+                    serde_json::to_vec(&single_meta)?,
+                )?;
+                let mmap = MmapDirectory::open(stage.path())?;
+                let single_index = SearchIndex::open_read_only_directory(
+                    Box::new(mmap),
+                    format!("cloud-peer-{}", seg.segment_id),
+                )?;
+                single_index.for_each_record(|rec| {
+                    let (mid, _) = decode_hub_path(&rec.source_path);
+                    let src = rec.source.storage_label();
+                    if manifest.is_tombstoned(&mid, src, &rec.session_id, seg.added_gen) {
+                        dropped += 1;
+                        return Ok(());
+                    }
+                    let cid = format!("{}:{}", mid, crate::retrieval::canonical_record_id(&rec));
+                    if seen_cids.insert(cid) {
+                        live_records.push(rec);
+                    }
+                    Ok(())
+                })?;
+            }
+
+            let docs_written = live_records.len();
+            let merged = if !live_records.is_empty() {
+                Some(build_and_upload_segment(&backend, live_records)?)
+            } else {
+                None
+            };
+            let peer_ids: Vec<String> = peers.iter().map(|s| s.segment_id.clone()).collect();
+            (peer_ids, merged, bytes_merged, docs_written, dropped)
+        } else {
+            (Vec::new(), None, 0, 0, 0)
+        };
+
+        let Some(commit_resp) = client.cloud_compact_commit(&CloudCompactCommitRequest {
+            base_generation: Some(manifest.generation),
+            schema_fingerprint: (!manifest.schema_fingerprint.is_empty())
+                .then_some(manifest.schema_fingerprint.clone()),
+            peer_ids,
+            merged_segment: merged_seg,
+            gc_grace_ms: Some(gc_grace_ms),
+        })?
+        else {
+            // 409 Conflict (stale base_generation due to concurrent tombstones or peer swap):
+            // re-read the manifest and rebuild cleanly!
+            continue;
+        };
+
+        report.peers_merged = commit_resp.peers_merged;
+        report.bytes_merged = bytes_merged;
+        report.docs_written = docs_written;
+        report.docs_dropped_by_tombstones = dropped;
+        report.retired_segments_deleted = commit_resp.retired_segments_deleted;
+        report.retired_objects_deleted = commit_resp.retired_objects_deleted;
+        if commit_resp.peers_merged > 0 {
+            let added = usize::from(docs_written > 0);
+            report.segments_after = segments_before
+                .saturating_sub(commit_resp.peers_merged)
+                .saturating_add(added);
+            report.generation = manifest.generation.saturating_add(1);
+        }
+        return Ok(report);
     }
-    Ok(report)
+    bail!("cloud compaction exceeded rebuild retries due to concurrent tombstones/compactions")
 }
 
 fn search_manifest_with_backend(
@@ -1381,60 +1425,74 @@ fn search_manifest_with_backend(
         .map(|s| (s.segment_id.clone(), s.added_gen))
         .collect();
 
+    let want = req.limit.max(1);
     let has_post_filter = !manifest.tombstones.is_empty() || allowed_machines.is_some();
-    let fetch_limit = if has_post_filter {
-        req.limit.max(1).saturating_mul(4).max(40)
+    let mut fetch_limit = if has_post_filter {
+        want.saturating_mul(4).max(40)
     } else {
-        req.limit.max(1)
+        want
     };
-
-    let raw_hits = index.search_with_segment_ids(&QueryOptions {
-        query: req.query.clone(),
-        project: req.project.clone(),
-        roles: req.roles.clone(),
-        tool: req.tool.clone(),
-        session_id: req.session_id.clone(),
-        session_scope: None,
-        source: req.source,
-        since: req.since,
-        until: req.until,
-        limit: fetch_limit,
-    })?;
+    let max_fetch = want.saturating_mul(16).max(200);
 
     let mut hit_counts: HashMap<String, usize> = HashMap::new();
     let mut hits = Vec::new();
-    for (score, seg_id, mut record) in raw_hits {
-        let (machine_id, origin_path) = decode_hub_path(&record.source_path);
-        let seg_gen = seg_gen_map.get(&seg_id).copied().unwrap_or(0);
-        if manifest.is_tombstoned(
-            &machine_id,
-            record.source.storage_label(),
-            &record.session_id,
-            seg_gen,
-        ) {
-            continue;
+    loop {
+        let raw_hits = index.search_with_segment_ids(&QueryOptions {
+            query: req.query.clone(),
+            project: req.project.clone(),
+            roles: req.roles.clone(),
+            tool: req.tool.clone(),
+            session_id: req.session_id.clone(),
+            session_scope: None,
+            source: req.source,
+            since: req.since,
+            until: req.until,
+            limit: fetch_limit,
+        })?;
+        let raw_len = raw_hits.len();
+        hit_counts.clear();
+        hits.clear();
+        for (score, seg_id, mut record) in raw_hits {
+            let (machine_id, origin_path) = decode_hub_path(&record.source_path);
+            let seg_gen = seg_gen_map.get(&seg_id).copied().unwrap_or(0);
+            if manifest.is_tombstoned(
+                &machine_id,
+                record.source.storage_label(),
+                &record.session_id,
+                seg_gen,
+            ) {
+                continue;
+            }
+            if let Some(allowed) = allowed_machines
+                && !allowed.contains(&machine_id)
+            {
+                continue;
+            }
+            record.source_path = origin_path;
+            let (label, group) = machine_meta
+                .get(&machine_id)
+                .cloned()
+                .unwrap_or_else(|| (machine_id.clone(), None));
+            *hit_counts.entry(machine_id.clone()).or_default() += 1;
+            hits.push(RemoteSearchHit {
+                machine_id,
+                machine_label: label,
+                group,
+                score,
+                record,
+            });
+            if hits.len() >= want {
+                break;
+            }
         }
-        if let Some(allowed) = allowed_machines
-            && !allowed.contains(&machine_id)
+        if !has_post_filter
+            || hits.len() >= want
+            || raw_len < fetch_limit
+            || fetch_limit >= max_fetch
         {
-            continue;
-        }
-        record.source_path = origin_path;
-        let (label, group) = machine_meta
-            .get(&machine_id)
-            .cloned()
-            .unwrap_or_else(|| (machine_id.clone(), None));
-        *hit_counts.entry(machine_id.clone()).or_default() += 1;
-        hits.push(RemoteSearchHit {
-            machine_id,
-            machine_label: label,
-            group,
-            score,
-            record,
-        });
-        if hits.len() >= req.limit.max(1) {
             break;
         }
+        fetch_limit = fetch_limit.saturating_mul(2).min(max_fetch);
     }
 
     let machines = hit_counts
@@ -1689,12 +1747,25 @@ pub fn pull_from_cas(
 }
 
 pub fn prune_cas(store: &RemoteStore, req: &HubPruneRequest) -> Result<PruneReport> {
+    if req.machine.as_deref().is_some_and(|m| m.trim().is_empty()) {
+        bail!("machine selector cannot be empty");
+    }
+    if req.group.as_deref().is_some_and(|g| g.trim().is_empty()) {
+        bail!("group selector cannot be empty");
+    }
+
     let mut report = PruneReport {
         dry_run: req.dry_run,
         ..Default::default()
     };
 
     if req.sweep_orphans {
+        let now = super::now_ms();
+        let grace_ms = if req.force_sweep {
+            0
+        } else {
+            DEFAULT_GC_GRACE_MS
+        };
         let manifests = load_all_session_manifests(store)?;
         let live_shas: HashSet<String> = manifests
             .iter()
@@ -1710,6 +1781,12 @@ pub fn prune_cas(store: &RemoteStore, req: &HubPruneRequest) -> Result<PruneRepo
                 .and_then(|s| s.strip_suffix(".zst"))
                 && !live_shas.contains(sha)
             {
+                if grace_ms > 0
+                    && obj.last_modified_ms > 0
+                    && now.saturating_sub(obj.last_modified_ms) < grace_ms
+                {
+                    continue;
+                }
                 if !req.dry_run {
                     store.delete(&obj.key)?;
                 }
@@ -1721,6 +1798,16 @@ pub fn prune_cas(store: &RemoteStore, req: &HubPruneRequest) -> Result<PruneRepo
             report.objects_deleted += deleted;
         }
         return Ok(report);
+    }
+
+    let has_selector = req.machine.is_some()
+        || req.group.is_some()
+        || req.older_than_days.is_some()
+        || req.ephemeral_only;
+    if !has_selector {
+        bail!(
+            "prune requires at least one selector (--machine, --group, --older-than-days, --ephemeral-only, or --sweep-orphans)"
+        );
     }
 
     let cutoff_ms = req
@@ -1756,30 +1843,43 @@ pub fn prune_cas(store: &RemoteStore, req: &HubPruneRequest) -> Result<PruneRepo
     }
 
     if !req.dry_run {
+        // Publish finite tombstones into `index/CURRENT.json` FIRST (fail-closed if CAS retries
+        // exhaust), THEN delete session catalogs! Using finite `replaced_at_gen = next_gen` hides
+        // all prior segments (`added_gen < next_gen`) while allowing a future push from the same
+        // machine ID (`added_gen > next_gen`) to remain visible!
+        if load_cas_manifest(store)?.is_some() {
+            let mut committed = false;
+            for attempt in 0..CAS_MAX_RETRIES {
+                let Some((mut latest, ver)) = load_cas_manifest(store)? else {
+                    committed = true;
+                    break;
+                };
+                latest.generation = latest.generation.saturating_add(1);
+                let next_gen = latest.generation;
+                latest.updated_ms = super::now_ms();
+                for mid in &deleted_ids {
+                    latest.tombstones.push(CasTombstone {
+                        machine_id: mid.clone(),
+                        source: String::new(),
+                        session_id: String::new(),
+                        replaced_at_gen: next_gen,
+                    });
+                }
+                let payload = serde_json::to_vec_pretty(&latest)?;
+                match store.put_cas(CAS_INDEX_KEY, payload, Some(&ver))? {
+                    CasResult::Committed => {
+                        committed = true;
+                        break;
+                    }
+                    CasResult::PreconditionFailed => cas_backoff(attempt),
+                }
+            }
+            if !committed {
+                bail!("exceeded {CAS_MAX_RETRIES} CAS retries publishing prune tombstones");
+            }
+        }
         for mid in &deleted_ids {
             store.delete(&session_catalog_key(mid))?;
-        }
-        // Add full-machine tombstones to `index/CURRENT.json` via CAS so pruned machines vanish
-        // from search immediately and get physically dropped on the next compaction.
-        for attempt in 0..CAS_MAX_RETRIES {
-            let Some((mut latest, ver)) = load_cas_manifest(store)? else {
-                break;
-            };
-            latest.generation = latest.generation.saturating_add(1);
-            latest.updated_ms = super::now_ms();
-            for mid in &deleted_ids {
-                latest.tombstones.push(CasTombstone {
-                    machine_id: mid.clone(),
-                    source: String::new(),
-                    session_id: String::new(),
-                    replaced_at_gen: u64::MAX,
-                });
-            }
-            let payload = serde_json::to_vec_pretty(&latest)?;
-            match store.put_cas(CAS_INDEX_KEY, payload, Some(&ver))? {
-                CasResult::Committed => break,
-                CasResult::PreconditionFailed => cas_backoff(attempt),
-            }
         }
     }
 
@@ -2329,10 +2429,13 @@ fn sync_cas_metadata(
     meta: &super::meta::MetadataSyncPayload,
 ) -> Result<()> {
     if !meta.session_meta.is_empty() {
+        let mut committed = false;
         for attempt in 0..CAS_MAX_RETRIES {
             let current = store.get_with_version(CAS_SESSION_META_KEY)?;
+            // Fail closed if existing metadata is undecodable (never silently wipe it!).
             let mut merged: super::meta::SessionMetaBundle = match &current {
-                Some(v) => serde_json::from_slice(&v.bytes).unwrap_or_default(),
+                Some(v) => serde_json::from_slice(&v.bytes)
+                    .with_context(|| format!("parse existing {CAS_SESSION_META_KEY}"))?,
                 None => super::meta::SessionMetaBundle::default(),
             };
 
@@ -2344,11 +2447,15 @@ fn sync_cas_metadata(
                     .collect();
             for p in &meta.session_meta.projects {
                 let k = (p.source.clone(), p.session_id.clone());
-                match proj_map.get(&k) {
-                    Some(existing) if existing.updated_at >= p.updated_at => {}
-                    _ => {
-                        proj_map.insert(k, p.clone());
+                let replace = match proj_map.get(&k) {
+                    None => true,
+                    Some(existing) => {
+                        (p.updated_at, p.deleted, &p.project)
+                            > (existing.updated_at, existing.deleted, &existing.project)
                     }
+                };
+                if replace {
+                    proj_map.insert(k, p.clone());
                 }
             }
             merged.projects = proj_map.into_values().collect();
@@ -2360,17 +2467,30 @@ fn sync_cas_metadata(
                     .map(|t| ((t.source.clone(), t.session_id.clone(), t.tag.clone()), t))
                     .collect();
             for t in &meta.session_meta.tags {
-                tag_map
-                    .entry((t.source.clone(), t.session_id.clone(), t.tag.clone()))
-                    .or_insert_with(|| t.clone());
+                let k = (t.source.clone(), t.session_id.clone(), t.tag.clone());
+                let replace = match tag_map.get(&k) {
+                    None => true,
+                    Some(existing) => {
+                        (t.created_at, t.deleted) > (existing.created_at, existing.deleted)
+                    }
+                };
+                if replace {
+                    tag_map.insert(k, t.clone());
+                }
             }
             merged.tags = tag_map.into_values().collect();
 
             let payload = serde_json::to_vec_pretty(&merged)?;
             match store.put_cas(CAS_SESSION_META_KEY, payload, current.as_ref())? {
-                CasResult::Committed => break,
+                CasResult::Committed => {
+                    committed = true;
+                    break;
+                }
                 CasResult::PreconditionFailed => cas_backoff(attempt),
             }
+        }
+        if !committed {
+            bail!("exceeded {CAS_MAX_RETRIES} CAS retries syncing {CAS_SESSION_META_KEY}");
         }
     }
 

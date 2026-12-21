@@ -1,18 +1,15 @@
 """
 Modal scale-to-zero burst compute worker for Memex Sync (pairs with Cloudflare DO + R2 or S3 CAS).
 
-Runs ONLY when needed (scales to $0 when idle):
-1. `compact_index` — byte-size-tiered Tantivy segment compaction + 15-min grace-window GC
-   (triggered via authenticated webhook from Cloudflare DO when small_segments > 8, plus 15-min cron).
-2. `backfill_embeddings` — GPU/CPU burst to pull incremental records from `GET /v1/records`
-   into a persistent Modal Volume, run `memex index embed`, and upload/register a content-addressed
-   vector shard back to R2/DO via `memex sync push-vectors`.
-3. `run_dream` — nightly scheduled cross-machine `memex dream run` pass + metadata artifact push.
-
-Packaging the Linux `memex` binary:
-- Set `MEMEX_LINUX_BIN=/path/to/linux/memex` before `modal deploy` to bundle a local binary, OR
-- Set `MEMEX_RELEASE_URL=https://github.com/<org>/memex/releases/download/<tag>/memex-x86_64-unknown-linux-gnu.tar.gz`
-  to fetch the release binary during image build.
+Concurrency & durability guarantees:
+1. All mutations to the persistent replica `modal.Volume("memex-worker-state")` run inside ONE
+   serialized single-writer worker (`run_replica_job`, `max_containers=1`) so embedding backfill
+   and nightly `dream` jobs NEVER concurrently modify/commit `/data/memex`.
+2. Both FastAPI webhook endpoints (`compact_index`, `backfill_embeddings`) enforce constant-time
+   `Authorization: Bearer <MODAL_WEBHOOK_SECRET>` auth and dispatch asynchronously via `.spawn()`
+   (returning HTTP 202 in <100 ms, safely within Cloudflare's 30 s `waitUntil` ceiling).
+3. Packaging requires an explicit Linux `memex` binary (`MEMEX_LINUX_BIN` or `MEMEX_RELEASE_URL`)
+   and fails fast at deploy time if neither is set.
 
 Deploy:
     modal secret create memex-sync \
@@ -29,9 +26,11 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import modal
 from fastapi import Header, HTTPException
+from fastapi.responses import JSONResponse
 
 app = modal.App("memex-worker")
 
@@ -65,19 +64,37 @@ def _verify_webhook_auth(authorization: str | None) -> None:
             detail="MODAL_WEBHOOK_SECRET is not configured in memex-sync Modal secret",
         )
     prefix = "Bearer "
-    provided = authorization[len(prefix) :].strip() if authorization and authorization.startswith(prefix) else ""
+    provided = (
+        authorization[len(prefix) :].strip()
+        if authorization and authorization.startswith(prefix)
+        else ""
+    )
     if not provided or not hmac.compare_digest(provided, expected):
         raise HTTPException(status_code=401, detail="unauthorized webhook request")
+
+
+def _sync_url_for_tenant(tenant: str | None) -> str | None:
+    base = os.environ.get("MEMEX_SYNC_URL", "").strip()
+    if not base or not tenant or tenant == "default":
+        return None
+    parsed = urlparse(base)
+    qs = dict(parse_qsl(parsed.query))
+    qs["tenant"] = tenant
+    return urlunparse(parsed._replace(query=urlencode(qs)))
 
 
 def _run_memex(
     args: list[str],
     root_dir: str = "/tmp/memex-modal-root",
+    tenant: str | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> dict:
     env = os.environ.copy()
     if extra_env:
         env.update(extra_env)
+    tenant_url = _sync_url_for_tenant(tenant)
+    if tenant_url:
+        env["MEMEX_SYNC_URL"] = tenant_url
     root = Path(root_dir)
     root.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
@@ -102,54 +119,14 @@ def _run_memex(
     timeout=300,
     cpu=2.0,
     memory=2048,
-    schedule=modal.Period(minutes=15),
+    max_containers=1,
 )
-def compact_index_cron() -> dict:
-    """Periodic 15-minute tiered compaction & retired-segment GC against Cloudflare DO+R2 or S3 CAS."""
-    return _run_memex(["sync", "compact", "--json"])
-
-
-@app.function(image=image, secrets=[MEMEX_SECRET], timeout=300, cpu=2.0, memory=2048)
-@modal.fastapi_endpoint(method="POST")
-def compact_index(
-    payload: dict,
-    authorization: str | None = Header(default=None),
-) -> dict:
-    """Authenticated webhook triggered by Cloudflare DO when `small_segments > 8`."""
-    _verify_webhook_auth(authorization)
+def run_compact_job(force: bool = False, tenant: str | None = None) -> dict:
+    """Serialized compaction + grace-window GC job (never races another compactor)."""
     args = ["sync", "compact", "--json"]
-    if payload.get("force"):
+    if force:
         args.append("--force")
-    return _run_memex(args)
-
-
-@app.function(
-    image=image,
-    secrets=[MEMEX_SECRET],
-    volumes={STATE_DIR: STATE_VOLUME},
-    timeout=600,
-    cpu=4.0,
-    memory=4096,
-)
-@modal.fastapi_endpoint(method="POST")
-def backfill_embeddings(
-    payload: dict,
-    authorization: str | None = Header(default=None),
-) -> dict:
-    """Pull incremental records into persistent Modal Volume, embed, and publish content-addressed vector shard."""
-    _verify_webhook_auth(authorization)
-    STATE_VOLUME.reload()
-    pull = _run_memex(
-        ["sync", "pull-replica", "--json"],
-        root_dir=STATE_DIR,
-        extra_env={"MEMEX_SYNC_PULL_REPLICA": "1"},
-    )
-    if pull.get("records_applied", 0) == 0 and not payload.get("force"):
-        return {"skipped": True, "pull": pull}
-    embed = _run_memex(["index", "embed"], root_dir=STATE_DIR)
-    published = _run_memex(["sync", "push-vectors", "--json"], root_dir=STATE_DIR)
-    STATE_VOLUME.commit()
-    return {"pull": pull, "embed": embed, "vector_shard": published}
+    return _run_memex(args, tenant=tenant)
 
 
 @app.function(
@@ -157,22 +134,92 @@ def backfill_embeddings(
     secrets=[MEMEX_SECRET],
     volumes={STATE_DIR: STATE_VOLUME},
     timeout=900,
-    cpu=2.0,
-    memory=2048,
-    schedule=modal.Cron("0 4 * * *"),
+    cpu=4.0,
+    memory=4096,
+    max_containers=1,
 )
-def run_dream() -> dict:
-    """Nightly cross-machine `memex dream run` pass: pull incremental replica -> dream -> push dream artifact."""
+def run_replica_job(action: str, tenant: str | None = None) -> dict:
+    """
+    Single-writer serialized worker (`max_containers=1`) for ALL mutations to `/data/memex`
+    (prevents concurrent LWW volume conflicts between embedding backfill and nightly dream runs).
+    """
     STATE_VOLUME.reload()
+    tenant_dir = STATE_DIR if not tenant or tenant == "default" else f"{STATE_DIR}/{tenant}"
     pull = _run_memex(
         ["sync", "pull-replica", "--json"],
-        root_dir=STATE_DIR,
+        root_dir=tenant_dir,
+        tenant=tenant,
         extra_env={"MEMEX_SYNC_PULL_REPLICA": "1"},
     )
-    dream = _run_memex(["dream", "run"], root_dir=STATE_DIR)
-    push = _run_memex(
-        ["sync", "push", "--no-index", "--label", "modal-dream", "--json"],
-        root_dir=STATE_DIR,
+    if action == "embed":
+        # Always run idempotent embed + push-vectors even if pull-replica returned 0 new rows,
+        # so any previously interrupted embedding work finishes and publishes cleanly!
+        embed = _run_memex(["index", "embed"], root_dir=tenant_dir, tenant=tenant)
+        published = _run_memex(
+            ["sync", "push-vectors", "--json"],
+            root_dir=tenant_dir,
+            tenant=tenant,
+        )
+        STATE_VOLUME.commit()
+        return {"action": "embed", "pull": pull, "embed": embed, "vector_shard": published}
+    if action == "dream":
+        dream = _run_memex(["dream", "run"], root_dir=tenant_dir, tenant=tenant)
+        push = _run_memex(
+            ["sync", "push", "--no-index", "--label", "modal-dream", "--json"],
+            root_dir=tenant_dir,
+            tenant=tenant,
+        )
+        STATE_VOLUME.commit()
+        return {"action": "dream", "pull": pull, "dream": dream, "push": push}
+    raise ValueError(f"unknown replica job action: {action!r}")
+
+
+@app.function(
+    image=image,
+    secrets=[MEMEX_SECRET],
+    timeout=60,
+    schedule=modal.Period(minutes=15),
+)
+def compact_index_cron() -> dict:
+    """Periodic 15-minute safety net for tiered compaction & retired-segment GC."""
+    call = run_compact_job.spawn(force=False, tenant=None)
+    return {"enqueued": True, "call_id": call.object_id}
+
+
+@app.function(
+    image=image,
+    secrets=[MEMEX_SECRET],
+    timeout=60,
+    schedule=modal.Cron("0 4 * * *"),
+)
+def run_dream_cron() -> dict:
+    """Nightly cross-machine `memex dream run` pass via the single-writer replica worker."""
+    call = run_replica_job.spawn(action="dream", tenant=None)
+    return {"enqueued": True, "call_id": call.object_id}
+
+
+@app.function(image=image, secrets=[MEMEX_SECRET], timeout=30)
+@modal.fastapi_endpoint(method="POST")
+def compact_index(
+    payload: dict,
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    """Authenticated webhook triggered by Cloudflare DO; returns 202 immediately via `.spawn()`."""
+    _verify_webhook_auth(authorization)
+    call = run_compact_job.spawn(
+        force=bool(payload.get("force", False)),
+        tenant=payload.get("tenant"),
     )
-    STATE_VOLUME.commit()
-    return {"pull": pull, "dream": dream, "push": push}
+    return JSONResponse({"enqueued": True, "call_id": call.object_id}, status_code=202)
+
+
+@app.function(image=image, secrets=[MEMEX_SECRET], timeout=30)
+@modal.fastapi_endpoint(method="POST")
+def backfill_embeddings(
+    payload: dict,
+    authorization: str | None = Header(default=None),
+) -> JSONResponse:
+    """Authenticated webhook triggered by Cloudflare DO; returns 202 immediately via `.spawn()`."""
+    _verify_webhook_auth(authorization)
+    call = run_replica_job.spawn(action="embed", tenant=payload.get("tenant"))
+    return JSONResponse({"enqueued": True, "call_id": call.object_id}, status_code=202)

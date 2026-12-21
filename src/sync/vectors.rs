@@ -97,13 +97,14 @@ pub fn export_shard_for_records(paths: &Paths, records: &[Record]) -> Result<Opt
         let Some(hash) = vector_content_hash(record) else {
             continue;
         };
-        if !seen.insert(hash.clone()) {
+        if seen.contains(&hash) {
             continue;
         }
         if let Some(embedding) = vectors.embedding(record.doc_id)?
             && embedding.len() == dimensions
             && embedding.iter().all(|v| v.is_finite())
         {
+            seen.insert(hash.clone());
             entries.push(VectorShardEntry { hash, embedding });
         }
     }
@@ -119,37 +120,54 @@ pub fn export_shard_for_records(paths: &Paths, records: &[Record]) -> Result<Opt
 }
 
 /// Import a remote `VectorShard` into the local `VectorIndex` for any local `SearchIndex`
-/// documents whose text hash matches (skipping cleanly if local vectors use a different model).
+/// documents whose text hash matches (requiring exact model and dimension compatibility so an
+/// existing vector store—including legacy unnamed stores—is never silently wiped or mixed).
 pub fn import_shard(paths: &Paths, shard: &VectorShard) -> Result<usize> {
-    if shard.entries.is_empty() || !SearchIndex::exists(&paths.index) {
+    import_shards_batch(paths, std::slice::from_ref(shard))
+}
+
+/// Import multiple remote `VectorShard`s in a single pass and publish ONE `VectorIndex`
+/// generation (holding no lock itself—callers MUST hold `IngestLease::acquire_embedding`!).
+pub fn import_shards_batch(paths: &Paths, shards: &[VectorShard]) -> Result<usize> {
+    if shards.is_empty() || !SearchIndex::exists(&paths.index) {
         return Ok(0);
     }
-    // If a local VectorIndex already exists with a different model or dimension, skip cleanly
-    // rather than corrupting mixed-model vector spaces.
-    if VectorIndex::exists(&paths.vectors) {
+
+    // Determine exact target model & dimensions from existing local VectorIndex if present,
+    // refusing to overwrite a legacy `model == None` index or mix models.
+    let (target_model, target_dims) = if VectorIndex::exists(&paths.vectors) {
         let existing = VectorIndex::open(&paths.vectors)?;
-        if existing.dimensions() != shard.dimensions
-            || existing.model().is_some_and(|m| m != shard.model)
-        {
+        let Some(model) = existing.model().map(ToString::to_string) else {
             return Ok(0);
+        };
+        (model, existing.dimensions())
+    } else {
+        let Some(first) = shards.iter().find(|s| !s.entries.is_empty()) else {
+            return Ok(0);
+        };
+        (first.model.clone(), first.dimensions)
+    };
+
+    let mut lookup: HashMap<&str, &[f32]> = HashMap::new();
+    for shard in shards {
+        if shard.model != target_model || shard.dimensions != target_dims {
+            continue;
+        }
+        for e in &shard.entries {
+            if e.embedding.len() == target_dims && e.embedding.iter().all(|v| v.is_finite()) {
+                lookup
+                    .entry(e.hash.as_str())
+                    .or_insert(e.embedding.as_slice());
+            }
         }
     }
-
-    let lookup: HashMap<&str, &[f32]> = shard
-        .entries
-        .iter()
-        .filter(|e| {
-            e.embedding.len() == shard.dimensions && e.embedding.iter().all(|v| v.is_finite())
-        })
-        .map(|e| (e.hash.as_str(), e.embedding.as_slice()))
-        .collect();
     if lookup.is_empty() {
         return Ok(0);
     }
 
     let index = SearchIndex::open_existing(&paths.index)?;
     let mut vectors =
-        VectorIndex::open_or_create(&paths.vectors, shard.dimensions, Some(&shard.model))?;
+        VectorIndex::open_or_create(&paths.vectors, target_dims, Some(&target_model))?;
     let mut imported = 0usize;
     index.for_each_record(|record| {
         if vectors.contains(record.doc_id) {

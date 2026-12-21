@@ -34,12 +34,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-/// Tail window hashed at `tracked_size` to verify a transcript grew by pure append in O(1).
-const TAIL_VERIFY_BYTES: usize = 4096;
 /// Compact an append-only file back into a single blob once it accumulates this many chunks.
 const MAX_APPEND_CHUNKS: usize = 64;
 
@@ -84,26 +82,42 @@ pub(super) struct PushState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct CachedRawFile {
+    pub(super) stat_size: u64,
+    pub(super) mtime_ms: i64,
+    pub(super) sha256: String,
+    /// Exact serialized backup length (for SQLite this is the online backup length, NOT `db+wal+shm` stat_size).
+    pub(super) raw_size: u64,
+    pub(super) compressed_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct AppendFileState {
     pub(super) tracked_size: u64,
     pub(super) mtime_ms: i64,
-    pub(super) tail_sha256: String,
+    /// Full SHA-256 of bytes `0..tracked_size` (verified before emitting any delta chunk so
+    /// equal-length edits anywhere in the prefix can never corrupt the backup chain).
+    #[serde(default)]
+    pub(super) prefix_sha256: String,
     pub(super) chunks: Vec<ArchivedChunk>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct TargetPushState {
-    /// Cached `(origin_path -> (stat_size, stat_mtime_ms, sha256, compressed_size))` for whole-file
-    /// and SQLite-backed sources (SQLite combines `db + -wal + -shm`).
+    /// Remote server epoch (`HubHealth.server_epoch` / `CasIndexManifest.server_epoch`).
+    /// When the remote changes epoch (wiped/recreated), local push state is automatically reset.
     #[serde(default)]
-    pub(super) raw_files: HashMap<String, (u64, i64, String, u64)>,
+    pub(super) server_epoch: Option<String>,
+    /// Cached whole-file & SQLite snapshot descriptors keyed by `origin_path`.
+    #[serde(default)]
+    pub(super) raw_files: HashMap<String, CachedRawFile>,
     /// Cached append-only chunk state for `.jsonl`/`.ndjson` transcripts.
     #[serde(default)]
     pub(super) append_files: HashMap<String, AppendFileState>,
     /// Cached `("source:session_id" -> fingerprint)` last pushed to the remote target.
     #[serde(default)]
     pub(super) hub_session_fingerprints: HashMap<String, String>,
-    /// Cached `("source:session_id" -> pushed canonical record IDs)` for incremental delta pushes.
+    /// Cached `("source:session_id" -> content-aware pushed record revisions)` for incremental delta pushes.
     #[serde(default)]
     pub(super) hub_session_pushed_ids: HashMap<String, Vec<String>>,
     /// Digest of the last corpus + metadata pushed to this target; when unchanged, idle ticks do
@@ -284,7 +298,7 @@ pub(super) fn upload_and_record_files(
                 let raw = read_or_snapshot_source(Path::new(&origin))?;
                 let raw_len = raw.len() as u64;
                 let sha = super::sha256_hex(&raw);
-                let tail_sha = tail_sha256_from_slice(&raw);
+                let prefix_sha = sha.clone();
                 let compressed = zstd::encode_all(raw.as_slice(), 3)
                     .with_context(|| format!("compress {origin}"))?;
                 if !dry_run && let BlobSink::Hub(client) = sink {
@@ -295,7 +309,7 @@ pub(super) fn upload_and_record_files(
                     sha,
                     raw_len,
                     comp_bytes: Bytes::from(compressed),
-                    tail_sha,
+                    tail_sha: prefix_sha,
                 })
             })
             .collect();
@@ -316,7 +330,16 @@ pub(super) fn upload_and_record_files(
         .map(|(sha, src)| -> Result<(String, Bytes)> {
             let raw = match src {
                 UploadSource::InMemory(bytes) => bytes,
-                UploadSource::ReadFile(origin) => read_or_snapshot_source(Path::new(&origin))?,
+                UploadSource::ReadFile(origin) => {
+                    let bytes = read_or_snapshot_source(Path::new(&origin))?;
+                    let actual_sha = super::sha256_hex(&bytes);
+                    if actual_sha != sha {
+                        anyhow::bail!(
+                            "file {origin} changed during push (expected {sha}, got {actual_sha}); retry push"
+                        );
+                    }
+                    bytes
+                }
             };
             let compressed =
                 zstd::encode_all(raw.as_slice(), 3).with_context(|| format!("compress {sha}"))?;
@@ -358,14 +381,20 @@ pub(super) fn upload_and_record_files(
                     AppendFileState {
                         tracked_size: *raw_len,
                         mtime_ms: file.mtime_ms,
-                        tail_sha256: tail_sha.clone(),
+                        prefix_sha256: tail_sha.clone(),
                         chunks: vec![chunk0],
                     },
                 );
             }
             target_state.raw_files.insert(
                 file.origin_path.clone(),
-                (file.stat_size, file.mtime_ms, sha.clone(), *comp_len),
+                CachedRawFile {
+                    stat_size: file.stat_size,
+                    mtime_ms: file.mtime_ms,
+                    sha256: sha.clone(),
+                    raw_size: *raw_len,
+                    compressed_size: *comp_len,
+                },
             );
             if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
                 session.files.push(ArchivedFile {
@@ -402,19 +431,25 @@ pub(super) fn upload_and_record_files(
             });
             let chain_sha = chunk_chain_digest(&chunks);
             let total_comp: u64 = chunks.iter().map(|c| c.compressed_size).sum();
-            let tail_sha = file.new_tail_sha256.unwrap_or_default();
+            let prefix_sha = file.new_tail_sha256.unwrap_or_default();
             target_state.append_files.insert(
                 file.origin_path.clone(),
                 AppendFileState {
                     tracked_size: file.raw_size,
                     mtime_ms: file.mtime_ms,
-                    tail_sha256: tail_sha,
+                    prefix_sha256: prefix_sha,
                     chunks: chunks.clone(),
                 },
             );
             target_state.raw_files.insert(
                 file.origin_path.clone(),
-                (file.stat_size, file.mtime_ms, chain_sha.clone(), total_comp),
+                CachedRawFile {
+                    stat_size: file.stat_size,
+                    mtime_ms: file.mtime_ms,
+                    sha256: chain_sha.clone(),
+                    raw_size: file.raw_size,
+                    compressed_size: total_comp,
+                },
             );
             if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
                 session.files.push(ArchivedFile {
@@ -466,22 +501,23 @@ pub(super) fn upload_and_record_files(
         };
         target_state.raw_files.insert(
             file.origin_path.clone(),
-            (
-                file.stat_size,
-                file.mtime_ms,
-                file.sha256.clone(),
+            CachedRawFile {
+                stat_size: file.stat_size,
+                mtime_ms: file.mtime_ms,
+                sha256: file.sha256.clone(),
+                raw_size: file.raw_size,
                 compressed_size,
-            ),
+            },
         );
         if file.is_append_only
-            && let Some(tail_sha) = file.new_tail_sha256
+            && let Some(prefix_sha) = file.new_tail_sha256
         {
             target_state.append_files.insert(
                 file.origin_path.clone(),
                 AppendFileState {
                     tracked_size: file.raw_size,
                     mtime_ms: file.mtime_ms,
-                    tail_sha256: tail_sha,
+                    prefix_sha256: prefix_sha,
                     chunks: vec![ArchivedChunk {
                         blob_key: format!("blobs/{}.zst", file.sha256),
                         sha256: file.sha256.clone(),
@@ -526,6 +562,28 @@ pub(super) struct ExtractedSessionDelta {
     pub new_fingerprints: Vec<(String, String, Vec<String>)>,
 }
 
+fn record_content_revision(rec: &Record) -> String {
+    let cid = crate::retrieval::canonical_record_id(rec);
+    let mut hasher = Sha256::new();
+    hasher.update(rec.role.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rec.text.as_bytes());
+    if let Some(t) = &rec.tool_name {
+        hasher.update(b"\0t:");
+        hasher.update(t.as_bytes());
+    }
+    if let Some(i) = &rec.tool_input {
+        hasher.update(b"\0i:");
+        hasher.update(i.as_bytes());
+    }
+    if let Some(o) = &rec.tool_output {
+        hasher.update(b"\0o:");
+        hasher.update(o.as_bytes());
+    }
+    let hex = format!("{:x}", hasher.finalize());
+    format!("{cid}:{}", &hex[..16])
+}
+
 /// Shared incremental record extraction across Hub, S3/R2 CAS, and Cloudflare DO+R2.
 pub(super) fn extract_changed_session_records(
     paths: &Paths,
@@ -561,9 +619,9 @@ pub(super) fn extract_changed_session_records(
         let mut current_ids: Vec<String> = Vec::with_capacity(records.len());
         let mut current_set: HashSet<String> = HashSet::with_capacity(records.len());
         for rec in &records {
-            let cid = crate::retrieval::canonical_record_id(rec);
-            if current_set.insert(cid.clone()) {
-                current_ids.push(cid);
+            let rev = record_content_revision(rec);
+            if current_set.insert(rev.clone()) {
+                current_ids.push(rev);
             }
         }
         let (incremental, selected) = if let Some(prev_ids) =
@@ -574,7 +632,7 @@ pub(super) fn extract_changed_session_records(
             let prev_set: HashSet<&str> = prev_ids.iter().map(String::as_str).collect();
             let delta: Vec<_> = records
                 .into_iter()
-                .filter(|r| !prev_set.contains(crate::retrieval::canonical_record_id(r).as_str()))
+                .filter(|r| !prev_set.contains(record_content_revision(r).as_str()))
                 .collect();
             (true, delta)
         } else {
@@ -638,7 +696,11 @@ pub fn push_to_hub(
     let corpus_digest = compute_corpus_digest(
         &identity,
         options,
-        &format!("{}:{}", client.token_fingerprint(), meta_digest),
+        &format!(
+            "{}:{}:{meta_digest}",
+            client.token_fingerprint(),
+            target_state.server_epoch.as_deref().unwrap_or("")
+        ),
         &sessions_by_key,
         &collected_files,
     );
@@ -649,6 +711,28 @@ pub fn push_to_hub(
         report.index_unchanged = true;
         return Ok(report);
     }
+
+    let remote_epoch = client.health().ok().and_then(|h| h.server_epoch);
+    if let Some(ref ep) = remote_epoch
+        && target_state.server_epoch.as_deref() != Some(ep.as_str())
+    {
+        target_state.last_hub_corpus_digest = None;
+        target_state.hub_session_fingerprints.clear();
+        target_state.hub_session_pushed_ids.clear();
+        target_state.server_epoch = Some(ep.clone());
+    }
+
+    let corpus_digest = compute_corpus_digest(
+        &identity,
+        options,
+        &format!(
+            "{}:{}:{meta_digest}",
+            client.token_fingerprint(),
+            target_state.server_epoch.as_deref().unwrap_or("")
+        ),
+        &sessions_by_key,
+        &collected_files,
+    );
 
     let sessions = upload_and_record_files(
         BlobSink::Hub(client),
@@ -666,7 +750,9 @@ pub fn push_to_hub(
     };
 
     if !options.dry_run {
+        let op_id = format!("op_{}", &corpus_digest[..32.min(corpus_digest.len())]);
         let resp = client.push(&HubPushRequest {
+            op_id: Some(op_id),
             machine_id: identity.uuid,
             label: identity.label,
             group: options.group.clone(),
@@ -678,9 +764,11 @@ pub fn push_to_hub(
         report.records_indexed = resp.records_indexed;
         report.index_published = resp.records_indexed > 0;
         report.index_unchanged = resp.records_indexed == 0 && resp.sessions_unchanged > 0;
-        for (k, fp, ids) in extracted.new_fingerprints {
-            target_state.hub_session_fingerprints.insert(k.clone(), fp);
-            target_state.hub_session_pushed_ids.insert(k, ids);
+        if !options.raw_only {
+            for (k, fp, ids) in extracted.new_fingerprints {
+                target_state.hub_session_fingerprints.insert(k.clone(), fp);
+                target_state.hub_session_pushed_ids.insert(k, ids);
+            }
         }
         target_state.last_hub_corpus_digest = Some(corpus_digest);
         save_push_state(paths, &state);
@@ -727,43 +815,43 @@ pub(super) fn chunk_chain_digest(chunks: &[ArchivedChunk]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-pub(super) fn tail_sha256_from_slice(bytes: &[u8]) -> String {
-    let start = bytes.len().saturating_sub(TAIL_VERIFY_BYTES);
-    super::sha256_hex(&bytes[start..])
-}
-
-/// Verify in O(1) whether `path` still has `prev.tail_sha256` immediately before `prev.tracked_size`,
-/// and if so read ONLY the newly appended bytes `[prev.tracked_size .. new_size]` plus the new tail hash.
+/// Stream-verify the ENTIRE previous prefix `[0 .. prev.tracked_size)` against `prev.prefix_sha256`
+/// so equal-length edits anywhere earlier in a large file can never corrupt the chunk chain.
+/// When the prefix is intact, read ONLY the newly appended bytes `[prev.tracked_size .. new_size)`
+/// and return `(delta_bytes, new_full_prefix_sha256)`.
 fn try_read_append_delta(
     path: &Path,
     new_size: u64,
     prev: &AppendFileState,
 ) -> Result<Option<(Vec<u8>, String)>> {
-    if new_size <= prev.tracked_size || prev.chunks.len() >= MAX_APPEND_CHUNKS {
+    if new_size <= prev.tracked_size
+        || prev.chunks.len() >= MAX_APPEND_CHUNKS
+        || prev.prefix_sha256.is_empty()
+    {
         return Ok(None);
     }
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let verify_start = prev.tracked_size.saturating_sub(TAIL_VERIFY_BYTES as u64);
-    let verify_len = (prev.tracked_size - verify_start) as usize;
-    let mut verify_buf = vec![0u8; verify_len];
-    file.seek(SeekFrom::Start(verify_start))?;
-    file.read_exact(&mut verify_buf)?;
-    if super::sha256_hex(&verify_buf) != prev.tail_sha256 {
+    let mut hasher = Sha256::new();
+    let mut remaining = prev.tracked_size;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        file.read_exact(&mut buf[..want])?;
+        hasher.update(&buf[..want]);
+        remaining -= want as u64;
+    }
+    let prefix_hex = format!("{:x}", hasher.clone().finalize());
+    if prefix_hex != prev.prefix_sha256 {
         return Ok(None);
     }
 
     let delta_len = (new_size - prev.tracked_size) as usize;
     let mut delta = vec![0u8; delta_len];
     file.read_exact(&mut delta)?;
+    hasher.update(&delta);
+    let new_prefix_sha = format!("{:x}", hasher.finalize());
 
-    let new_tail_start = new_size.saturating_sub(TAIL_VERIFY_BYTES as u64);
-    let new_tail_len = (new_size - new_tail_start) as usize;
-    let mut new_tail = vec![0u8; new_tail_len];
-    file.seek(SeekFrom::Start(new_tail_start))?;
-    file.read_exact(&mut new_tail)?;
-    let new_tail_sha = super::sha256_hex(&new_tail);
-
-    Ok(Some((delta, new_tail_sha)))
+    Ok(Some((delta, new_prefix_sha)))
 }
 
 /// Combined stat stamp for a SQLite database including its `-wal` and `-shm` sidecar files.
@@ -866,7 +954,7 @@ pub(super) fn collect_local_corpus(
         stat_size: u64,
         mtime_ms: i64,
         pinned_append: Option<AppendFileState>,
-        pinned_raw: Option<(u64, i64, String, u64)>,
+        pinned_raw: Option<CachedRawFile>,
     }
 
     let now_ms = super::now_ms();
@@ -1021,35 +1109,35 @@ pub(super) fn collect_local_corpus(
                     existing_chunks: prev.chunks,
                     new_delta: None,
                     full_raw: None,
-                    new_tail_sha256: Some(prev.tail_sha256),
+                    new_tail_sha256: Some(prev.prefix_sha256),
                     cached_compressed_size: None,
                     pinned_streaming: true,
                     snapshotted_sqlite: false,
                     is_append_only,
                 });
             }
-            if let Some((cached_size, cached_mtime, cached_sha, cached_comp)) = item.pinned_raw {
+            if let Some(cached) = item.pinned_raw {
                 return Ok(CollectedFile {
                     session_key: item.session_key,
                     origin_path: item.origin_path,
                     rel_hint,
-                    raw_size: cached_size,
-                    stat_size: cached_size,
-                    mtime_ms: cached_mtime,
+                    raw_size: cached.raw_size,
+                    stat_size: cached.stat_size,
+                    mtime_ms: cached.mtime_ms,
                     compressed_origin,
-                    sha256: cached_sha,
+                    sha256: cached.sha256,
                     existing_chunks: Vec::new(),
                     new_delta: None,
                     full_raw: None,
                     new_tail_sha256: None,
-                    cached_compressed_size: Some(cached_comp),
+                    cached_compressed_size: Some(cached.compressed_size),
                     pinned_streaming: true,
                     snapshotted_sqlite: false,
                     is_append_only,
                 });
             }
 
-            // Append-only transcript fast paths: unchanged OR O(1) pure-append delta!
+            // Append-only transcript fast paths: unchanged OR prefix-verified pure-append delta!
             if is_append_only && let Some(prev) = target_state.append_files.get(&item.origin_path) {
                 if prev.tracked_size == item.stat_size && prev.mtime_ms == item.mtime_ms {
                     let sha256 = chunk_chain_digest(&prev.chunks);
@@ -1065,7 +1153,7 @@ pub(super) fn collect_local_corpus(
                         existing_chunks: prev.chunks.clone(),
                         new_delta: None,
                         full_raw: None,
-                        new_tail_sha256: Some(prev.tail_sha256.clone()),
+                        new_tail_sha256: Some(prev.prefix_sha256.clone()),
                         cached_compressed_size: None,
                         pinned_streaming: false,
                         snapshotted_sqlite: false,
@@ -1073,7 +1161,7 @@ pub(super) fn collect_local_corpus(
                     });
                 }
 
-                if let Some((delta_bytes, new_tail_sha)) =
+                if let Some((delta_bytes, new_prefix_sha)) =
                     try_read_append_delta(&item.disk_path, item.stat_size, prev)?
                 {
                     let delta_sha = super::sha256_hex(&delta_bytes);
@@ -1097,7 +1185,7 @@ pub(super) fn collect_local_corpus(
                         existing_chunks: prev.chunks.clone(),
                         new_delta: Some((delta_sha, delta_bytes)),
                         full_raw: None,
-                        new_tail_sha256: Some(new_tail_sha),
+                        new_tail_sha256: Some(new_prefix_sha),
                         cached_compressed_size: None,
                         pinned_streaming: false,
                         snapshotted_sqlite: false,
@@ -1107,25 +1195,25 @@ pub(super) fn collect_local_corpus(
             }
 
             // Stat-cache hit for unchanged non-chunked files (including SQLite via main + -wal + -shm).
-            if let Some((cached_size, cached_mtime, cached_sha, cached_comp)) =
-                target_state.raw_files.get(&item.origin_path)
-                && *cached_size == item.stat_size
-                && *cached_mtime == item.mtime_ms
+            // Crucially uses `cached.raw_size` (exact serialized backup length), NOT `stat_size`!
+            if let Some(cached) = target_state.raw_files.get(&item.origin_path)
+                && cached.stat_size == item.stat_size
+                && cached.mtime_ms == item.mtime_ms
             {
                 return Ok(CollectedFile {
                     session_key: item.session_key,
                     origin_path: item.origin_path,
                     rel_hint,
-                    raw_size: item.stat_size,
+                    raw_size: cached.raw_size,
                     stat_size: item.stat_size,
                     mtime_ms: item.mtime_ms,
                     compressed_origin,
-                    sha256: cached_sha.clone(),
+                    sha256: cached.sha256.clone(),
                     existing_chunks: Vec::new(),
                     new_delta: None,
                     full_raw: None,
                     new_tail_sha256: None,
-                    cached_compressed_size: Some(*cached_comp),
+                    cached_compressed_size: Some(cached.compressed_size),
                     pinned_streaming: false,
                     snapshotted_sqlite: false,
                     is_append_only,
@@ -1141,7 +1229,7 @@ pub(super) fn collect_local_corpus(
             };
             let raw_size = raw.len() as u64;
             let sha256 = super::sha256_hex(&raw);
-            let new_tail_sha256 = is_append_only.then(|| tail_sha256_from_slice(&raw));
+            let new_tail_sha256 = is_append_only.then(|| sha256.clone());
             Ok(CollectedFile {
                 session_key: item.session_key,
                 origin_path: item.origin_path,
@@ -1304,41 +1392,49 @@ mod tests {
     fn append_delta_detects_pure_append_and_rejects_rewrite() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.jsonl");
-        let initial = b"{\"line\":1}\n{\"line\":2}\n";
-        fs::write(&path, initial).unwrap();
+        // Make initial prefix > 8 KiB so we prove edits at byte 0 (far before the tail) are caught!
+        let mut initial = Vec::new();
+        for i in 0..400 {
+            initial
+                .extend_from_slice(format!("{{\"line\":{i},\"pad\":\"abcdefghij\"}}\n").as_bytes());
+        }
+        fs::write(&path, &initial).unwrap();
         let prev = AppendFileState {
             tracked_size: initial.len() as u64,
             mtime_ms: 1,
-            tail_sha256: tail_sha256_from_slice(initial),
+            prefix_sha256: super::super::sha256_hex(&initial),
             chunks: vec![ArchivedChunk {
                 blob_key: "blobs/a.zst".to_string(),
-                sha256: super::super::sha256_hex(initial),
+                sha256: super::super::sha256_hex(&initial),
                 raw_size: initial.len() as u64,
                 compressed_size: 10,
             }],
         };
 
         // Pure append: returns ONLY the newly appended bytes!
-        let appended = b"{\"line\":3}\n";
+        let appended = b"{\"line\":999}\n";
         {
             let mut f = OpenOptions::new().append(true).open(&path).unwrap();
             f.write_all(appended).unwrap();
         }
         let new_size = fs::metadata(&path).unwrap().len();
-        let (delta, new_tail) = try_read_append_delta(&path, new_size, &prev)
+        let (delta, new_prefix) = try_read_append_delta(&path, new_size, &prev)
             .unwrap()
             .expect("pure append must yield delta");
         assert_eq!(delta, appended);
         let full = fs::read(&path).unwrap();
-        assert_eq!(new_tail, tail_sha256_from_slice(&full));
+        assert_eq!(new_prefix, super::super::sha256_hex(&full));
 
-        // Rewrite of earlier bytes: tail hash mismatch returns None (triggers clean full upload).
-        fs::write(&path, b"{\"line\":9}\n{\"line\":2}\n{\"line\":3}\n").unwrap();
+        // Equal-length edit at byte 0 (far before the last 4 KiB!) + append must be REJECTED!
+        let mut mutated = full.clone();
+        mutated[10] = b'X';
+        fs::write(&path, &mutated).unwrap();
         let rewritten_size = fs::metadata(&path).unwrap().len();
         assert!(
             try_read_append_delta(&path, rewritten_size, &prev)
                 .unwrap()
-                .is_none()
+                .is_none(),
+            "equal-length edit in earlier prefix must reject append delta"
         );
     }
 }

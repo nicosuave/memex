@@ -24,6 +24,8 @@ pub struct SyncedProjectOverride {
     pub session_id: String,
     pub project: String,
     pub updated_at: i64,
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +34,8 @@ pub struct SyncedSessionTag {
     pub session_id: String,
     pub tag: String,
     pub created_at: i64,
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +106,7 @@ impl MetadataSyncPayload {
             hasher.update(b"=");
             hasher.update(p.project.as_bytes());
             hasher.update(p.updated_at.to_le_bytes());
+            hasher.update([u8::from(p.deleted)]);
         }
         for t in &self.session_meta.tags {
             hasher.update(t.source.as_bytes());
@@ -110,14 +115,26 @@ impl MetadataSyncPayload {
             hasher.update(b"#");
             hasher.update(t.tag.as_bytes());
             hasher.update(t.created_at.to_le_bytes());
+            hasher.update([u8::from(t.deleted)]);
         }
         for u in &self.usage_rollups {
             hasher.update(u.source.as_bytes());
+            hasher.update(b"|");
             hasher.update(u.session_id.as_bytes());
+            hasher.update(b"|");
             hasher.update(u.model.as_bytes());
+            hasher.update(b"|");
+            hasher.update(u.provider.as_bytes());
+            hasher.update(u.first_ts_ms.to_le_bytes());
+            hasher.update(u.last_ts_ms.to_le_bytes());
             hasher.update(u.event_count.to_le_bytes());
             hasher.update(u.raw_input.to_le_bytes());
+            hasher.update(u.uncached_input.to_le_bytes());
+            hasher.update(u.cache_read.to_le_bytes());
+            hasher.update(u.cache_write.to_le_bytes());
             hasher.update(u.output.to_le_bytes());
+            hasher.update(u.reasoning.to_le_bytes());
+            hasher.update(u.cost_usd.to_bits().to_le_bytes());
         }
         if let Some(m) = &self.memory_snapshot {
             hasher.update(b"mem:");
@@ -155,6 +172,7 @@ pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
                 session_id: row.get(1)?,
                 project: row.get(2)?,
                 updated_at: row.get(3)?,
+                deleted: false,
             })
         })?;
         for r in rows {
@@ -175,6 +193,7 @@ pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
                 session_id: row.get(1)?,
                 tag: row.get(2)?,
                 created_at: row.get(3)?,
+                deleted: false,
             })
         })?;
         for r in rows {
@@ -195,44 +214,66 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
     let _init = SessionMetaStore::open(&paths.state)?;
     drop(_init);
 
-    let conn = Connection::open(session_meta_path(&paths.state))?;
+    let mut conn = Connection::open(session_meta_path(&paths.state))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let tx = conn.transaction()?;
     let mut projects_merged = 0usize;
     let mut tags_merged = 0usize;
 
     for p in &bundle.projects {
-        let changed = conn.execute(
-            "INSERT INTO session_projects(machine, source, session_id, project, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(machine, source, session_id) DO UPDATE SET
-                project = excluded.project,
-                updated_at = excluded.updated_at
-             WHERE excluded.updated_at > session_projects.updated_at",
-            params![
-                LOCAL_MACHINE_ID,
-                p.source,
-                p.session_id,
-                p.project,
-                p.updated_at
-            ],
-        )?;
-        projects_merged += changed;
+        if p.deleted {
+            let deleted = tx.execute(
+                "DELETE FROM session_projects
+                 WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND updated_at <= ?4",
+                params![LOCAL_MACHINE_ID, p.source, p.session_id, p.updated_at],
+            )?;
+            projects_merged += deleted;
+        } else {
+            let changed = tx.execute(
+                "INSERT INTO session_projects(machine, source, session_id, project, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(machine, source, session_id) DO UPDATE SET
+                    project = excluded.project,
+                    updated_at = excluded.updated_at
+                 WHERE excluded.updated_at > session_projects.updated_at
+                    OR (excluded.updated_at = session_projects.updated_at
+                        AND excluded.project > session_projects.project)",
+                params![
+                    LOCAL_MACHINE_ID,
+                    p.source,
+                    p.session_id,
+                    p.project,
+                    p.updated_at
+                ],
+            )?;
+            projects_merged += changed;
+        }
     }
 
     for t in &bundle.tags {
-        let inserted = conn.execute(
-            "INSERT OR IGNORE INTO session_tags(machine, source, session_id, tag, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![
-                LOCAL_MACHINE_ID,
-                t.source,
-                t.session_id,
-                t.tag,
-                t.created_at
-            ],
-        )?;
-        tags_merged += inserted;
+        if t.deleted {
+            let deleted = tx.execute(
+                "DELETE FROM session_tags
+                 WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND tag = ?4 AND created_at <= ?5",
+                params![LOCAL_MACHINE_ID, t.source, t.session_id, t.tag, t.created_at],
+            )?;
+            tags_merged += deleted;
+        } else {
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO session_tags(machine, source, session_id, tag, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![
+                    LOCAL_MACHINE_ID,
+                    t.source,
+                    t.session_id,
+                    t.tag,
+                    t.created_at
+                ],
+            )?;
+            tags_merged += inserted;
+        }
     }
+    tx.commit()?;
 
     Ok((projects_merged, tags_merged))
 }
@@ -297,9 +338,18 @@ pub fn export_usage_rollups(paths: &Paths) -> Result<Vec<UsageRollupRow>> {
     Ok(out)
 }
 
-/// Export the durable agent memory snapshot (`<root>/memory/snapshot.json`) if present.
+/// Export the durable agent memory snapshot (`<root>/memory/documents.json`, with legacy
+/// fallback to `<root>/memory/snapshot.json`) if present.
 pub fn export_memory_snapshot(paths: &Paths) -> Option<SyncedArtifact> {
-    let path = paths.root.join("memory").join("snapshot.json");
+    let primary = paths.root.join("memory").join("documents.json");
+    let fallback = paths.root.join("memory").join("snapshot.json");
+    let path = if primary.is_file() {
+        primary
+    } else if fallback.is_file() {
+        fallback
+    } else {
+        return None;
+    };
     let raw = fs::read(&path).ok()?;
     let json = String::from_utf8(raw).ok()?;
     let sha256 = super::sha256_hex(json.as_bytes());
@@ -372,12 +422,14 @@ mod tests {
                     session_id: "s1".into(),
                     project: "stale-remote-proj".into(),
                     updated_at: local_ts - 10_000,
+                    deleted: false,
                 },
                 SyncedProjectOverride {
                     source: "claude".into(),
                     session_id: "s2".into(),
                     project: "remote-proj".into(),
                     updated_at: local_ts + 5_000,
+                    deleted: false,
                 },
             ],
             tags: vec![
@@ -386,12 +438,14 @@ mod tests {
                     session_id: "s1".into(),
                     tag: "remote-tag".into(),
                     created_at: local_ts,
+                    deleted: false,
                 },
                 SyncedSessionTag {
                     source: "claude".into(),
                     session_id: "s1".into(),
                     tag: "local-tag".into(),
                     created_at: local_ts,
+                    deleted: false,
                 },
             ],
         };
@@ -413,6 +467,7 @@ mod tests {
                 session_id: "s1".into(),
                 project: "newer-remote-proj".into(),
                 updated_at: local_ts + 60_000,
+                deleted: false,
             }],
             tags: Vec::new(),
         };
@@ -420,5 +475,21 @@ mod tests {
         assert_eq!(p2, 1);
         let s1_after = store.own_assignment(SourceKind::Claude, "s1").unwrap();
         assert_eq!(s1_after.project.as_deref(), Some("newer-remote-proj"));
+
+        // Explicit deletion tombstone removes the project override cleanly.
+        let tomb = SessionMetaBundle {
+            projects: vec![SyncedProjectOverride {
+                source: "claude".into(),
+                session_id: "s1".into(),
+                project: String::new(),
+                updated_at: local_ts + 70_000,
+                deleted: true,
+            }],
+            tags: Vec::new(),
+        };
+        let (p3, _) = merge_session_meta(&paths, &tomb).unwrap();
+        assert_eq!(p3, 1);
+        let s1_deleted = store.own_assignment(SourceKind::Claude, "s1").unwrap();
+        assert_eq!(s1_deleted.project, None);
     }
 }

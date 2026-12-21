@@ -415,6 +415,9 @@ pub(super) struct SyncPruneArgs {
     /// Sweep unreferenced blobs instead of deleting machines
     #[arg(long)]
     sweep_orphans: bool,
+    /// Ignore the 15-minute upload grace window during `--sweep-orphans`
+    #[arg(long)]
+    force_sweep: bool,
     /// Preview deletions without modifying remote state
     #[arg(long)]
     dry_run: bool,
@@ -1198,6 +1201,12 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
         }
 
         SyncCommand::Prune(args) => {
+            if args.machine.as_deref().is_some_and(|m| m.trim().is_empty()) {
+                bail!("--machine cannot be empty");
+            }
+            if args.group.as_deref().is_some_and(|g| g.trim().is_empty()) {
+                bail!("--group cannot be empty");
+            }
             if !args.dry_run && !args.yes {
                 bail!("pass --yes to confirm deletion (or use --dry-run to preview)");
             }
@@ -1211,6 +1220,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
                 older_than_days: args.older_than_days,
                 ephemeral_only: args.ephemeral_only,
                 sweep_orphans: args.sweep_orphans,
+                force_sweep: args.force_sweep,
                 dry_run: args.dry_run,
             };
             let report = if is_hub_url(&url) {

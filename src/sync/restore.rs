@@ -95,6 +95,14 @@ fn fetch_raw_with(
         return Ok(raw);
     }
 
+    let expected_chain = super::push::chunk_chain_digest(&file.chunks);
+    if expected_chain != file.sha256 {
+        bail!(
+            "chunk chain digest mismatch for {}: expected {}, got {expected_chain}",
+            file.origin_path,
+            file.sha256
+        );
+    }
     let mut combined = Vec::with_capacity(file.raw_size as usize);
     for chunk in &file.chunks {
         let compressed = fetch_blob(&chunk.sha256)?;
@@ -252,48 +260,37 @@ pub(super) fn pull_matched_with(
         );
     }
 
-    let mut written_paths = Vec::new();
-    let mut overall_action = PullAction::UpToDate;
-    let mut forked_session_id: Option<String> = None;
+    // Preflight the entire bundle BEFORE writing any file so a divergent file never leaves a
+    // partially mutated or half-forked session bundle on disk!
+    struct PlannedFile {
+        target: PathBuf,
+        raw: Vec<u8>,
+        compressed_origin: bool,
+        existing_stamp: Option<(u64, std::time::SystemTime)>,
+        needs_fork: bool,
+        kind: PullAction,
+    }
 
+    let mut planned = Vec::with_capacity(session.files.len());
+    let mut any_needs_fork = false;
     for file in &session.files {
         let raw = fetch_raw_with(fetch_blob, file)?;
-        let mut target = resolve_harness_destination(config, session, file)?;
-
-        let action = if target.exists() {
+        let target = resolve_harness_destination(config, session, file)?;
+        let (existing_stamp, needs_fork, kind) = if target.exists() {
+            let meta = fs::metadata(&target)
+                .with_context(|| format!("stat existing local file {}", target.display()))?;
+            let stamp = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
             let local = fs::read(&target)
                 .with_context(|| format!("read existing local file {}", target.display()))?;
             if local == raw {
-                PullAction::UpToDate
+                (Some(stamp), false, PullAction::UpToDate)
             } else if raw.starts_with(&local) {
-                if !options.dry_run {
-                    write_replace_atomic(&target, &raw)?;
-                }
-                PullAction::Appended
+                (Some(stamp), false, PullAction::Appended)
             } else if options.fork {
-                let new_id = forked_session_id
-                    .get_or_insert_with(|| uuid::Uuid::now_v7().to_string())
-                    .clone();
-                target = forked_destination(&target, &session.session_id, &new_id);
-                let rewritten = rewrite_forked_jsonl(
-                    &session.source,
-                    &raw,
-                    &session.session_id,
-                    &new_id,
-                    file.compressed_origin,
-                )?;
-                if !options.dry_run {
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    write_new_atomic(&target, &rewritten)?;
-                }
-                PullAction::Forked
+                any_needs_fork = true;
+                (Some(stamp), true, PullAction::Forked)
             } else if options.force {
-                if !options.dry_run {
-                    write_replace_atomic(&target, &raw)?;
-                }
-                PullAction::Overwritten
+                (Some(stamp), false, PullAction::Overwritten)
             } else {
                 bail!(
                     "local file {} differs from remote copy (not a fast-forward); pass --fork to create an independent forked session or --force to replace it",
@@ -301,20 +298,85 @@ pub(super) fn pull_matched_with(
                 );
             }
         } else {
+            (None, false, PullAction::Created)
+        };
+        planned.push(PlannedFile {
+            target,
+            raw,
+            compressed_origin: file.compressed_origin,
+            existing_stamp,
+            needs_fork,
+            kind,
+        });
+    }
+
+    let forked_session_id = any_needs_fork.then(|| uuid::Uuid::now_v7().to_string());
+    let mut written_paths = Vec::with_capacity(planned.len());
+    let mut overall_action = PullAction::UpToDate;
+
+    for item in planned {
+        let (final_target, action) = if let Some(ref new_id) = forked_session_id {
+            // When any file in a bundle requires forking, fork the ENTIRE bundle together so
+            // parent + subagent files share one coherent forked session identity.
+            let target = forked_destination(&item.target, &session.session_id, new_id);
+            let rewritten = rewrite_forked_jsonl(
+                &session.source,
+                &item.raw,
+                &session.session_id,
+                new_id,
+                item.compressed_origin,
+            )?;
             if !options.dry_run {
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)
-                        .with_context(|| format!("create {}", parent.display()))?;
+                    fs::create_dir_all(parent)?;
                 }
-                write_new_atomic(&target, &raw)?;
+                write_new_atomic(&target, &rewritten)?;
             }
-            PullAction::Created
+            (target, PullAction::Forked)
+        } else {
+            let _ = item.needs_fork;
+            match item.kind {
+                PullAction::UpToDate => (item.target, PullAction::UpToDate),
+                PullAction::Created => {
+                    if !options.dry_run {
+                        if let Some(parent) = item.target.parent() {
+                            fs::create_dir_all(parent)
+                                .with_context(|| format!("create {}", parent.display()))?;
+                        }
+                        write_new_atomic(&item.target, &item.raw)?;
+                    }
+                    (item.target, PullAction::Created)
+                }
+                PullAction::Appended | PullAction::Overwritten => {
+                    if !options.dry_run {
+                        // Guard against concurrent live harness writes between preflight and replace!
+                        if let Some((orig_len, orig_mtime)) = item.existing_stamp
+                            && item.kind == PullAction::Appended
+                            && let Ok(now_meta) = fs::metadata(&item.target)
+                        {
+                            let now_stamp = (
+                                now_meta.len(),
+                                now_meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                            );
+                            if now_stamp != (orig_len, orig_mtime) {
+                                bail!(
+                                    "local file {} was modified concurrently while pulling; retry or pass --fork",
+                                    item.target.display()
+                                );
+                            }
+                        }
+                        write_replace_atomic(&item.target, &item.raw)?;
+                    }
+                    (item.target, item.kind)
+                }
+                PullAction::Forked => unreachable!(),
+            }
         };
 
         if action != PullAction::UpToDate {
             overall_action = action;
         }
-        written_paths.push(target);
+        written_paths.push(final_target);
     }
 
     Ok(PullReport {
