@@ -14,8 +14,8 @@ use super::meta::{
 };
 use super::store::RemoteStore;
 use super::tokens::{
-    CreatedToken, TokenRecord, TokenRole, authenticate_token, count_active_tokens, create_token,
-    init_tokens_table, list_tokens, revoke_token,
+    CreatedToken, TokenRecord, TokenRole, authenticate_token_with_touch, count_active_tokens,
+    create_token, init_tokens_table, list_tokens, revoke_token,
 };
 use super::vectors::VectorShardRef;
 use crate::analytics::{AnalyticsStore, AnalyticsWriter, analytics_path};
@@ -39,6 +39,7 @@ use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
 
@@ -618,6 +619,15 @@ struct HubInner {
     db: Mutex<Connection>,
     write_lock: Mutex<()>,
     worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Highest `record_log.seq` whose projections AND volume persistence have both completed.
+    /// `GET /v1/records` never exposes sequences above this watermark so replicas can never
+    /// consume uncommitted/rolled-back journal rows.
+    durable_record_seq: AtomicI64,
+    /// True whenever a local SQLite mutation has not yet been confirmed by `persist_volume_state()`.
+    volume_dirty: AtomicBool,
+    /// True whenever `session_projects`/`session_tags` in `hub.sqlite` have not yet been synced
+    /// into `session-metadata.sqlite`.
+    metadata_dirty: AtomicBool,
     auth_enabled: bool,
     mirror: Option<RemoteStore>,
     /// Exclusive cross-process writer lock (`<hub_dir>/serve.lock`) + `IngestLease`, acquired
@@ -1213,10 +1223,11 @@ impl HubInner {
                         continue;
                     }
                     if let Ok(resp) = serde_json::from_str::<HubPushResponse>(&json) {
-                        // Guarantee projections & volume durability are caught up before returning
-                        // cached success!
+                        // Guarantee projections, metadata projection, & volume durability are all
+                        // caught up before returning cached success!
                         let recover_res = self
                             .catch_up_projections_locked()
+                            .and_then(|_| self.sync_session_metadata_projection_if_dirty())
                             .and_then(|_| self.persist_volume_state());
                         match recover_res {
                             Ok(()) => {
@@ -1870,19 +1881,24 @@ impl HubInner {
             Ok(())
         })();
 
-        // 4. Drive Tantivy & Analytics projections, merge `session-metadata.sqlite`, and
-        //    checkpoint + commit Modal/volume state ALL BEFORE replying 200 OK!
+        // 4. Mark volume & metadata dirty before driving projections and synchronous volume commit.
+        //    `durable_record_seq` and `volume_dirty` only advance/clear AFTER `persist_volume_state()`
+        //    succeeds, so failed volume commits are NEVER reconciled as durable or exposed to replicas!
+        let has_meta_writes = prepared.iter().any(|item| {
+            item.metadata
+                .as_ref()
+                .is_some_and(|m| !m.session_meta.is_empty())
+        });
+        if db_commit_res.is_ok() {
+            self.volume_dirty.store(true, Ordering::Release);
+            if has_meta_writes {
+                self.metadata_dirty.store(true, Ordering::Release);
+            }
+        }
         let proj_res: Result<bool, ApiError> = (|| {
             db_commit_res?;
             let published = self.catch_up_projections_locked()?;
-            for item in &prepared {
-                if let Some(meta) = &item.metadata
-                    && !meta.session_meta.is_empty()
-                {
-                    merge_session_meta(&self.hub_paths, &meta.session_meta)
-                        .map_err(ApiError::internal)?;
-                }
-            }
+            self.sync_session_metadata_projection_if_dirty()?;
             self.persist_volume_state()?;
             Ok(published)
         })();
@@ -2003,6 +2019,9 @@ impl Hub {
             db: Mutex::new(conn),
             write_lock: Mutex::new(()),
             worker_handle: Mutex::new(None),
+            durable_record_seq: AtomicI64::new(0),
+            volume_dirty: AtomicBool::new(false),
+            metadata_dirty: AtomicBool::new(false),
             auth_enabled,
             mirror: None,
             _serve_lock: None,
@@ -2057,19 +2076,25 @@ impl Hub {
             db: Mutex::new(conn),
             write_lock: Mutex::new(()),
             worker_handle: Mutex::new(None),
+            durable_record_seq: AtomicI64::new(0),
+            volume_dirty: AtomicBool::new(false),
+            metadata_dirty: AtomicBool::new(true),
             auth_enabled,
             mirror,
             _serve_lock: Some(serve_lock),
             _ingest_lease: Some(ingest_lease),
         });
 
-        // Recover any committed SQLite journal entries that crashed before Tantivy/Analytics
-        // finished publishing — strictly under the acquired exclusive `serve.lock`!
+        // Recover any committed SQLite journal entries that crashed before Tantivy/Analytics/
+        // session-metadata finished publishing — strictly under the acquired exclusive locks!
         {
             let _guard = inner.write_lock.lock().expect("hub write lock");
             inner
                 .catch_up_projections_locked()
                 .map_err(|e| anyhow!("hub startup projection recovery failed: {}", e.message))?;
+            inner
+                .sync_session_metadata_projection_if_dirty()
+                .map_err(|e| anyhow!("hub startup metadata projection failed: {}", e.message))?;
             inner
                 .persist_volume_state()
                 .map_err(|e| anyhow!("hub startup volume persistence failed: {}", e.message))?;
@@ -2122,6 +2147,7 @@ impl Hub {
         };
         if created.is_some() {
             let _guard = self.inner.write_lock.lock().expect("hub write lock");
+            self.inner.volume_dirty.store(true, Ordering::Release);
             self.inner
                 .persist_volume_state()
                 .map_err(|e| anyhow!("bootstrap token persistence failed: {}", e.message))?;
@@ -2133,6 +2159,7 @@ impl Hub {
     /// `session-metadata.sqlite`) with verified `(busy == 0, log == 0)` and trigger the
     /// synchronous volume commit hook if configured.
     pub fn checkpoint_sqlite_for_volume(&self) -> Result<()> {
+        let _guard = self.inner.write_lock.lock().expect("hub write lock");
         self.inner
             .persist_volume_state()
             .map_err(|e| anyhow!("{}", e.message))
@@ -2148,8 +2175,9 @@ impl Hub {
             .lock()
             .expect("worker handle")
             .take()
+            && handle.join().is_err()
         {
-            let _ = handle.join();
+            bail!("hub commit worker thread panicked during shutdown");
         }
         let _guard = self.inner.write_lock.lock().expect("hub write lock");
         self.inner
@@ -2164,14 +2192,24 @@ impl Hub {
         group: Option<&str>,
         machine_id: Option<&str>,
     ) -> Result<CreatedToken> {
+        self.create_token_api(name, role, group, machine_id)
+            .map_err(|e| anyhow!("{}", e.message))
+    }
+
+    fn create_token_api(
+        &self,
+        name: &str,
+        role: TokenRole,
+        group: Option<&str>,
+        machine_id: Option<&str>,
+    ) -> Result<CreatedToken, ApiError> {
         let _guard = self.inner.write_lock.lock().expect("hub write lock");
         let created = {
             let conn = self.inner.db.lock().expect("hub db");
-            create_token(&conn, name, role, group, machine_id)?
+            create_token(&conn, name, role, group, machine_id).map_err(ApiError::bad_request)?
         };
-        self.inner
-            .persist_volume_state()
-            .map_err(|e| anyhow!("token create volume persistence failed: {}", e.message))?;
+        self.inner.volume_dirty.store(true, Ordering::Release);
+        self.inner.persist_volume_state()?;
         Ok(created)
     }
 
@@ -2181,15 +2219,19 @@ impl Hub {
     }
 
     pub fn revoke_token(&self, selector: &str) -> Result<usize> {
+        self.revoke_token_api(selector)
+            .map_err(|e| anyhow!("{}", e.message))
+    }
+
+    fn revoke_token_api(&self, selector: &str) -> Result<usize, ApiError> {
         let _guard = self.inner.write_lock.lock().expect("hub write lock");
         let count = {
             let conn = self.inner.db.lock().expect("hub db");
-            revoke_token(&conn, selector)?
+            revoke_token(&conn, selector).map_err(ApiError::bad_request)?
         };
-        if count > 0 {
-            self.inner
-                .persist_volume_state()
-                .map_err(|e| anyhow!("token revoke volume persistence failed: {}", e.message))?;
+        if count > 0 || self.inner.volume_dirty.load(Ordering::Acquire) {
+            self.inner.volume_dirty.store(true, Ordering::Release);
+            self.inner.persist_volume_state()?;
         }
         Ok(count)
     }
@@ -2337,6 +2379,7 @@ impl Hub {
             )
             .map_err(|e| ApiError::internal(e.into()))?;
         }
+        self.inner.volume_dirty.store(true, Ordering::Release);
         self.inner.persist_volume_state()?;
         Ok(())
     }
@@ -2347,46 +2390,51 @@ impl Hub {
         op_id: Option<&str>,
     ) -> Result<PushStateResponse, ApiError> {
         crate::machine_identity::validate_machine_id(machine_id).map_err(ApiError::bad_request)?;
-        // First drain any projection backlog under `write_lock` if needed, then read machine state,
-        // applied receipt, AND projection progress from ONE single consistent lock snapshot so a
-        // concurrent commit can never pair a new receipt with stale `projections_caught_up = true`!
+        // First drain any projection backlog, pending metadata projection, OR unpersisted volume
+        // writes under `write_lock`! If volume persistence is still failing (e.g. Modal lease lost),
+        // fail closed instead of returning an unpersisted `op_applied` receipt!
         let analytics_db = analytics_path(&self.inner.hub_paths.state);
-        let needs_drain = {
-            let conn = self.inner.db.lock().expect("hub db");
-            let max_s: i64 = conn
-                .query_row("SELECT COALESCE(MAX(seq), 0) FROM record_log", [], |r| {
-                    r.get(0)
-                })
-                .unwrap_or(0);
-            let t_s: i64 = conn
-                .query_row(
-                    "SELECT value FROM hub_meta WHERE key = 'tantivy_applied_seq'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            let ep: String = conn
-                .query_row(
-                    "SELECT value FROM hub_meta WHERE key = 'server_epoch'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let a_s =
-                AnalyticsStore::meta_i64(&analytics_db, &format!("hub_analytics_applied_seq:{ep}"))
+        let needs_drain = self.inner.volume_dirty.load(Ordering::Acquire)
+            || self.inner.metadata_dirty.load(Ordering::Acquire)
+            || {
+                let conn = self.inner.db.lock().expect("hub db");
+                let max_s: i64 = conn
+                    .query_row("SELECT COALESCE(MAX(seq), 0) FROM record_log", [], |r| {
+                        r.get(0)
+                    })
                     .unwrap_or(0);
-            t_s < max_s || a_s < max_s
-        };
+                let t_s: i64 = conn
+                    .query_row(
+                        "SELECT value FROM hub_meta WHERE key = 'tantivy_applied_seq'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let ep: String = conn
+                    .query_row(
+                        "SELECT value FROM hub_meta WHERE key = 'server_epoch'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let a_s = AnalyticsStore::meta_i64(
+                    &analytics_db,
+                    &format!("hub_analytics_applied_seq:{ep}"),
+                )
+                .unwrap_or(0);
+                t_s < max_s || a_s < max_s
+            };
         if needs_drain && self.inner._serve_lock.is_some() {
             let _guard = self.inner.write_lock.lock().expect("hub write lock");
             self.inner.catch_up_projections_locked()?;
+            self.inner.sync_session_metadata_projection_if_dirty()?;
             self.inner.persist_volume_state()?;
         }
 
@@ -2520,10 +2568,10 @@ impl Hub {
             }));
         }
         let conn = self.inner.db.lock().expect("hub db");
-        let token = authenticate_token(&conn, header)
+        let (token, touched) = authenticate_token_with_touch(&conn, header)
             .map_err(ApiError::internal)?
             .ok_or_else(|| ApiError::unauthorized("invalid or revoked token"))?;
-        if volume_sync_enabled() && conn.changes() > 0 {
+        if volume_sync_enabled() && touched {
             checkpoint_sqlite_conn(&conn, "hub.sqlite")?;
         }
         Ok(Some(token))
@@ -3037,6 +3085,7 @@ impl Hub {
                 && let Ok(report) = serde_json::from_str::<PruneReport>(&json)
             {
                 self.inner.catch_up_projections_locked()?;
+                self.inner.sync_session_metadata_projection_if_dirty()?;
                 self.inner.persist_volume_state()?;
                 return Ok(report);
             }
@@ -3126,6 +3175,7 @@ impl Hub {
                 .map_err(|e| ApiError::internal(e.into()))?;
             }
             if !req.dry_run {
+                self.inner.volume_dirty.store(true, Ordering::Release);
                 self.inner.persist_volume_state()?;
             }
             return Ok(report);
@@ -3331,9 +3381,11 @@ impl Hub {
                 }
                 tx.commit().map_err(|e| ApiError::internal(e.into()))?;
             }
+            self.inner.volume_dirty.store(true, Ordering::Release);
             if !victims.is_empty() {
                 self.inner.catch_up_projections_locked()?;
             }
+            self.inner.sync_session_metadata_projection_if_dirty()?;
             self.inner.persist_volume_state()?;
         }
 
@@ -3342,6 +3394,9 @@ impl Hub {
 
     fn handle_records(&self, query: HubRecordLogQuery) -> Result<HubRecordLogResponse, ApiError> {
         let limit = query.limit.unwrap_or(64).clamp(1, 256);
+        // Never expose `record_log` sequences above `durable_record_seq` (which only advances AFTER
+        // `persist_volume_state()` confirms WAL checkpoint + Modal volume commit!).
+        let durable_max = self.inner.durable_record_seq.load(Ordering::Acquire);
         let (raw_rows, server_epoch) = {
             let conn = self.inner.db.lock().expect("hub db");
             let server_epoch: Option<String> = conn
@@ -3356,25 +3411,28 @@ impl Hub {
                 .prepare(
                     "SELECT seq, machine_id, source, session_id, cwd, incremental, deleted, previous_paths_json, records_zst
                      FROM record_log
-                     WHERE seq > ?1
+                     WHERE seq > ?1 AND seq <= ?2
                      ORDER BY seq ASC
-                     LIMIT ?2",
+                     LIMIT ?3",
                 )
                 .map_err(|e| ApiError::internal(e.into()))?;
             let rows = stmt
-                .query_map(params![query.since, (limit + 1) as i64], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, i64>(5)? != 0,
-                        row.get::<_, i64>(6)? != 0,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, Vec<u8>>(8)?,
-                    ))
-                })
+                .query_map(
+                    params![query.since, durable_max, (limit + 1) as i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, i64>(5)? != 0,
+                            row.get::<_, i64>(6)? != 0,
+                            row.get::<_, String>(7)?,
+                            row.get::<_, Vec<u8>>(8)?,
+                        ))
+                    },
+                )
                 .map_err(|e| ApiError::internal(e.into()))?;
             let mut out = Vec::new();
             for row in rows {
@@ -3693,7 +3751,7 @@ fn checkpoint_sqlite_conn(conn: &Connection, label: &str) -> Result<(), ApiError
     let mut last_busy = 0i64;
     let mut last_log = 0i64;
     let mut last_checkpointed = 0i64;
-    for attempt in 0..20 {
+    for attempt in 0..10 {
         let (busy, log, checkpointed): (i64, i64, i64) = conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -3707,8 +3765,8 @@ fn checkpoint_sqlite_conn(conn: &Connection, label: &str) -> Result<(), ApiError
         if busy == 0 && log == 0 {
             return Ok(());
         }
-        if attempt < 19 {
-            std::thread::sleep(std::time::Duration::from_millis(25));
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
     Err(ApiError::internal(anyhow!(
@@ -3717,6 +3775,65 @@ fn checkpoint_sqlite_conn(conn: &Connection, label: &str) -> Result<(), ApiError
 }
 
 impl HubInner {
+    /// Synchronize authoritative `session_projects` + `session_tags` from `hub.sqlite` into
+    /// `session-metadata.sqlite` whenever `metadata_dirty` is set (covering fresh pushes,
+    /// cached retries, and startup recovery).
+    fn sync_session_metadata_projection_if_dirty(&self) -> Result<(), ApiError> {
+        if !self.metadata_dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let bundle = {
+            let conn = self.db.lock().expect("hub db");
+            let mut p_stmt = conn
+                .prepare(
+                    "SELECT machine_id, source, session_id, project, updated_at, deleted
+                     FROM session_projects",
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            let projects = p_stmt
+                .query_map([], |row| {
+                    Ok(SyncedProjectOverride {
+                        machine_id: row.get(0)?,
+                        source: row.get(1)?,
+                        session_id: row.get(2)?,
+                        project: row.get(3)?,
+                        updated_at: row.get(4)?,
+                        deleted: row.get::<_, i64>(5)? != 0,
+                    })
+                })
+                .map_err(|e| ApiError::internal(e.into()))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| ApiError::internal(e.into()))?;
+
+            let mut t_stmt = conn
+                .prepare(
+                    "SELECT machine_id, source, session_id, tag, created_at, deleted
+                     FROM session_tags",
+                )
+                .map_err(|e| ApiError::internal(e.into()))?;
+            let tags = t_stmt
+                .query_map([], |row| {
+                    Ok(SyncedSessionTag {
+                        machine_id: row.get(0)?,
+                        source: row.get(1)?,
+                        session_id: row.get(2)?,
+                        tag: row.get(3)?,
+                        created_at: row.get(4)?,
+                        deleted: row.get::<_, i64>(5)? != 0,
+                    })
+                })
+                .map_err(|e| ApiError::internal(e.into()))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| ApiError::internal(e.into()))?;
+            SessionMetaBundle { projects, tags }
+        };
+        if !bundle.is_empty() {
+            merge_session_meta(&self.hub_paths, &bundle).map_err(ApiError::internal)?;
+        }
+        self.metadata_dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
     fn load_machine_sessions_for_mirror(&self, machine_id: &str) -> Result<Vec<ArchivedSession>> {
         let conn = self.db.lock().expect("hub db");
         let mut stmt = conn.prepare(
@@ -3728,27 +3845,55 @@ impl HubInner {
         )?;
         let rows = stmt.query_map(params![machine_id], |row| {
             let files_json: String = row.get(10)?;
-            let files: Vec<ArchivedFile> = serde_json::from_str(&files_json).unwrap_or_default();
-            Ok(ArchivedSession {
-                source: row.get(0)?,
-                session_id: row.get(1)?,
-                title: row.get(2)?,
-                project: row.get(3)?,
-                repo_project: None,
-                git_root: None,
-                git_common_dir: None,
-                cwd: row.get(4)?,
-                conversation_kind: row.get(5)?,
-                parent_session_id: row.get(6)?,
-                started_at: row.get::<_, i64>(7)?.max(0) as u64,
-                last_at: row.get::<_, i64>(8)?.max(0) as u64,
-                message_count: row.get::<_, i64>(9)?.max(0) as u64,
-                files,
-            })
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?.max(0) as u64,
+                row.get::<_, i64>(8)?.max(0) as u64,
+                row.get::<_, i64>(9)?.max(0) as u64,
+                files_json,
+            ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let (
+                source,
+                session_id,
+                title,
+                project,
+                cwd,
+                conversation_kind,
+                parent_session_id,
+                started_at,
+                last_at,
+                message_count,
+                files_json,
+            ) = r?;
+            let files: Vec<ArchivedFile> =
+                serde_json::from_str(&files_json).with_context(|| {
+                    format!("corrupt files_json for mirror {machine_id}/{session_id}")
+                })?;
+            out.push(ArchivedSession {
+                source,
+                session_id,
+                title,
+                project,
+                repo_project: None,
+                git_root: None,
+                git_common_dir: None,
+                cwd,
+                conversation_kind,
+                parent_session_id,
+                started_at,
+                last_at,
+                message_count,
+                files,
+            });
         }
         Ok(out)
     }
@@ -3763,7 +3908,7 @@ impl HubInner {
             let conn = Connection::open(&an_db).map_err(|e| {
                 ApiError::internal(anyhow!("open analytics.sqlite for checkpoint: {e}"))
             })?;
-            conn.busy_timeout(std::time::Duration::from_secs(5))
+            conn.busy_timeout(std::time::Duration::from_secs(1))
                 .map_err(|e| ApiError::internal(e.into()))?;
             checkpoint_sqlite_conn(&conn, "analytics.sqlite")?;
         }
@@ -3772,7 +3917,7 @@ impl HubInner {
             let conn = Connection::open(&meta_db).map_err(|e| {
                 ApiError::internal(anyhow!("open session-metadata.sqlite for checkpoint: {e}"))
             })?;
-            conn.busy_timeout(std::time::Duration::from_secs(5))
+            conn.busy_timeout(std::time::Duration::from_secs(1))
                 .map_err(|e| ApiError::internal(e.into()))?;
             checkpoint_sqlite_conn(&conn, "session-metadata.sqlite")?;
         }
@@ -3783,8 +3928,9 @@ impl HubInner {
         let Some(url) = volume_commit_url() else {
             return Ok(());
         };
+        // Bounded to 8s so Modal's 14s SIGTERM wait finishes cleanly inside its 30s `@modal.exit()`.
         let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(15)))
+            .timeout_global(Some(std::time::Duration::from_secs(8)))
             .http_status_as_error(false)
             .build()
             .new_agent();
@@ -3811,11 +3957,19 @@ impl HubInner {
     }
 
     fn persist_volume_state(&self) -> Result<(), ApiError> {
-        if !volume_sync_enabled() && volume_commit_url().is_none() {
-            return Ok(());
+        if volume_sync_enabled() || volume_commit_url().is_some() {
+            self.checkpoint_all_sqlite()?;
+            self.notify_volume_commit_hook()?;
         }
-        self.checkpoint_all_sqlite()?;
-        self.notify_volume_commit_hook()?;
+        let max_seq: i64 = {
+            let conn = self.db.lock().expect("hub db");
+            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM record_log", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0)
+        };
+        self.durable_record_seq.store(max_seq, Ordering::Release);
+        self.volume_dirty.store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -4245,14 +4399,12 @@ async fn api_create_token(
         Some(raw) => TokenRole::parse(raw).map_err(ApiError::bad_request)?,
         None => TokenRole::Sandbox,
     };
-    let created = hub
-        .create_token(
-            &req.name,
-            role,
-            req.group.as_deref(),
-            req.machine_id.as_deref(),
-        )
-        .map_err(ApiError::bad_request)?;
+    let created = hub.create_token_api(
+        &req.name,
+        role,
+        req.group.as_deref(),
+        req.machine_id.as_deref(),
+    )?;
     Ok(Json(created))
 }
 
@@ -4269,7 +4421,7 @@ async fn api_revoke_token(
             "revoking tokens requires an admin token",
         ));
     }
-    let revoked = hub.revoke_token(&selector).map_err(ApiError::bad_request)?;
+    let revoked = hub.revoke_token_api(&selector)?;
     Ok(Json(serde_json::json!({ "revoked": revoked })))
 }
 

@@ -178,9 +178,11 @@ fn compaction_lock_path(paths: &Paths) -> PathBuf {
 }
 
 fn lease_path(paths: &Paths, kind: &str) -> PathBuf {
-    let parent = paths.root.parent().unwrap_or_else(|| Path::new("."));
-    let root_name = paths
-        .root
+    // Canonicalize `paths.root` when it exists so relative paths and symlink aliases targeting
+    // the same data directory always derive the exact same sibling lock file.
+    let root = std::fs::canonicalize(&paths.root).unwrap_or_else(|_| paths.root.clone());
+    let parent = root.parent().unwrap_or_else(|| Path::new("."));
+    let root_name = root
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())

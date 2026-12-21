@@ -92,8 +92,11 @@ fn save_replica_state(paths: &Paths, state: &ReplicaState) -> Result<()> {
         .map_err(|e| e.error)
         .with_context(|| format!("persist {}", target.display()))?;
     #[cfg(unix)]
-    if let Ok(dir) = fs::File::open(&sync_dir) {
-        let _ = dir.sync_all();
+    {
+        fs::File::open(&sync_dir)
+            .with_context(|| format!("open {} for sync", sync_dir.display()))?
+            .sync_all()
+            .with_context(|| format!("sync {}", sync_dir.display()))?;
     }
     Ok(())
 }
@@ -410,6 +413,7 @@ pub fn pull_replica_with_identity(
     // re-fetch under the lease so a stale pre-lease waiter NEVER purges a newer committed epoch!
     let state_changed_while_waiting =
         target.server_epoch.as_deref() != peek_epoch || target.last_seq != peek_seq;
+    let epoch_changed_while_waiting = target.server_epoch.as_deref() != peek_epoch;
     if state_changed_while_waiting {
         first_page = client.records(target.last_seq, REPLICA_PAGE_LIMIT, Some(&identity.uuid))?;
     }
@@ -420,7 +424,7 @@ pub fn pull_replica_with_identity(
         target.server_epoch.is_some() && target.server_epoch.as_deref() != Some(ep)
     });
     let mut state_dirty = false;
-    let mut epoch_changed_during_pull = false;
+    let mut epoch_changed_during_pull = epoch_changed_while_waiting;
     let needs_reset = epoch_reset || target.pending_reset;
 
     let local_wiped = !needs_reset

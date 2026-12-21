@@ -35,14 +35,15 @@ MEMEX_SYNC_GROUP=sandboxes MEMEX_SYNC_EPHEMERAL=1 memex sync push
 Runs the exact same Rust `memex sync serve` binary inside a single-writer scale-to-zero Modal container (`max_containers=1`, `@modal.concurrent(max_inputs=100)`, `scaledown_window=300`) backed by **Modal Volumes v2** and an atomic **`modal.Dict` distributed writer lease**.
 
 How Modal state persistence works:
-- **Single-writer fencing:** Deploy with `--strategy recreate` so old containers stop before new ones start, backed by an epoch-fenced `modal.Dict` writer lease (`skip_if_exists=True`) verified before every volume commit.
-- **Synchronous durable commit before HTTP 200:** Sets `MEMEX_SYNC_VOLUME_SYNC=1` and a container-local loopback commit hook (`MEMEX_HUB_VOLUME_COMMIT_URL`). Every durable write (push, prune, vector registration, token create/revoke, startup recovery) truncates ALL SQLite WALs (`hub.sqlite`, `analytics.sqlite`, `session-metadata.sqlite`) with verified `(busy == 0, log == 0)` and synchronously completes `HUB_VOLUME.commit()` under the active writer lease **before** returning `200 OK`.
-- **Clean shutdown:** On `@modal.exit()`, Python sends `SIGTERM`, Rust drains and joins the commit worker and runs a verified final checkpoint, and Python commits the volume only on clean exit (`returncode == 0`) with an active lease before releasing the lease.
+- **Single-writer fencing:** Deploy with `--strategy recreate` so old containers stop before new ones start, backed by immutable append-only epoch slots in `modal.Dict` (`slot:<e>` created atomically with `skip_if_exists=True`, isolated per-epoch heartbeats `hb:<e>` and releases `released:<e>`). Note that Modal Volumes v2 does not enforce storage-layer fencing tokens natively; always deploy with `--strategy recreate` and optionally configure `--mirror s3://...` for an independent off-Modal backup.
+- **Synchronous durable commit before HTTP 200:** Sets `MEMEX_SYNC_VOLUME_SYNC=1` and a container-local loopback commit hook (`MEMEX_HUB_VOLUME_COMMIT_URL`). Every durable write (push, prune, vector registration, token create/revoke, startup recovery) truncates ALL SQLite WALs (`hub.sqlite`, `analytics.sqlite`, `session-metadata.sqlite`) with verified `(busy == 0, log == 0)` and synchronously completes `HUB_VOLUME.commit()` under the active writer lease **before** advancing replica visibility (`durable_record_seq`), exposing receipts, or returning `200 OK`.
+- **Clean shutdown:** On `@modal.exit()`, Python sends `SIGTERM`, Rust drains and joins the commit worker and runs a verified final checkpoint, and Python commits the volume only on clean exit (`returncode == 0`) with an active lease before marking its epoch released.
 
 ```bash
-# 1. Create a Modal secret with your required bootstrap admin token (and optional MEMEX_SYNC_MIRROR):
+# 1. Generate and save a bootstrap admin token, then create the Modal secret:
+export MEMEX_HUB_BOOTSTRAP_TOKEN="mmx_$(openssl rand -hex 24)"
 modal secret create memex-hub \
-  MEMEX_HUB_BOOTSTRAP_TOKEN="mmx_$(openssl rand -hex 24)"
+  MEMEX_HUB_BOOTSTRAP_TOKEN="$MEMEX_HUB_BOOTSTRAP_TOKEN"
 
 # 2. Deploy the standalone Rust hub to Modal (ALWAYS use `--strategy recreate`):
 MEMEX_LINUX_BIN=./target/x86_64-unknown-linux-gnu/release/memex \

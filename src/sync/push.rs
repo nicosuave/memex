@@ -158,6 +158,10 @@ pub(super) struct PendingOpState {
     pub(super) corpus_digest: String,
     #[serde(default)]
     pub(super) new_fingerprints: Vec<(String, String, Vec<String>)>,
+    #[serde(default)]
+    pub(super) new_session_files: Vec<(String, Vec<String>)>,
+    #[serde(default)]
+    pub(super) new_session_counts: Vec<(String, u64)>,
 }
 
 fn deserialize_pending_op<'de, D>(
@@ -179,6 +183,8 @@ where
             op_id,
             corpus_digest,
             new_fingerprints: Vec::new(),
+            new_session_files: Vec::new(),
+            new_session_counts: Vec::new(),
         },
     }))
 }
@@ -213,6 +219,11 @@ pub(super) struct TargetPushState {
     /// while the child file still exists on disk) from shrinking a complete remote archive.
     #[serde(default)]
     pub(super) session_files: HashMap<String, Vec<String>>,
+    /// Previously acknowledged message counts per logical session (`"source:session_id"` -> count),
+    /// ensuring newly imported or modified sessions inside a shared active SQLite DB never reuse a
+    /// stale cached physical DB snapshot (clock-independent).
+    #[serde(default)]
+    pub(super) session_msg_counts: HashMap<String, u64>,
     /// Digest of the last corpus + metadata pushed to this target; when unchanged, idle ticks do
     /// 0 network writes and 0 writes to `push-state.json`.
     #[serde(default)]
@@ -279,6 +290,7 @@ pub(super) fn reconcile_remote_push_state(
         target.hub_session_fingerprints.clear();
         target.hub_session_pushed_ids.clear();
         target.session_files.clear();
+        target.session_msg_counts.clear();
         target.machine_incarnation = None;
         target.machine_revision = 0;
         target.server_epoch = Some(ep.clone());
@@ -287,9 +299,9 @@ pub(super) fn reconcile_remote_push_state(
     }
 
     // 2. Reconcile any ambiguous `pending_op` (lost acknowledgement) BEFORE idle short-circuit!
-    //    Adopt pending fingerprints ONLY if the applied receipt's incarnation & revision EXACTLY
-    //    match the current live remote head and server projections are caught up. If another
-    //    writer advanced the machine or it was pruned, invalidate local baseline completely!
+    //    Adopt pending fingerprints & session membership ONLY if the applied receipt's incarnation
+    //    & revision EXACTLY match the current live remote head and server projections are caught
+    //    up. If another writer advanced the machine or it was pruned, invalidate local baseline!
     if let Some(pending) = target.pending_op.clone() {
         if let Some(ref applied) = remote.op_applied {
             let exact_head_match = remote.exists
@@ -303,12 +315,22 @@ pub(super) fn reconcile_remote_push_state(
                     target.hub_session_fingerprints.insert(k.clone(), fp);
                     target.hub_session_pushed_ids.insert(k, ids);
                 }
+                for (k, file_paths) in pending.new_session_files {
+                    if !file_paths.is_empty() {
+                        target.session_files.insert(k, file_paths);
+                    }
+                }
+                for (k, cnt) in pending.new_session_counts {
+                    target.session_msg_counts.insert(k, cnt);
+                }
                 target.machine_incarnation = remote.incarnation.clone();
                 target.machine_revision = remote.revision;
             } else {
                 target.last_hub_corpus_digest = None;
                 target.hub_session_fingerprints.clear();
                 target.hub_session_pushed_ids.clear();
+                target.session_files.clear();
+                target.session_msg_counts.clear();
                 had_baseline_reset = true;
             }
             target.pending_op = None;
@@ -329,6 +351,7 @@ pub(super) fn reconcile_remote_push_state(
         let want_rev = if remote.deleted { remote.revision } else { 0 };
         if target.last_hub_corpus_digest.is_some()
             || !target.hub_session_fingerprints.is_empty()
+            || !target.session_files.is_empty()
             || target.machine_incarnation != want_inc
             || target.machine_revision != want_rev
         {
@@ -336,6 +359,8 @@ pub(super) fn reconcile_remote_push_state(
             target.pending_op = None;
             target.hub_session_fingerprints.clear();
             target.hub_session_pushed_ids.clear();
+            target.session_files.clear();
+            target.session_msg_counts.clear();
             target.machine_incarnation = want_inc;
             target.machine_revision = want_rev;
             state_dirty = true;
@@ -351,6 +376,8 @@ pub(super) fn reconcile_remote_push_state(
             target.pending_op = None;
             target.hub_session_fingerprints.clear();
             target.hub_session_pushed_ids.clear();
+            target.session_files.clear();
+            target.session_msg_counts.clear();
             had_baseline_reset = true;
             state_dirty = true;
         }
@@ -376,12 +403,20 @@ pub(super) fn next_or_reuse_op_id(
     target_state: &mut TargetPushState,
     corpus_digest: &str,
     new_fingerprints: &[(String, String, Vec<String>)],
+    new_session_files: &[(String, Vec<String>)],
+    new_session_counts: &[(String, u64)],
 ) -> String {
     if let Some(ref mut pending) = target_state.pending_op
         && pending.corpus_digest == corpus_digest
     {
         if pending.new_fingerprints.is_empty() && !new_fingerprints.is_empty() {
             pending.new_fingerprints = new_fingerprints.to_vec();
+        }
+        if pending.new_session_files.is_empty() && !new_session_files.is_empty() {
+            pending.new_session_files = new_session_files.to_vec();
+        }
+        if pending.new_session_counts.is_empty() && !new_session_counts.is_empty() {
+            pending.new_session_counts = new_session_counts.to_vec();
         }
         return pending.op_id.clone();
     }
@@ -390,6 +425,8 @@ pub(super) fn next_or_reuse_op_id(
         op_id: op_id.clone(),
         corpus_digest: corpus_digest.to_string(),
         new_fingerprints: new_fingerprints.to_vec(),
+        new_session_files: new_session_files.to_vec(),
+        new_session_counts: new_session_counts.to_vec(),
     });
     op_id
 }
@@ -1042,19 +1079,6 @@ pub fn push_to_hub(
             } else {
                 (None, Some(0))
             };
-        let op_id = next_or_reuse_op_id(
-            target_state,
-            &corpus_digest,
-            if options.raw_only {
-                &[]
-            } else {
-                &extracted.new_fingerprints
-            },
-        );
-        // Persist `pending_op` before sending so an interrupted retry reuses the exact op_id
-        // and ambiguous completion can be reconciled accurately via `GET /v1/push/state`!
-        save_push_state(paths, &state)?;
-
         let sessions_for_state: Vec<(String, Vec<String>)> = sessions
             .iter()
             .map(|s| {
@@ -1065,6 +1089,25 @@ pub fn push_to_hub(
                 (format!("{}:{}", s.source, s.session_id), paths)
             })
             .collect();
+        let session_counts_for_state: Vec<(String, u64)> = sessions
+            .iter()
+            .map(|s| (format!("{}:{}", s.source, s.session_id), s.message_count))
+            .collect();
+        let op_id = next_or_reuse_op_id(
+            target_state,
+            &corpus_digest,
+            if options.raw_only {
+                &[]
+            } else {
+                &extracted.new_fingerprints
+            },
+            &sessions_for_state,
+            &session_counts_for_state,
+        );
+        // Persist `pending_op` (including session membership & counts) BEFORE sending so an
+        // interrupted retry or lost-ack reconciliation restores complete archive protection!
+        save_push_state(paths, &state)?;
+
         let resp = client.push(&HubPushRequest {
             op_id: Some(op_id),
             machine_id: identity.uuid,
@@ -1086,6 +1129,9 @@ pub fn push_to_hub(
             if !file_paths.is_empty() {
                 target_state.session_files.insert(k, file_paths);
             }
+        }
+        for (k, cnt) in session_counts_for_state {
+            target_state.session_msg_counts.insert(k, cnt);
         }
         if !options.raw_only {
             for (k, fp, ids) in extracted.new_fingerprints {
@@ -1349,15 +1395,22 @@ pub(super) fn collect_local_corpus(
 
         let origin_str = disk_path.to_string_lossy().into_owned();
         let cached_append = target_state.append_files.get(&origin_str).cloned();
+        let skey_for_pin = format!("{}:{}", session_key.0, session_key.1);
         // Never pin a legacy 4-tuple SQLite entry whose exact backup `raw_size` is unverified!
-        // Also for shared active SQLite stores (e.g. OpenClaw/OpenCode), NEVER pair a newly
-        // created or updated session (`row.last_at > cached.mtime_ms`) with an older cached
-        // physical DB snapshot that predates that session's records!
+        // For shared active SQLite stores (e.g. OpenClaw/OpenCode), ONLY reuse a cached physical
+        // snapshot if THIS logical session was ALREADY committed in a prior snapshot AND its
+        // message_count has not changed (clock-independent: protects newly imported historical
+        // sessions and edited older sessions too!).
         let cached_raw = target_state
             .raw_files
             .get(&origin_str)
             .filter(|c| !(is_sqlite && c.legacy_raw_size_unverified))
-            .filter(|c| !(is_sqlite && (row.last_at as i64) > c.mtime_ms))
+            .filter(|_| {
+                !is_sqlite
+                    || (target_state.session_files.contains_key(&skey_for_pin)
+                        && target_state.session_msg_counts.get(&skey_for_pin)
+                            == Some(&row.message_count))
+            })
             .cloned();
         let is_actively_streaming =
             settle_ms > 0 && mtime_ms > 0 && now_ms.saturating_sub(mtime_ms) < settle_ms;
@@ -1434,14 +1487,20 @@ pub(super) fn collect_local_corpus(
 
     // Guard against incomplete analytics inventories: if a logical session previously pushed
     // additional files (e.g. parent + subagent child files) and any omitted file STILL exists
-    // on disk (and is not excluded), defer this session instead of shrinking its remote archive!
+    // on disk — OR fails `fs::metadata` with a non-NotFound error (e.g. temporary unmount/EACCES) —
+    // fail closed and defer this session instead of shrinking its remote archive!
     for (session_key, cur_paths) in &seen_paths {
         let skey = format!("{}:{}", session_key.0, session_key.1);
         if let Some(prev_paths) = target_state.session_files.get(&skey) {
             let missing_live_file = prev_paths.iter().any(|prev| {
-                !cur_paths.contains(prev)
-                    && !excluder.is_excluded(Path::new(prev))
-                    && Path::new(prev).is_file()
+                if cur_paths.contains(prev) || excluder.is_excluded(Path::new(prev)) {
+                    return false;
+                }
+                match fs::metadata(prev) {
+                    Ok(m) => m.is_file(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                }
             });
             if missing_live_file {
                 incomplete_sessions.insert(session_key.clone());

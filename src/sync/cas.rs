@@ -499,18 +499,6 @@ pub fn push_to_cloud(
             } else {
                 (None, Some(0))
             };
-        let op_id = next_or_reuse_op_id(
-            target_state,
-            &corpus_digest,
-            if options.raw_only {
-                &[]
-            } else {
-                &extracted.new_fingerprints
-            },
-        );
-        // Persist `pending_op` before sending so an interrupted retry reuses the exact op_id.
-        save_push_state(paths, &state)?;
-
         let sessions_for_state: Vec<(String, Vec<String>)> = sessions
             .iter()
             .map(|s| {
@@ -521,6 +509,25 @@ pub fn push_to_cloud(
                 (format!("{}:{}", s.source, s.session_id), paths)
             })
             .collect();
+        let session_counts_for_state: Vec<(String, u64)> = sessions
+            .iter()
+            .map(|s| (format!("{}:{}", s.source, s.session_id), s.message_count))
+            .collect();
+        let op_id = next_or_reuse_op_id(
+            target_state,
+            &corpus_digest,
+            if options.raw_only {
+                &[]
+            } else {
+                &extracted.new_fingerprints
+            },
+            &sessions_for_state,
+            &session_counts_for_state,
+        );
+        // Persist `pending_op` (including session membership & counts) before sending so lost-ack
+        // reconciliation restores complete archive protection.
+        save_push_state(paths, &state)?;
+
         let resp = client.cloud_push(&CloudPushRequest {
             op_id: Some(op_id),
             memex_version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -547,6 +554,9 @@ pub fn push_to_cloud(
             if !file_paths.is_empty() {
                 target_state.session_files.insert(k, file_paths);
             }
+        }
+        for (k, cnt) in session_counts_for_state {
+            target_state.session_msg_counts.insert(k, cnt);
         }
         if !options.raw_only {
             for (k, fp, ids) in extracted.new_fingerprints {

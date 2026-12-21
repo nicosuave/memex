@@ -217,6 +217,15 @@ pub fn revoke_token(conn: &Connection, selector: &str) -> Result<usize> {
 
 /// Verify a raw bearer token in constant time; updates `last_used_ms` on success.
 pub fn authenticate_token(conn: &Connection, raw_token: &str) -> Result<Option<TokenRecord>> {
+    Ok(authenticate_token_with_touch(conn, raw_token)?.map(|(rec, _)| rec))
+}
+
+/// Verify a raw bearer token in constant time; returns `(TokenRecord, last_used_updated)` so
+/// callers know whether SQLite was actually mutated without relying on `conn.changes()`.
+pub fn authenticate_token_with_touch(
+    conn: &Connection,
+    raw_token: &str,
+) -> Result<Option<(TokenRecord, bool)>> {
     let trimmed = raw_token.trim();
     if !trimmed.starts_with(TOKEN_PREFIX) {
         return Ok(None);
@@ -285,21 +294,33 @@ pub fn authenticate_token(conn: &Connection, raw_token: &str) -> Result<Option<T
     let now = super::now_ms();
     // Throttle `last_used_ms` persistence to once per minute so read-only polling (`GET /v1/push/state`,
     // `GET /v1/records`, `GET /v1/search`) performs zero SQLite WAL writes on idle hubs.
-    if last_used_ms.is_none_or(|prev| now.saturating_sub(prev) >= 60_000) {
-        let _ = conn.execute(
-            "UPDATE tokens SET last_used_ms = ?1 WHERE id = ?2",
-            params![now, id],
-        );
+    let mut touched = false;
+    if last_used_ms.is_none_or(|prev| now.saturating_sub(prev) >= 60_000)
+        && conn
+            .execute(
+                "UPDATE tokens SET last_used_ms = ?1 WHERE id = ?2",
+                params![now, id],
+            )
+            .is_ok_and(|n| n > 0)
+    {
+        touched = true;
     }
 
-    Ok(Some(TokenRecord {
-        id,
-        name,
-        role: TokenRole::parse(&role_raw)?,
-        group,
-        machine_id,
-        created_ms,
-        revoked_ms: None,
-        last_used_ms: Some(last_used_ms.unwrap_or(now)),
-    }))
+    Ok(Some((
+        TokenRecord {
+            id,
+            name,
+            role: TokenRole::parse(&role_raw)?,
+            group,
+            machine_id,
+            created_ms,
+            revoked_ms: None,
+            last_used_ms: Some(if touched {
+                now
+            } else {
+                last_used_ms.unwrap_or(now)
+            }),
+        },
+        touched,
+    )))
 }

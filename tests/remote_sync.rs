@@ -3457,10 +3457,13 @@ class MemoryR2 {{
       async text() {{ return new TextDecoder().decode(v.bytes); }},
     }};
   }}
-  async put(key, value) {{
-    if (this.putHook) await this.putHook(key, value);
+  async put(key, value, options) {{
+    if (this.putHook) await this.putHook(key, value, options);
+    if (options?.onlyIf?.etagDoesNotMatch === "*" && this.map.has(key)) return null;
     const bytes = value instanceof Uint8Array ? value : typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
-    this.map.set(key, {{ bytes, etag: '"e"', uploaded: new Date(Date.now() - 3600_000) }});
+    const uploaded = new Date(Date.now() - 3600_000);
+    this.map.set(key, {{ bytes, etag: '"e"', uploaded }});
+    return {{ key, size: bytes.byteLength, httpEtag: '"e"', uploaded }};
   }}
   async delete(keys) {{
     if (this.deleteHook) await this.deleteHook(keys);
@@ -3546,7 +3549,9 @@ assert.equal(sweepBStatus, 409, "overlapping sweep B MUST be rejected with 409")
 const sha3 = "3".repeat(64);
 const seg1Id = "00000000000000000000000000000001";
 assert.equal((await call("PUT", `/v1/blobs/${{sha3}}`, new Uint8Array([7, 8, 9]))).status, 204);
-await r2.put(`tenants/default/index/segments/${{seg1Id}}/${{seg1Id}}.store`, new Uint8Array([1]));
+for (const ext of ["store", "term", "idx", "fast", "fieldnorm"]) {{
+  await r2.put(`tenants/default/index/segments/${{seg1Id}}/${{seg1Id}}.${{ext}}`, new Uint8Array([1]));
+}}
 await r2.put(`tenants/default/index/hotcache/${{seg1Id}}.zst`, new Uint8Array([2]));
 const initBody = {{
   op_id: "op_init_s1",
@@ -3556,7 +3561,23 @@ const initBody = {{
   schema_fingerprint: "sf_v1",
   sessions: [{{ source: "claude", session_id: "s1", files: [{{ origin_path: "/a", sha256: sha3, raw_size: 3 }}] }}],
   session_records: [{{ source: "claude", session_id: "s1", fingerprint: "fp1", records: [{{ text: "hello" }}] }}],
-  segment: {{ segment_id: seg1Id, segment_meta: {{ segment_id: seg1Id, max_doc: 1 }}, max_doc: 1, total_bytes: 1, added_gen: 0, added_ms: 0, files: {{ [`${{seg1Id}}.store`]: 1 }}, hotcache_key: `index/hotcache/${{seg1Id}}.zst`, hotcache_bytes: 1 }},
+  segment: {{
+    segment_id: seg1Id,
+    segment_meta: {{ segment_id: seg1Id, max_doc: 1 }},
+    max_doc: 1,
+    total_bytes: 5,
+    added_gen: 0,
+    added_ms: 0,
+    files: {{
+      [`${{seg1Id}}.store`]: 1,
+      [`${{seg1Id}}.term`]: 1,
+      [`${{seg1Id}}.idx`]: 1,
+      [`${{seg1Id}}.fast`]: 1,
+      [`${{seg1Id}}.fieldnorm`]: 1,
+    }},
+    hotcache_key: `index/hotcache/${{seg1Id}}.zst`,
+    hotcache_bytes: 1,
+  }},
 }};
 const p1 = await call("POST", "/v1/cloud/push", initBody);
 assert.equal(p1.status, 200);
@@ -3670,10 +3691,13 @@ class MemoryR2 {{
       async arrayBuffer() {{ return v.bytes.buffer.slice(v.bytes.byteOffset, v.bytes.byteOffset + v.bytes.byteLength); }},
     }};
   }}
-  async put(key, value) {{
-    if (this.putHook) await this.putHook(key, value);
+  async put(key, value, options) {{
+    if (this.putHook) await this.putHook(key, value, options);
+    if (options?.onlyIf?.etagDoesNotMatch === "*" && this.map.has(key)) return null;
     const bytes = value instanceof Uint8Array ? value : typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
-    this.map.set(key, {{ bytes, etag: '"e"', uploaded: new Date(Date.now() - 3600_000) }});
+    const uploaded = new Date(Date.now() - 3600_000);
+    this.map.set(key, {{ bytes, etag: '"e"', uploaded }});
+    return {{ key, size: bytes.byteLength, httpEtag: '"e"', uploaded }};
   }}
   async delete(keys) {{
     if (this.deleteHook) await this.deleteHook(keys);
@@ -3839,23 +3863,61 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
   const segUnkId = "00000000000000000000000000000055";
   const segMixedId = "00000000000000000000000000000066";
   const segFullTombOutId = "00000000000000000000000000000077";
+  const segRaceId = "00000000000000000000000000000099";
+  const segTwoDocId = "000000000000000000000000000000aa";
+  const segOneDocDropId = "000000000000000000000000000000bb";
+  const segHiddenScopeId = "000000000000000000000000000000cc";
+  const coreExts = ["store", "term", "idx", "fast", "fieldnorm"];
+  const putSegFiles = async (id, storeBytes = new Uint8Array([1])) => {{
+    for (const ext of coreExts) {{
+      const payload = ext === "store" ? storeBytes : new Uint8Array([1]);
+      await r2.put(`tenants/default/index/segments/${{id}}/${{id}}.${{ext}}`, payload);
+    }}
+    await r2.put(`tenants/default/index/hotcache/${{id}}.zst`, new Uint8Array([2]));
+  }};
   const mkSeg = (id, maxDoc = 1, storeSize = 1, extra = {{}}) => ({{
     segment_id: id,
     segment_meta: {{ segment_id: id, max_doc: maxDoc }},
     max_doc: maxDoc,
-    total_bytes: storeSize,
+    total_bytes: storeSize + 4,
     added_gen: 0,
     added_ms: 0,
-    files: {{ [`${{id}}.store`]: storeSize }},
+    files: {{
+      [`${{id}}.store`]: storeSize,
+      [`${{id}}.term`]: 1,
+      [`${{id}}.idx`]: 1,
+      [`${{id}}.fast`]: 1,
+      [`${{id}}.fieldnorm`]: 1,
+    }},
     hotcache_key: `index/hotcache/${{id}}.zst`,
     hotcache_bytes: 1,
     ...extra,
   }});
   assert.equal((await call("PUT", `/v1/r2/index/segments/${{segLiveId}}/${{segLiveId}}.store`, new Uint8Array([1]))).status, 204);
+  for (const ext of ["term", "idx", "fast", "fieldnorm"]) {{
+    assert.equal((await call("PUT", `/v1/r2/index/segments/${{segLiveId}}/${{segLiveId}}.${{ext}}`, new Uint8Array([1]))).status, 204);
+  }}
   // Byte-identical retry of immutable segment file returns 204; same-length different bytes MUST return 409!
   assert.equal((await call("PUT", `/v1/r2/index/segments/${{segLiveId}}/${{segLiveId}}.store`, new Uint8Array([1]))).status, 204);
   assert.equal((await call("PUT", `/v1/r2/index/segments/${{segLiveId}}/${{segLiveId}}.store`, new Uint8Array([9]))).status, 409, "overwriting live .store with different same-length bytes MUST return 409");
   assert.equal((await call("PUT", `/v1/r2/index/hotcache/${{segLiveId}}.zst`, new Uint8Array([2]))).status, 204);
+  // Concurrent initial PUT race on absent immutable key: atomic `etagDoesNotMatch: "*"` allows
+  // exactly ONE winner (204) and rejects the conflicting concurrent writer (409), preserving winner bytes!
+  let raceFirst = true;
+  r2.putHook = async (k) => {{
+    if (k.endsWith(`${{segRaceId}}.store`) && raceFirst) {{
+      raceFirst = false;
+      await new Promise((res) => setTimeout(res, 15));
+    }}
+  }};
+  const [raceA, raceB] = await Promise.all([
+    call("PUT", `/v1/r2/index/segments/${{segRaceId}}/${{segRaceId}}.store`, new Uint8Array([5])),
+    call("PUT", `/v1/r2/index/segments/${{segRaceId}}/${{segRaceId}}.store`, new Uint8Array([2])),
+  ]);
+  r2.putHook = null;
+  assert.deepEqual([raceA.status, raceB.status].sort(), [204, 409], "concurrent initial PUTs with different bytes must yield [204, 409]");
+  const raceStored = await r2.get(`tenants/default/index/segments/${{segRaceId}}/${{segRaceId}}.store`);
+  assert.deepEqual(Array.from(new Uint8Array(await raceStored.arrayBuffer())), [2], "first-to-commit bytes must remain intact");
   const pInit = await call("POST", "/v1/cloud/push", {{
     op_id: "op_init_reuse",
     machine_id: "m_reuse",
@@ -3989,8 +4051,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
   assert.equal(missResp.status, 409);
   assert.notEqual((await missResp.json()).retryable, true, "missing R2 object must not request retryable rebuild");
   // (f) wrong file length in R2 -> 409
-  await r2.put(`tenants/default/index/segments/${{segBadlenId}}/${{segBadlenId}}.store`, new Uint8Array([1, 2, 3]));
-  await r2.put(`tenants/default/index/hotcache/${{segBadlenId}}.zst`, new Uint8Array([4]));
+  await putSegFiles(segBadlenId, new Uint8Array([1, 2, 3]));
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
@@ -3998,7 +4059,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     merged_segment: mkSeg(segBadlenId, 1, 999),
     gc_grace_ms: 0,
   }})).status, 409);
-  // (g) mismatched Tantivy segment_meta.segment_id / missing max_doc / u32 overflow / non-UUID / missing .store -> 400
+  // (g) mismatched Tantivy segment_meta.segment_id / .id-only / trailing hyphen / missing max_doc / u32 overflow / non-UUID / store-only / missing .del -> 400
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
@@ -4006,6 +4067,20 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     merged_segment: mkSeg(segBadlenId, 1, 3, {{ segment_meta: {{ segment_id: "00000000000000000000000000000099", max_doc: 1 }} }}),
     gc_grace_ms: 0,
   }})).status, 400);
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxBefore.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg(segBadlenId, 1, 3, {{ segment_meta: {{ id: segBadlenId, max_doc: 1 }} }}),
+    gc_grace_ms: 0,
+  }})).status, 400, "segment_meta with only .id (no .segment_id) MUST return 400");
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxBefore.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg(segBadlenId, 1, 3, {{ segment_meta: {{ segment_id: `${{segBadlenId}}-`, max_doc: 1 }} }}),
+    gc_grace_ms: 0,
+  }})).status, 400, "malformed trailing-hyphen UUID MUST return 400");
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
@@ -4031,9 +4106,16 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     base_generation: idxBefore.generation,
     schema_fingerprint: "sf1",
     peer_ids: [segLiveId],
-    merged_segment: mkSeg(segBadlenId, 1, 3, {{ files: {{ [`${{segBadlenId}}.term`]: 3 }} }}),
+    merged_segment: mkSeg(segBadlenId, 1, 3, {{ total_bytes: 3, files: {{ [`${{segBadlenId}}.store`]: 3 }} }}),
     gc_grace_ms: 0,
-  }})).status, 400, "segment missing .store MUST return 400");
+  }})).status, 400, "store-only segment missing .term/.idx/.fast/.fieldnorm MUST return 400");
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxBefore.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: [segLiveId],
+    merged_segment: mkSeg(segBadlenId, 1, 3, {{ segment_meta: {{ segment_id: segBadlenId, max_doc: 1, deletes: {{ opstamp: 1, num_deleted_docs: 1 }} }} }}),
+    gc_grace_ms: 0,
+  }})).status, 400, "declared deletes without .del file MUST return 400");
   // (h) non-canonical hotcache_key pointing at another segment's file -> 400
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBefore.generation,
@@ -4046,8 +4128,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
 
   // (i) Two publishers (m_reuse + m_other): prune ONLY m_reuse -> allow_empty_merge on [segOtherId]
   //     or [segLiveId, segOtherId] MUST return 409 (unrelated live publisher CANNOT be empty-merged)!
-  await r2.put(`tenants/default/index/segments/${{segOtherId}}/${{segOtherId}}.store`, new Uint8Array([5]));
-  await r2.put(`tenants/default/index/hotcache/${{segOtherId}}.zst`, new Uint8Array([6]));
+  await putSegFiles(segOtherId, new Uint8Array([5]));
   assert.equal((await call("POST", "/v1/cloud/push", {{
     op_id: "op_other_init",
     machine_id: "m_other",
@@ -4072,8 +4153,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
 
   // (j) Mixed unknown-scope compaction MUST preserve unknown taint so subsequent prune + allow_empty_merge returns 409!
   const segKnownMixId = "00000000000000000000000000000088";
-  await r2.put(`tenants/default/index/segments/${{segUnkId}}/${{segUnkId}}.store`, new Uint8Array([7]));
-  await r2.put(`tenants/default/index/hotcache/${{segUnkId}}.zst`, new Uint8Array([8]));
+  await putSegFiles(segUnkId, new Uint8Array([7]));
   assert.equal((await call("POST", "/v1/cloud/push", {{
     op_id: "op_unk_init",
     machine_id: "m_unk",
@@ -4084,8 +4164,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     session_records: [],
     segment: mkSeg(segUnkId),
   }})).status, 200);
-  await r2.put(`tenants/default/index/segments/${{segKnownMixId}}/${{segKnownMixId}}.store`, new Uint8Array([9]));
-  await r2.put(`tenants/default/index/hotcache/${{segKnownMixId}}.zst`, new Uint8Array([10]));
+  await putSegFiles(segKnownMixId, new Uint8Array([9]));
   assert.equal((await call("POST", "/v1/cloud/push", {{
     op_id: "op_known_mix_init",
     machine_id: "m_known_mix",
@@ -4097,8 +4176,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     segment: mkSeg(segKnownMixId),
   }})).status, 200);
   const idxBeforeMix = await (await call("GET", "/v1/cloud/index")).json();
-  await r2.put(`tenants/default/index/segments/${{segMixedId}}/${{segMixedId}}.store`, new Uint8Array([1, 2]));
-  await r2.put(`tenants/default/index/hotcache/${{segMixedId}}.zst`, new Uint8Array([3]));
+  await putSegFiles(segMixedId, new Uint8Array([1, 2]));
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxBeforeMix.generation,
     schema_fingerprint: "sf1",
@@ -4117,6 +4195,64 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
     gc_grace_ms: 0,
   }})).status, 409, "mixed merge containing unknown-scope peer MUST stay protected from empty retirement");
 
+  // (k) Untombstoned 2-doc scope compacted down to 1 doc without tombstones -> 409; AND
+  //     batch labeled s1 containing a record for s2 MUST record s2 so tombstoning only s1 blocks empty merge!
+  await putSegFiles(segTwoDocId, new Uint8Array([1, 2]));
+  assert.equal((await call("POST", "/v1/cloud/push", {{
+    op_id: "op_two_doc",
+    machine_id: "m_twodoc",
+    label: "m_twodoc",
+    expected_revision: 0,
+    schema_fingerprint: "sf1",
+    sessions: [{{ source: "claude", session_id: "s_td", files: [{{ origin_path: "/td", sha256: sha, raw_size: 2 }}] }}],
+    session_records: [{{ source: "claude", session_id: "s_td", fingerprint: "fp_td", incremental: false, records: [{{ source_path: "/td", text: "d1" }}, {{ source_path: "/td", text: "d2" }}] }}],
+    segment: mkSeg(segTwoDocId, 2, 2),
+  }})).status, 200);
+  await putSegFiles(segOneDocDropId, new Uint8Array([1]));
+  const idxTwoDoc = await (await call("GET", "/v1/cloud/index")).json();
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxTwoDoc.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: [segTwoDocId],
+    merged_segment: mkSeg(segOneDocDropId, 1, 1),
+    gc_grace_ms: 0,
+  }})).status, 409, "dropping docs from untombstoned scope MUST return 409");
+
+  await putSegFiles(segHiddenScopeId, new Uint8Array([1, 2]));
+  const pHidden = await call("POST", "/v1/cloud/push", {{
+    op_id: "op_hidden_scope",
+    machine_id: "m_hidden",
+    label: "m_hidden",
+    expected_revision: 0,
+    schema_fingerprint: "sf1",
+    sessions: [{{ source: "claude", session_id: "s1", files: [{{ origin_path: "/h", sha256: sha, raw_size: 2 }}] }}],
+    session_records: [{{ source: "claude", session_id: "s1", fingerprint: "fp_h", incremental: false, records: [{{ session_id: "s1", text: "a" }}, {{ session_id: "s2", text: "b" }}] }}],
+    segment: mkSeg(segHiddenScopeId, 2, 2),
+  }});
+  assert.equal(pHidden.status, 200);
+  const pHiddenJson = await pHidden.json();
+  // Tombstone ONLY s1 (leaving s2 live!) -> empty merge MUST return 409!
+  assert.equal((await call("POST", "/v1/cloud/push", {{
+    op_id: "op_hidden_tomb_s1",
+    machine_id: "m_hidden",
+    label: "m_hidden",
+    expected_incarnation: pHiddenJson.incarnation,
+    expected_revision: pHiddenJson.revision,
+    schema_fingerprint: "sf1",
+    sessions: [],
+    session_records: [],
+    rewritten_scopes: [["claude", "s1"]],
+  }})).status, 200);
+  const idxHidden = await (await call("GET", "/v1/cloud/index")).json();
+  assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
+    base_generation: idxHidden.generation,
+    schema_fingerprint: "sf1",
+    peer_ids: [segHiddenScopeId],
+    merged_segment: null,
+    allow_empty_merge: true,
+    gc_grace_ms: 0,
+  }})).status, 409, "tombstoning only s1 must not allow empty merge when batch contained record for s2");
+
   // 4.2/4.3: negative and fractional older_than_days -> 400!
   assert.equal((await call("POST", "/v1/prune", {{ older_than_days: -1 }})).status, 400);
   assert.equal((await call("POST", "/v1/prune", {{ older_than_days: 0.5 }})).status, 400);
@@ -4125,8 +4261,7 @@ function makeHarness(sqlAdapter = new SqlStorageAdapter(), r2 = new MemoryR2()) 
   // verify non-empty merged output for all-tombstoned peers returns 409, AND verify allow_empty_merge!
   assert.equal((await call("POST", "/v1/prune", {{ op_id: "op_shared", machine: "m_reuse" }})).status, 200);
   const idxAfterPrune = await (await call("GET", "/v1/cloud/index")).json();
-  await r2.put(`tenants/default/index/segments/${{segFullTombOutId}}/${{segFullTombOutId}}.store`, new Uint8Array([4]));
-  await r2.put(`tenants/default/index/hotcache/${{segFullTombOutId}}.zst`, new Uint8Array([5]));
+  await putSegFiles(segFullTombOutId, new Uint8Array([4]));
   assert.equal((await call("POST", "/v1/cloud/compact/commit", {{
     base_generation: idxAfterPrune.generation,
     schema_fingerprint: "sf1",
@@ -4627,7 +4762,10 @@ console.log("ALL_PASS6_WORKER_PROBES_OK");
             }
         }
 
-        // Simulate writer lease loss (commit hook returns 503): push MUST NOT return 200 OK!
+        // Simulate writer lease loss (commit hook returns 503):
+        // 1. Push MUST NOT return 200 OK!
+        // 2. `/v1/push/state` MUST NOT falsely reconcile the unpersisted receipt as durable!
+        // 3. `/v1/records` MUST NOT expose uncommitted seq=2 to replicas!
         reject_commit.store(true, Ordering::SeqCst);
         let rejected_push = sb_client.push(&HubPushRequest {
             op_id: Some("op_modal_lease_lost".to_string()),
@@ -4637,8 +4775,44 @@ console.log("ALL_PASS6_WORKER_PROBES_OK");
             ephemeral: false,
             expected_incarnation: push_resp.incarnation.clone(),
             expected_revision: Some(push_resp.revision),
-            sessions: Vec::new(),
-            session_records: Vec::new(),
+            sessions: vec![memex::sync::manifest::ArchivedSession {
+                source: "claude".to_string(),
+                session_id: "modal-sess-uncommitted".to_string(),
+                title: Some("Uncommitted modal session".to_string()),
+                project: Some("modal-proj".to_string()),
+                repo_project: None,
+                git_root: None,
+                git_common_dir: None,
+                cwd: Some("/work".to_string()),
+                conversation_kind: Some("main".to_string()),
+                parent_session_id: None,
+                started_at: 1_700_000_005_000,
+                last_at: 1_700_000_005_000,
+                message_count: 1,
+                files: Vec::new(),
+            }],
+            session_records: vec![memex::sync::hub::HubSessionRecords {
+                source: "claude".to_string(),
+                session_id: "modal-sess-uncommitted".to_string(),
+                cwd: Some("/work".to_string()),
+                fingerprint: "fp_modal_2".to_string(),
+                incremental: false,
+                records: vec![memex::types::Record {
+                    doc_id: 2,
+                    ts: 1_700_000_005_000,
+                    project: "modal-proj".to_string(),
+                    source: memex::types::SourceKind::Claude,
+                    session_id: "modal-sess-uncommitted".to_string(),
+                    turn_id: 0,
+                    role: "user".to_string(),
+                    text: "unpersisted record must stay hidden".to_string(),
+                    tool_name: None,
+                    tool_input: None,
+                    tool_output: None,
+                    source_path: "/work/uncommitted.jsonl".to_string(),
+                    links: Default::default(),
+                }],
+            }],
             metadata: None,
             vector_shard: None,
         });
@@ -4646,7 +4820,30 @@ console.log("ALL_PASS6_WORKER_PROBES_OK");
             rejected_push.is_err(),
             "push MUST fail when Modal volume commit hook rejects with 503 (lease lost)"
         );
+        assert!(
+            sb_client
+                .push_state("modal-test-mac", Some("op_modal_lease_lost"))
+                .is_err(),
+            "push/state MUST fail closed while volume_dirty is true and commit hook rejects (P0.2)"
+        );
+        let recs_while_dirty = admin_client.records(0, 64, None).unwrap();
+        assert_eq!(
+            recs_while_dirty.entries.len(),
+            1,
+            "GET /v1/records MUST NOT expose unpersisted journal seq=2 before volume commit succeeds (P0.3)"
+        );
         reject_commit.store(false, Ordering::SeqCst);
+        // Once commit hook recovers, push/state drains & persists cleanly and seq=2 becomes visible!
+        let st_after_recover = sb_client
+            .push_state("modal-test-mac", Some("op_modal_lease_lost"))
+            .unwrap();
+        assert!(st_after_recover.op_applied.is_some());
+        let recs_after_recover = admin_client.records(0, 64, None).unwrap();
+        assert_eq!(
+            recs_after_recover.entries.len(),
+            2,
+            "GET /v1/records must expose seq=2 once volume commit succeeds"
+        );
 
         // Revoke scoped token via HTTP DELETE /v1/tokens/{id} and verify it is rejected!
         assert!(
@@ -4775,7 +4972,7 @@ except RuntimeError:
     pass
 assert mod._require_bootstrap_token(dict(MEMEX_HUB_BOOTSTRAP_TOKEN="mmx_ok")) == "mmx_ok"
 
-# Verify atomic writer lease exclusion, epoch-fenced stale reclamation, and loopback commit fencing!
+# Verify immutable epoch-slot lease exclusion, ALL interleaving safety properties, and commit fencing!
 class _FakeDict:
     def __init__(self):
         self._d = dict()
@@ -4790,38 +4987,51 @@ class _FakeDict:
         return self._d.pop(k, default)
 
 ld = _FakeDict()
-ep1 = mod._acquire_writer_lease(ld, "owner-a", ttl_secs=2.0, timeout_secs=1.0, poll_secs=0.05)
+ep1 = mod._acquire_writer_lease(ld, "owner-a", ttl_secs=2.0, timeout_secs=1.0, poll_secs=0.05, reclaim_grace_secs=0.0)
 assert ep1 == 1
 # Second writer cannot steal unexpired lease!
 try:
-    mod._acquire_writer_lease(ld, "owner-b", ttl_secs=2.0, timeout_secs=0.15, poll_secs=0.05)
+    mod._acquire_writer_lease(ld, "owner-b", ttl_secs=2.0, timeout_secs=0.15, poll_secs=0.05, reclaim_grace_secs=0.0)
     raise AssertionError("second writer must block/fail while lease is active")
 except RuntimeError:
     pass
-# After expiry, second writer reclaims with incremented epoch, and owner-a's renewal fails!
-ld._d[mod.LEASE_KEY]["expires_at"] = time.time() - 1.0
-ep2 = mod._acquire_writer_lease(ld, "owner-b", ttl_secs=5.0, timeout_secs=1.0, poll_secs=0.05)
+# Expire epoch 1: owner-b acquires immutable slot:2!
+ld._d[mod._hb_key(ep1)] = time.time() - 10.0
+ep2 = mod._acquire_writer_lease(ld, "owner-b", ttl_secs=15.0, timeout_secs=1.0, poll_secs=0.05, reclaim_grace_secs=0.0)
 assert ep2 == 2
+# Interleaving 1: delayed owner-a renewal MUST return False and MUST NOT touch owner-b's slot:2/hb:2!
 assert not mod._renew_writer_lease(ld, "owner-a", ep1)
-assert mod._renew_writer_lease(ld, "owner-b", ep2)
+assert mod._check_writer_lease(ld, "owner-b", ep2)
+# Interleaving 2: delayed owner-a release marks only released:1 and MUST NOT delete owner-b's lease!
+mod._release_writer_lease(ld, "owner-a", ep1)
+assert mod._check_writer_lease(ld, "owner-b", ep2)
+# Interleaving 3: clean release followed by reacquisition MUST advance monotonically to epoch 3 (never reset to 1)!
+mod._release_writer_lease(ld, "owner-b", ep2)
+ep3 = mod._acquire_writer_lease(ld, "owner-c", ttl_secs=15.0, timeout_secs=1.0, poll_secs=0.05, reclaim_grace_secs=0.0)
+assert ep3 == 3
+# Interleaving 4: reclaimer crashes after creating slot:4 without writing hb:4 -> owner-e advances to slot:5!
+ld._d[mod._hb_key(ep3)] = time.time() - 10.0
+ld.put(mod._slot_key(4), dict(owner="crashed-d", epoch=4, created_at=time.time() - 10.0), skip_if_exists=True)
+ep5 = mod._acquire_writer_lease(ld, "owner-e", ttl_secs=15.0, timeout_secs=1.0, poll_secs=0.05, reclaim_grace_secs=0.0)
+assert ep5 == 5
 
-# Verify loopback commit hook enforces auth, runs volume.commit() under active lease, and 503s if lease lost!
+# Verify loopback commit hook enforces auth, runs volume.commit() under active lease, and 503s if superseded!
 commits = []
 lost = []
 vol_stub = types.SimpleNamespace(commit=lambda: commits.append(1))
 srv, thr, url = mod._start_commit_hook_server(
-    vol_stub, ld, "owner-b", ep2, "sec123", threading.Lock(), lambda: lost.append(1)
+    vol_stub, ld, "owner-e", ep5, "sec123", threading.Lock(), lambda: lost.append(1)
 )
 try:
     req = urllib.request.Request(url, method="POST", headers=dict(Authorization="Bearer sec123"))
     with urllib.request.urlopen(req, timeout=2.0) as resp:
         assert resp.status == 200
     assert len(commits) == 1
-    # Simulate another writer taking the lease: commit hook MUST return 503 and NOT call volume.commit()!
-    ld._d[mod.LEASE_KEY] = dict(owner="owner-c", epoch=3, expires_at=time.time() + 10.0)
+    # Simulate successor epoch 6 claiming ownership: commit hook MUST return 503 and NOT call volume.commit()!
+    ld.put(mod._slot_key(6), dict(owner="owner-f", epoch=6, created_at=time.time()), skip_if_exists=True)
     try:
         urllib.request.urlopen(req, timeout=2.0)
-        raise AssertionError("commit hook must reject 503 when lease lost")
+        raise AssertionError("commit hook must reject 503 when superseded by epoch 6")
     except urllib.error.HTTPError as e:
         assert e.code == 503
     assert len(commits) == 1

@@ -1912,12 +1912,14 @@ impl PreparedAnalytics<'_> {
                     message_count = sessions.message_count + excluded.message_count,
                     resolution_status = excluded.resolution_status,
                     -- The stored label describes the session's opening and
-                    -- survives incremental deltas. For conversation_kind, an
-                    -- explicit "main" record promotes the session identically
-                    -- to single-batch aggregation.
+                    -- survives incremental deltas. For conversation_kind, ONLY
+                    -- an explicit "main" record in this delta (`?16 = 1`) promotes
+                    -- a non-main session; inferred fallback "main" never overrides
+                    -- a previously classified sidechain or fork.
                     label = COALESCE(sessions.label, excluded.label),
                     conversation_kind = CASE
-                        WHEN sessions.conversation_kind = 'main' OR excluded.conversation_kind = 'main'
+                        WHEN sessions.conversation_kind = 'main'
+                             OR (?16 = 1 AND excluded.conversation_kind = 'main')
                             THEN 'main'
                         ELSE COALESCE(sessions.conversation_kind, excluded.conversation_kind)
                     END,
@@ -1930,6 +1932,7 @@ impl PreparedAnalytics<'_> {
                 conversation_kind,
             } in self.rows
             {
+                let explicit_main = i64::from(session.conversation_kind.as_deref() == Some("main"));
                 stmt.execute(params![
                     session.key.source.storage_label(),
                     session.key.session_id,
@@ -1946,6 +1949,7 @@ impl PreparedAnalytics<'_> {
                     label,
                     conversation_kind,
                     session.parent_session_id,
+                    explicit_main,
                 ])?;
             }
         }

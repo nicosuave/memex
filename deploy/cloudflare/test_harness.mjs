@@ -70,7 +70,10 @@ class InMemoryR2Bucket {
     };
   }
 
-  async put(key, value) {
+  async put(key, value, options) {
+    if (options?.onlyIf?.etagDoesNotMatch === "*" && this.objects.has(key)) {
+      return null;
+    }
     let buf;
     if (value instanceof ArrayBuffer) {
       buf = Buffer.from(new Uint8Array(value));
@@ -82,7 +85,9 @@ class InMemoryR2Bucket {
       buf = Buffer.from(await new Response(value).arrayBuffer());
     }
     const etag = `"${crypto.createHash("sha256").update(buf).digest("hex").slice(0, 32)}"`;
-    this.objects.set(key, { bytes: buf, etag, uploaded: new Date() });
+    const uploaded = new Date();
+    this.objects.set(key, { bytes: buf, etag, uploaded });
+    return { key, size: buf.byteLength, httpEtag: etag, uploaded };
   }
 
   async get(key, options) {

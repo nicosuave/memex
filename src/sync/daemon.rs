@@ -146,9 +146,6 @@ fn run_one_cycle(paths: &Paths, ephemeral_uuid: &mut Option<String>) -> Result<(
     };
 
     let client = HubClient::new(&url, config.sync.resolved_token())?;
-    let is_cloud = client
-        .is_cloud_backend()
-        .context("detect sync backend via GET /v1/health")?;
     let mut first_err: Option<anyhow::Error> = None;
     if config.sync.auto_push() {
         let options = PushOptions {
@@ -161,10 +158,13 @@ fn run_one_cycle(paths: &Paths, ephemeral_uuid: &mut Option<String>) -> Result<(
             skip_fingerprint_advance: false,
             identity_override: identity_override.clone(),
         };
-        let push_res = if is_cloud {
-            push_to_cloud(paths, &config, &client, &options)
-        } else {
-            push_to_hub(paths, &config, &client, &options)
+        let push_res = match client
+            .is_cloud_backend()
+            .context("detect sync backend via GET /v1/health")
+        {
+            Ok(true) => push_to_cloud(paths, &config, &client, &options),
+            Ok(false) => push_to_hub(paths, &config, &client, &options),
+            Err(err) => Err(err),
         };
         if let Err(err) = push_res {
             first_err = Some(err);

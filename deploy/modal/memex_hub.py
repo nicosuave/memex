@@ -5,27 +5,31 @@ Runs the EXACT same Rust `memex sync serve` binary as self-hosted deployments â€
 Tantivy search, SQLite catalog + record_log, content-addressed zstd chunks & vector shards,
 revocable bearer tokens (`/v1/tokens`), native federation (`POST /v1/rpc`), and optional
 `--mirror s3://...` â€” inside ONE single-writer scale-to-zero Modal container backed by
-Modal Volumes v2 and an atomic `modal.Dict` writer lease.
+Modal Volumes v2 and an append-only `modal.Dict` epoch-slot writer lease.
 
-Durability model:
-- Exclusive single writer enforced by BOTH `modal deploy --strategy recreate` AND an atomic
-  `modal.Dict` distributed writer lease (`skip_if_exists=True`, epoch-fenced reclamation,
-  pre-commit lease verification).
+Durability & fencing model:
+- Exclusive single writer across restarts/deploys via BOTH `modal deploy --strategy recreate`
+  AND immutable append-only epoch slots in `modal.Dict` (`slot:<e>` created strictly via
+  atomic `put(..., skip_if_exists=True)` and never overwritten or deleted; per-epoch
+  heartbeats `hb:<e>` and clean releases `released:<e>` prevent any delayed old container
+  from overwriting or deleting a newer epoch's lease).
 - Every durable Hub mutation (push, prune, vector shard registration, token create/revoke,
   startup/push-state recovery) commits SQLite, publishes projections, truncates ALL SQLite
   WALs (`hub.sqlite`, `analytics.sqlite`, `session-metadata.sqlite`) with verified
   `(busy == 0, log == 0)`, and invokes the container's loopback `/commit` hook which verifies
-  the active writer lease and synchronously completes `HUB_VOLUME.commit()` BEFORE returning
-  HTTP 200 to the client.
-- No blind background `HUB_VOLUME.commit()` thread racing with live writes, and no
-  SIGKILL-then-commit on shutdown.
+  the active epoch lease and synchronously completes `HUB_VOLUME.commit()` BEFORE advancing
+  durable publication visibility or returning HTTP 200 to the client.
+- Note: Modal Volumes v2 does not enforce storage-layer fencing tokens natively; always deploy
+  with `--strategy recreate` and configure `--mirror s3://...` if you want an independent
+  off-Modal backup.
 
 Zero Cloudflare dependency. Zero duplicate protocol.
 
 Deploy (ALWAYS use `--strategy recreate` so old containers stop before new ones start):
-    # 1. Create a Modal secret with your bootstrap admin token (and optional S3 mirror creds):
+    # 1. Generate and save a bootstrap admin token, then create the Modal secret:
+    export MEMEX_HUB_BOOTSTRAP_TOKEN="mmx_$(openssl rand -hex 24)"
     modal secret create memex-hub \\
-        MEMEX_HUB_BOOTSTRAP_TOKEN="mmx_$(openssl rand -hex 24)"
+        MEMEX_HUB_BOOTSTRAP_TOKEN="$MEMEX_HUB_BOOTSTRAP_TOKEN"
 
     # 2. Build or point to a Linux x86_64 `memex` binary and deploy with recreate strategy:
     MEMEX_LINUX_BIN=./target/x86_64-unknown-linux-gnu/release/memex \\
@@ -99,11 +103,27 @@ STATE_DIR = "/data/memex"
 HUB_PORT = 8080
 HEALTH_TIMEOUT_SECS = 55.0
 
-LEASE_KEY = "writer_lease"
+LEASE_TIP_KEY = "lease_tip_epoch"
 LEASE_TTL_SECS = 30.0
-LEASE_RENEW_INTERVAL_SECS = 8.0
+LEASE_RENEW_INTERVAL_SECS = 6.0
+LEASE_SAFETY_MARGIN_SECS = 5.0
+LEASE_RECLAIM_GRACE_SECS = 5.0
 LEASE_ACQUIRE_TIMEOUT_SECS = 45.0
-SHUTDOWN_WAIT_SECS = 12.0
+# Safely larger than Rust's 8s volume commit hook timeout while leaving headroom inside Modal's
+# 30s `@modal.exit()` grace window for final volume commit and lease release.
+SHUTDOWN_WAIT_SECS = 14.0
+
+
+def _slot_key(epoch: int) -> str:
+    return f"slot:{epoch}"
+
+
+def _hb_key(epoch: int) -> str:
+    return f"hb:{epoch}"
+
+
+def _released_key(epoch: int) -> str:
+    return f"released:{epoch}"
 
 
 def _build_serve_cmd(root_dir: str = STATE_DIR, port: int = HUB_PORT) -> list[str]:
@@ -124,63 +144,93 @@ def _require_bootstrap_token(env: dict[str, str] | None = None) -> str:
     return token
 
 
+def _highest_allocated_epoch(lease_dict: Any) -> int:
+    """Walk forward from the cached tip hint to find the exact highest immutable `slot:<e>`."""
+    tip_raw = lease_dict.get(LEASE_TIP_KEY)
+    epoch = int(tip_raw) if isinstance(tip_raw, int) and tip_raw > 0 else 0
+    # If tip hint somehow jumped ahead of existing slots (or dict expired), scan down until found.
+    while epoch > 0 and lease_dict.get(_slot_key(epoch)) is None:
+        epoch -= 1
+    while lease_dict.get(_slot_key(epoch + 1)) is not None:
+        epoch += 1
+    return epoch
+
+
 def _acquire_writer_lease(
     lease_dict: Any,
     owner_id: str,
     ttl_secs: float = LEASE_TTL_SECS,
     timeout_secs: float = LEASE_ACQUIRE_TIMEOUT_SECS,
     poll_secs: float = 0.25,
+    reclaim_grace_secs: float = LEASE_RECLAIM_GRACE_SECS,
 ) -> int:
-    """Acquire an exclusive, epoch-fenced writer lease in `modal.Dict`."""
+    """Acquire an exclusive, strictly monotonic writer epoch using ONLY immutable `skip_if_exists` slots.
+
+    Because `slot:<e>` is created atomically once and never overwritten or deleted, and heartbeats
+    (`hb:<e>`) and releases (`released:<e>`) are isolated per epoch, a delayed old owner from
+    epoch `e` can NEVER overwrite or delete a newer owner's `slot:<e+1>` or `hb:<e+1>`.
+    """
     deadline = time.monotonic() + timeout_secs
     while time.monotonic() < deadline:
+        cur_epoch = _highest_allocated_epoch(lease_dict)
         now = time.time()
-        initial = {"owner": owner_id, "epoch": 1, "expires_at": now + ttl_secs}
-        if lease_dict.put(LEASE_KEY, initial, skip_if_exists=True):
-            return 1
 
-        existing = lease_dict.get(LEASE_KEY)
-        if existing is None:
-            continue
-        if isinstance(existing, dict) and existing.get("owner") == owner_id:
-            epoch = int(existing.get("epoch", 1))
-            if _renew_writer_lease(lease_dict, owner_id, epoch, ttl_secs=ttl_secs):
-                return epoch
+        if cur_epoch > 0:
+            slot_val = lease_dict.get(_slot_key(cur_epoch))
+            if isinstance(slot_val, dict) and slot_val.get("owner") == owner_id:
+                if _renew_writer_lease(lease_dict, owner_id, cur_epoch, ttl_secs=ttl_secs):
+                    return cur_epoch
 
-        expires_at = float(existing.get("expires_at", 0.0)) if isinstance(existing, dict) else 0.0
-        if expires_at <= now:
-            old_epoch = int(existing.get("epoch", 0)) if isinstance(existing, dict) else 0
-            old_owner = str(existing.get("owner", "")) if isinstance(existing, dict) else ""
-            claim_key = f"reclaim:{old_epoch}:{old_owner}"
-            if lease_dict.put(claim_key, owner_id, skip_if_exists=True):
-                try:
-                    cur = lease_dict.get(LEASE_KEY)
-                    if cur is None or (
-                        isinstance(cur, dict)
-                        and cur.get("owner") == old_owner
-                        and int(cur.get("epoch", 0)) == old_epoch
-                    ):
-                        new_epoch = old_epoch + 1
-                        lease_dict.put(
-                            LEASE_KEY,
-                            {
-                                "owner": owner_id,
-                                "epoch": new_epoch,
-                                "expires_at": time.time() + ttl_secs,
-                            },
-                        )
-                        verify = lease_dict.get(LEASE_KEY)
-                        if (
-                            isinstance(verify, dict)
-                            and verify.get("owner") == owner_id
-                            and int(verify.get("epoch", -1)) == new_epoch
-                        ):
-                            return new_epoch
-                finally:
-                    try:
-                        lease_dict.pop(claim_key, None)
-                    except Exception:  # noqa: BLE001
-                        pass
+            released = lease_dict.get(_released_key(cur_epoch)) is not None
+            if not released:
+                hb_raw = lease_dict.get(_hb_key(cur_epoch))
+                hb_expires = float(hb_raw) if isinstance(hb_raw, (int, float)) else 0.0
+                # If an owner claimed `slot:<e>` and crashed before writing `hb:<e>`, allow
+                # reclamation once `created_at + reclaim_grace_secs` passes (or immediately if
+                # `hb_expires > 0` and expired past `reclaim_grace_secs`).
+                if hb_expires > 0.0:
+                    if hb_expires + reclaim_grace_secs > now:
+                        time.sleep(poll_secs)
+                        continue
+                else:
+                    created_at = (
+                        float(slot_val.get("created_at", 0.0))
+                        if isinstance(slot_val, dict)
+                        else 0.0
+                    )
+                    if created_at + reclaim_grace_secs > now:
+                        time.sleep(poll_secs)
+                        continue
+
+                # Re-verify expiry right before attempting atomic slot creation so a concurrent
+                # renewal by `cur_epoch` is respected.
+                hb_recheck = lease_dict.get(_hb_key(cur_epoch))
+                if (
+                    lease_dict.get(_released_key(cur_epoch)) is None
+                    and isinstance(hb_recheck, (int, float))
+                    and float(hb_recheck) + reclaim_grace_secs > time.time()
+                ):
+                    time.sleep(poll_secs)
+                    continue
+
+        next_epoch = cur_epoch + 1
+        claimed = lease_dict.put(
+            _slot_key(next_epoch),
+            {"owner": owner_id, "epoch": next_epoch, "created_at": time.time()},
+            skip_if_exists=True,
+        )
+        if claimed:
+            # Publish our per-epoch heartbeat immediately, update the tip hint, and verify no
+            # higher epoch superseded us while we wrote `hb:<next_epoch>`.
+            lease_dict.put(_hb_key(next_epoch), time.time() + ttl_secs)
+            try:
+                cur_tip = lease_dict.get(LEASE_TIP_KEY)
+                if not isinstance(cur_tip, int) or cur_tip < next_epoch:
+                    lease_dict.put(LEASE_TIP_KEY, next_epoch)
+            except Exception:  # noqa: BLE001
+                pass
+            if lease_dict.get(_slot_key(next_epoch + 1)) is None:
+                return next_epoch
 
         time.sleep(poll_secs)
 
@@ -190,46 +240,51 @@ def _acquire_writer_lease(
     )
 
 
+def _check_writer_lease(
+    lease_dict: Any,
+    owner_id: str,
+    epoch: int,
+    min_remaining_secs: float = 0.0,
+) -> bool:
+    """Verify `(owner_id, epoch)` is still the highest un-released, unexpired epoch."""
+    if lease_dict.get(_slot_key(epoch + 1)) is not None:
+        return False
+    if lease_dict.get(_released_key(epoch)) is not None:
+        return False
+    slot_val = lease_dict.get(_slot_key(epoch))
+    if not isinstance(slot_val, dict) or slot_val.get("owner") != owner_id:
+        return False
+    hb_raw = lease_dict.get(_hb_key(epoch))
+    if not isinstance(hb_raw, (int, float)):
+        return False
+    return float(hb_raw) > time.time() + min_remaining_secs
+
+
 def _renew_writer_lease(
     lease_dict: Any,
     owner_id: str,
     epoch: int,
     ttl_secs: float = LEASE_TTL_SECS,
 ) -> bool:
-    """Renew an owned, unexpired writer lease; returns False if ownership was lost or expired."""
-    cur = lease_dict.get(LEASE_KEY)
-    if (
-        not isinstance(cur, dict)
-        or cur.get("owner") != owner_id
-        or int(cur.get("epoch", -1)) != epoch
-    ):
+    """Renew an owned, unexpired, non-superseded epoch lease without touching any other epoch."""
+    if not _check_writer_lease(lease_dict, owner_id, epoch, min_remaining_secs=0.0):
         return False
-    if float(cur.get("expires_at", 0.0)) <= time.time():
-        return False
-    lease_dict.put(
-        LEASE_KEY,
-        {"owner": owner_id, "epoch": epoch, "expires_at": time.time() + ttl_secs},
-    )
-    after = lease_dict.get(LEASE_KEY)
+    lease_dict.put(_hb_key(epoch), time.time() + ttl_secs)
+    # Re-verify no successor slot appeared during our heartbeat write!
     return (
-        isinstance(after, dict)
-        and after.get("owner") == owner_id
-        and int(after.get("epoch", -1)) == epoch
+        lease_dict.get(_slot_key(epoch + 1)) is None
+        and lease_dict.get(_released_key(epoch)) is None
     )
 
 
 def _release_writer_lease(lease_dict: Any, owner_id: str, epoch: int) -> None:
-    """Release the writer lease if and only if we still own the exact `(owner_id, epoch)`."""
+    """Mark ONLY our own immutable epoch `released:<epoch>` without touching any successor epoch."""
     try:
-        cur = lease_dict.get(LEASE_KEY)
-        if (
-            isinstance(cur, dict)
-            and cur.get("owner") == owner_id
-            and int(cur.get("epoch", -1)) == epoch
-        ):
-            lease_dict.pop(LEASE_KEY, None)
+        slot_val = lease_dict.get(_slot_key(epoch))
+        if isinstance(slot_val, dict) and slot_val.get("owner") == owner_id:
+            lease_dict.put(_released_key(epoch), owner_id, skip_if_exists=True)
     except Exception as exc:  # noqa: BLE001
-        print(f"memex-hub failed to release writer lease cleanly: {exc}", flush=True)
+        print(f"memex-hub failed to release writer lease epoch {epoch}: {exc}", flush=True)
 
 
 def _start_commit_hook_server(
@@ -245,7 +300,6 @@ def _start_commit_hook_server(
 
     class _CommitHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            # Silence routine per-request access logs on loopback.
             return
 
         def _send_json(self, code: int, body: dict[str, Any]) -> None:
@@ -273,12 +327,11 @@ def _start_commit_hook_server(
                         self._send_json(503, {"error": "modal writer lease lost before commit"})
                         return
                     volume.commit()
-                    cur = lease_dict.get(LEASE_KEY)
-                    if (
-                        not isinstance(cur, dict)
-                        or cur.get("owner") != owner_id
-                        or int(cur.get("epoch", -1)) != epoch
-                        or float(cur.get("expires_at", 0.0)) <= time.time()
+                    if not _check_writer_lease(
+                        lease_dict,
+                        owner_id,
+                        epoch,
+                        min_remaining_secs=LEASE_SAFETY_MARGIN_SECS,
                     ):
                         on_lease_lost()
                         self._send_json(503, {"error": "modal writer lease lost during commit"})
@@ -383,19 +436,30 @@ class MemexHub:
                 assert self._stop_heartbeat is not None
                 assert self._owner_id is not None
                 assert self._lease_epoch is not None
-                assert self._commit_lock is not None
+                last_good = time.monotonic()
                 while not self._stop_heartbeat.wait(LEASE_RENEW_INTERVAL_SECS):
+                    # Heartbeat renewal is decoupled from `_commit_lock` so a slow volume commit
+                    # can NEVER starve lease renewal.
                     try:
-                        with self._commit_lock:
-                            ok = _renew_writer_lease(
-                                HUB_LEASE_DICT, self._owner_id, self._lease_epoch
-                            )
+                        ok = _renew_writer_lease(
+                            HUB_LEASE_DICT, self._owner_id, self._lease_epoch
+                        )
                         if not ok:
                             print("memex-hub lost writer lease; terminating Hub", flush=True)
                             self._on_lease_lost()
                             return
+                        last_good = time.monotonic()
                     except Exception as exc:  # noqa: BLE001
                         print(f"memex-hub lease renewal error: {exc}", flush=True)
+                        if time.monotonic() - last_good >= (
+                            LEASE_TTL_SECS - LEASE_SAFETY_MARGIN_SECS
+                        ):
+                            print(
+                                "memex-hub lease renewal failed past safety margin; terminating Hub",
+                                flush=True,
+                            )
+                            self._on_lease_lost()
+                            return
 
             self._heartbeat_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
             self._heartbeat_thread.start()
@@ -438,7 +502,7 @@ class MemexHub:
                         flush=True,
                     )
                     self.proc.kill()
-                    self.proc.wait(timeout=3.0)
+                    self.proc.wait(timeout=2.0)
             clean_exit = self.proc.returncode == 0
 
         if (
@@ -448,12 +512,15 @@ class MemexHub:
             and self._commit_lock is not None
             and (self._lease_lost is None or not self._lease_lost.is_set())
         ):
-            with self._commit_lock:
-                if _renew_writer_lease(HUB_LEASE_DICT, self._owner_id, self._lease_epoch):
-                    try:
-                        HUB_VOLUME.commit()
-                    except Exception as exc:  # noqa: BLE001
-                        print(f"memex-hub final volume commit failed: {exc}", flush=True)
+            if self._commit_lock.acquire(timeout=4.0):
+                try:
+                    if _renew_writer_lease(HUB_LEASE_DICT, self._owner_id, self._lease_epoch):
+                        try:
+                            HUB_VOLUME.commit()
+                        except Exception as exc:  # noqa: BLE001
+                            print(f"memex-hub final volume commit failed: {exc}", flush=True)
+                finally:
+                    self._commit_lock.release()
 
         if self._commit_server is not None:
             try:

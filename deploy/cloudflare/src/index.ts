@@ -221,23 +221,43 @@ async function handleEdgeR2(
           return jsonResponse({ error: `invalid canonical segment object key: ${relKey}` }, 400);
         }
       }
-      // Enforce strict immutability: existing live/uploaded segment or hotcache objects can NEVER
-      // be overwritten with different bytes (even same length!). Byte-identical retries return 204.
+      // Atomic conditional creation in R2 (`etagDoesNotMatch: "*"`) eliminates the concurrent
+      // initial-PUT overwrite race. On precondition failure (`null`), verify whether existing
+      // content is byte-identical (204) or conflicting (409) without overwriting.
+      const created = await env.MEMEX_R2.put(fullR2Key, data, {
+        onlyIf: { etagDoesNotMatch: "*" },
+        httpMetadata: {
+          contentType: request.headers.get("Content-Type") ?? "application/octet-stream",
+        },
+      });
+      if (created !== null) {
+        return new Response(null, { status: 204 });
+      }
       const existing = await env.MEMEX_R2.get(fullR2Key);
-      if (existing) {
-        const existingBuf = await existing.arrayBuffer();
-        const [incomingHash, existingHash] = await Promise.all([
-          sha256HexBytes(data),
-          sha256HexBytes(existingBuf),
-        ]);
-        if (incomingHash === existingHash) {
-          return new Response(null, { status: 204 });
-        }
+      if (!existing) {
         return jsonResponse(
-          { error: `immutable object ${relKey} already exists with different content` },
+          { error: `concurrent conflict creating immutable object ${relKey}; retry` },
           409,
         );
       }
+      if (existing.size !== data.byteLength) {
+        await existing.body?.cancel?.().catch(() => {});
+        return jsonResponse(
+          { error: `immutable object ${relKey} already exists with different length` },
+          409,
+        );
+      }
+      const [incomingHash, existingHash] = await Promise.all([
+        sha256HexBytes(data),
+        sha256HexR2Object(existing),
+      ]);
+      if (incomingHash === existingHash) {
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse(
+        { error: `immutable object ${relKey} already exists with different content` },
+        409,
+      );
     }
     await env.MEMEX_R2.put(fullR2Key, data, {
       httpMetadata: {
@@ -590,18 +610,22 @@ export class MemexHubDO implements DurableObject {
     if (!seg.segment_meta || typeof seg.segment_meta !== "object" || Array.isArray(seg.segment_meta)) {
       return { error: "segment_meta must be a JSON object", status: 400 };
     }
-    // Require inner Tantivy `segment_meta.segment_id` (or `.id`) and `segment_meta.max_doc` to match!
+    // Require real Tantivy `segment_meta.segment_id` (strict 32-hex or 8-4-4-4-12 lowercase UUID,
+    // no `.id`-only fallback and no malformed hyphens) and matching `segment_meta.max_doc`!
     const rawInnerId =
-      typeof seg.segment_meta.segment_id === "string" && seg.segment_meta.segment_id.length > 0
-        ? seg.segment_meta.segment_id
-        : typeof seg.segment_meta.id === "string" && seg.segment_meta.id.length > 0
-          ? seg.segment_meta.id
-          : null;
-    if (!rawInnerId) {
-      return { error: "segment_meta.segment_id is required", status: 400 };
+      typeof seg.segment_meta.segment_id === "string" ? seg.segment_meta.segment_id : null;
+    if (
+      !rawInnerId ||
+      !/^([0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.test(
+        rawInnerId,
+      )
+    ) {
+      return {
+        error: "segment_meta.segment_id must be a canonical lowercase UUID",
+        status: 400,
+      };
     }
-    const normalizedInner = rawInnerId.replace(/-/g, "");
-    if (!/^[0-9a-f]{32}$/.test(normalizedInner) || normalizedInner !== segmentId) {
+    if (rawInnerId.replace(/-/g, "") !== segmentId) {
       return {
         error: `segment_meta.segment_id (${rawInnerId}) does not match canonical segment_id (${segmentId})`,
         status: 400,
@@ -610,7 +634,7 @@ export class MemexHubDO implements DurableObject {
     if (
       typeof seg.segment_meta.id === "string" &&
       seg.segment_meta.id.length > 0 &&
-      seg.segment_meta.id.replace(/-/g, "") !== segmentId
+      seg.segment_meta.id !== segmentId
     ) {
       return {
         error: `segment_meta.id (${seg.segment_meta.id}) does not match segment_id (${segmentId})`,
@@ -635,8 +659,8 @@ export class MemexHubDO implements DurableObject {
       return { error: "segment files map cannot be empty", status: 400 };
     }
 
-    const requiredStore = `${segmentId}.store`;
-    let hasStore = false;
+    const requiredCoreExts = ["store", "term", "idx", "fast", "fieldnorm"];
+    const presentFiles = new Set<string>();
     let sumBytes = 0;
     const expectedObjects: Array<{ rel: string; size: number }> = [
       { rel: canonicalHotcache, size: seg.hotcache_bytes },
@@ -657,17 +681,28 @@ export class MemexHubDO implements DurableObject {
       ) {
         return { error: `invalid segment file length for ${fname}`, status: 400 };
       }
-      if (fname === requiredStore) {
-        if (seg.max_doc > 0 && rawSize === 0) {
-          return { error: `${requiredStore} cannot be empty when max_doc > 0`, status: 400 };
-        }
-        hasStore = true;
+      if (fname === `${segmentId}.store` && seg.max_doc > 0 && rawSize === 0) {
+        return { error: `${fname} cannot be empty when max_doc > 0`, status: 400 };
       }
+      presentFiles.add(fname);
       sumBytes += rawSize;
       expectedObjects.push({ rel: `index/segments/${segmentId}/${fname}`, size: rawSize });
     }
-    if (!hasStore) {
-      return { error: `segment files map must include ${requiredStore}`, status: 400 };
+    if (seg.max_doc > 0) {
+      for (const ext of requiredCoreExts) {
+        const reqName = `${segmentId}.${ext}`;
+        if (!presentFiles.has(reqName)) {
+          return { error: `segment files map must include required Tantivy file ${reqName}`, status: 400 };
+        }
+      }
+    } else if (!presentFiles.has(`${segmentId}.store`)) {
+      return { error: `segment files map must include ${segmentId}.store`, status: 400 };
+    }
+    if (seg.segment_meta.deletes != null && !presentFiles.has(`${segmentId}.del`)) {
+      return {
+        error: `segment_meta declares deletes but ${segmentId}.del is missing from files`,
+        status: 400,
+      };
     }
     if (sumBytes !== seg.total_bytes) {
       return {
@@ -1634,24 +1669,50 @@ export class MemexHubDO implements DurableObject {
           }
           if (req.segment) {
             const seg = req.segment;
-            // Record the exact `(machine_id, source, session_id)` scopes owned by this segment so
-            // compaction can prove complete tombstone coverage before accepting an empty merge!
+            // Record COMPLETE `(machine_id, source, session_id)` scopes owned by this segment!
+            // Fail closed to `scopes_json = "[]"` (unknown provenance) if ANY batch is malformed,
+            // missing source/session_id, or if total accounted records < `seg.max_doc`, and record
+            // every distinct per-record `(source, session_id)` inside each batch!
             const scopeMap = new Map<string, [string, string, string]>();
-            for (const b of req.session_records ?? []) {
-              if (b?.source && b?.session_id && Array.isArray(b.records) && b.records.length > 0) {
-                const k = `${req.machine_id}\0${b.source}\0${b.session_id}`;
-                scopeMap.set(k, [req.machine_id, b.source, b.session_id]);
+            const batches = Array.isArray(req.session_records) ? req.session_records : [];
+            let scopesComplete = batches.length > 0;
+            let accountedRecords = 0;
+            for (const b of batches) {
+              if (
+                !b ||
+                typeof b.source !== "string" ||
+                !b.source.trim() ||
+                typeof b.session_id !== "string" ||
+                !b.session_id.trim() ||
+                !Array.isArray(b.records)
+              ) {
+                scopesComplete = false;
+                continue;
               }
-            }
-            if (scopeMap.size === 0) {
-              for (const s of req.sessions ?? []) {
-                if (s?.source && s?.session_id) {
-                  const k = `${req.machine_id}\0${s.source}\0${s.session_id}`;
-                  scopeMap.set(k, [req.machine_id, s.source, s.session_id]);
+              if (b.records.length > 0) {
+                const bk = `${req.machine_id}\0${b.source}\0${b.session_id}`;
+                scopeMap.set(bk, [req.machine_id, b.source, b.session_id]);
+                for (const rec of b.records) {
+                  accountedRecords++;
+                  if (!rec || typeof rec !== "object") {
+                    scopesComplete = false;
+                    continue;
+                  }
+                  const recSrc =
+                    typeof rec.source === "string" && rec.source.trim() ? rec.source : b.source;
+                  const recSid =
+                    typeof rec.session_id === "string" && rec.session_id.trim()
+                      ? rec.session_id
+                      : b.session_id;
+                  const rk = `${req.machine_id}\0${recSrc}\0${recSid}`;
+                  scopeMap.set(rk, [req.machine_id, recSrc, recSid]);
                 }
               }
             }
-            const scopesJson = JSON.stringify(Array.from(scopeMap.values()));
+            if (accountedRecords < (seg.max_doc ?? 0)) {
+              scopesComplete = false;
+            }
+            const scopesJson = scopesComplete ? JSON.stringify(Array.from(scopeMap.values())) : "[]";
             this.sql.exec(
               `INSERT INTO cas_segments
                (segment_id, segment_meta_json, max_doc, total_bytes, added_gen, added_ms, files_json, hotcache_key, hotcache_bytes, scopes_json)
@@ -1898,7 +1959,9 @@ export class MemexHubDO implements DurableObject {
         }
 
         const liveRows = this.sql
-          .exec<any>("SELECT segment_id, added_gen, files_json, hotcache_key, scopes_json FROM cas_segments")
+          .exec<any>(
+            "SELECT segment_id, added_gen, max_doc, files_json, hotcache_key, scopes_json FROM cas_segments",
+          )
           .toArray();
         const liveMap = new Map(liveRows.map((r) => [r.segment_id, r]));
         const allPresent = req.peer_ids.every((pid) => liveMap.has(pid));
@@ -1941,9 +2004,14 @@ export class MemexHubDO implements DurableObject {
                 (t.source !== "" && t.source === src && t.session_id === sid)),
           );
         const survivingScopeMap = new Map<string, [string, string, string]>();
+        const seenScopeOwners = new Set<string>();
         let allPeersHaveKnownScopes = true;
+        let anyPeerScopeTombstoned = false;
+        let peerScopesDisjoint = true;
+        let totalPeerDocs = 0;
         for (const pid of req.peer_ids) {
           const row = liveMap.get(pid)!;
+          totalPeerDocs += Number(row.max_doc ?? 0);
           let scopes: Array<[string, string, string]> = [];
           try {
             const parsed = JSON.parse(row.scopes_json ?? "[]");
@@ -1957,8 +2025,15 @@ export class MemexHubDO implements DurableObject {
           for (const sc of scopes) {
             if (!Array.isArray(sc) || sc.length !== 3) continue;
             const [m, src, sid] = sc;
-            if (!isScopeTombstoned(m, src, sid, row.added_gen)) {
-              survivingScopeMap.set(`${m}\0${src}\0${sid}`, [m, src, sid]);
+            const sk = `${m}\0${src}\0${sid}`;
+            if (seenScopeOwners.has(sk)) {
+              peerScopesDisjoint = false;
+            }
+            seenScopeOwners.add(sk);
+            if (isScopeTombstoned(m, src, sid, row.added_gen)) {
+              anyPeerScopeTombstoned = true;
+            } else {
+              survivingScopeMap.set(sk, [m, src, sid]);
             }
           }
         }
@@ -1979,6 +2054,20 @@ export class MemexHubDO implements DurableObject {
             return jsonResponse(
               {
                 error: "non-empty merged_segment rejected: every scope in selected peers is tombstoned",
+                retryable: false,
+              },
+              409,
+            );
+          }
+          if (
+            allPeersHaveKnownScopes &&
+            !anyPeerScopeTombstoned &&
+            peerScopesDisjoint &&
+            req.merged_segment.max_doc < totalPeerDocs
+          ) {
+            return jsonResponse(
+              {
+                error: `merged_segment max_doc (${req.merged_segment.max_doc}) drops documents from untombstoned disjoint peers (expected >= ${totalPeerDocs})`,
                 retryable: false,
               },
               409,
@@ -2833,6 +2922,21 @@ async function sha256HexBytes(buf: ArrayBuffer): Promise<string> {
   return Array.from(new Uint8Array(hash))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+async function sha256HexR2Object(obj: R2ObjectBody): Promise<string> {
+  // Use Cloudflare's streaming `crypto.DigestStream` when available to avoid double-buffering
+  // large objects inside the 128 MB Worker isolate limit; fall back to `arrayBuffer()` in tests.
+  const DigestStreamCtor = (crypto as unknown as { DigestStream?: new (alg: string) => WritableStream & { digest: Promise<ArrayBuffer> } }).DigestStream;
+  if (DigestStreamCtor && obj.body) {
+    const ds = new DigestStreamCtor("SHA-256");
+    await obj.body.pipeTo(ds);
+    const hash = await ds.digest;
+    return Array.from(new Uint8Array(hash))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  return sha256HexBytes(await obj.arrayBuffer());
 }
 
 async function readJsonBody(request: Request): Promise<any> {
