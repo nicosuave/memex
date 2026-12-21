@@ -20,9 +20,6 @@ export interface Env {
   MEMEX_HUB: DurableObjectNamespace;
   MEMEX_R2: R2Bucket;
   BOOTSTRAP_ADMIN_TOKEN?: string;
-  MODAL_COMPACT_URL?: string;
-  MODAL_EMBED_URL?: string;
-  MODAL_WEBHOOK_SECRET?: string;
 }
 
 type TokenRole = "admin" | "sandbox" | "read";
@@ -36,8 +33,6 @@ type TokenRow = {
   revoked_ms: number | null;
 };
 
-const COMPACTION_TRIGGER_SMALL = 8;
-const COMPACTION_KEEP_LARGEST = 3;
 const DEFAULT_GC_GRACE_MS = 15 * 60 * 1000;
 const ORPHAN_UPLOAD_GRACE_MS = 15 * 60 * 1000;
 const RECORD_LOG_INLINE_MAX_BYTES = 256 * 1024;
@@ -56,7 +51,7 @@ function tenantKey(tenant: string, relKey: string): string {
 }
 
 export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const tenant = sanitizeTenant(url.searchParams.get("tenant"));
     if (!tenant) {
@@ -77,27 +72,7 @@ export default {
     const doHeaders = new Headers(request.headers);
     doHeaders.set("X-Memex-Tenant", tenant);
     const forwarded = new Request(request, { headers: doHeaders });
-    const resp = await stub.fetch(forwarded);
-
-    // Non-blocking Modal webhook trigger if the DO flagged compaction or embedding backfill.
-    if (resp.headers.get("X-Memex-Trigger-Compact") === "1" && env.MODAL_COMPACT_URL) {
-      ctx.waitUntil(
-        fireModalWebhook(env.MODAL_COMPACT_URL, env.MODAL_WEBHOOK_SECRET, {
-          tenant,
-          action: "compact",
-        }),
-      );
-    }
-    if (resp.headers.get("X-Memex-Trigger-Embed") === "1" && env.MODAL_EMBED_URL) {
-      ctx.waitUntil(
-        fireModalWebhook(env.MODAL_EMBED_URL, env.MODAL_WEBHOOK_SECRET, {
-          tenant,
-          action: "embed",
-        }),
-      );
-    }
-
-    return resp;
+    return stub.fetch(forwarded);
   },
 };
 
@@ -1708,23 +1683,10 @@ export class MemexHubDO implements DurableObject {
         }
         this.sql.exec("DELETE FROM blob_reservations WHERE expires_ms <= ?", commitNow);
 
-        // Trigger compaction only when small segments (excluding the 3 largest) exceed threshold
-        const segBytes = this.sql
-          .exec<{ total_bytes: number }>("SELECT total_bytes FROM cas_segments ORDER BY total_bytes DESC")
-          .toArray()
-          .map((r) => r.total_bytes);
-        const totalBytes = segBytes.reduce((a, b) => a + b, 0);
-        const smallCeiling = Math.max(1, Math.ceil(totalBytes * 0.05));
-        const smallCount = segBytes.slice(COMPACTION_KEEP_LARGEST).filter((b) => b < smallCeiling).length;
-
-        const respHeaders = new Headers({ "Content-Type": "application/json" });
-        if (smallCount > COMPACTION_TRIGGER_SMALL) {
-          respHeaders.set("X-Memex-Trigger-Compact", "1");
-        }
-        if (recordsIndexed > 0 && (!req.vector_shard || (req.vector_shard.vector_count ?? 0) < recordsIndexed)) {
-          respHeaders.set("X-Memex-Trigger-Embed", "1");
-        }
-        return new Response(payloadJson, { status: 200, headers: respHeaders });
+        return new Response(payloadJson, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
       } finally {
         releasePushReservation();
       }
@@ -2697,16 +2659,6 @@ function randomHex(bytes: number): string {
   return Array.from(arr)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
-}
-
-async function fireModalWebhook(url: string, secret: string | undefined, payload: unknown) {
-  try {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (secret) headers["Authorization"] = `Bearer ${secret}`;
-    await fetch(url, { method: "POST", headers, body: JSON.stringify(payload) });
-  } catch {
-    // Best-effort non-blocking trigger; scheduled Modal cron acts as safety net.
-  }
 }
 
 async function readJsonBody(request: Request): Promise<any> {

@@ -1853,6 +1853,13 @@ impl HubInner {
             Err(err) => Err(err),
         };
 
+        // Checkpoint SQLite WAL BEFORE replying 200 OK when volume sync is enabled so
+        // volume-backed deployments (e.g. Modal Volumes v2) never expose uncommitted WAL frames
+        // after an acknowledged push.
+        if proj_res.is_ok() && volume_sync_enabled() {
+            self.checkpoint_sqlite_for_volume();
+        }
+
         let mut needs_post_commit_maintenance = false;
         for item in prepared {
             match &proj_res {
@@ -2026,6 +2033,9 @@ impl Hub {
             inner
                 .catch_up_projections_locked()
                 .map_err(|e| anyhow!("hub startup projection recovery failed: {}", e.message))?;
+            if volume_sync_enabled() {
+                inner.checkpoint_sqlite_for_volume();
+            }
         }
 
         let (push_tx, push_rx) = std::sync::mpsc::sync_channel::<PushJob>(256);
@@ -2055,7 +2065,7 @@ impl Hub {
     /// Ensure at least one active token exists when auth is enabled, returning a newly
     /// bootstrapped admin token if created.
     pub fn ensure_bootstrap_token(&self) -> Result<Option<CreatedToken>> {
-        if !self.inner.auth_enabled {
+        if !self.inner.auth_enabled || env_bootstrap_token().is_some() {
             return Ok(None);
         }
         let conn = self.inner.db.lock().expect("hub db");
@@ -2064,6 +2074,13 @@ impl Hub {
             return Ok(Some(created));
         }
         Ok(None)
+    }
+
+    /// Checkpoint `hub.sqlite` and `analytics.sqlite` (`PRAGMA wal_checkpoint(TRUNCATE)`) so
+    /// volume-backed deployments (e.g. Modal Volumes v2) always snapshot self-contained SQLite
+    /// files without dangling `-wal` frames.
+    pub fn checkpoint_sqlite_for_volume(&self) {
+        self.inner.checkpoint_sqlite_for_volume();
     }
 
     pub fn create_token(
@@ -2227,6 +2244,9 @@ impl Hub {
             ],
         )
         .map_err(|e| ApiError::internal(e.into()))?;
+        if volume_sync_enabled() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
         Ok(())
     }
 
@@ -2390,6 +2410,20 @@ impl Hub {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or_else(|| ApiError::unauthorized("missing Bearer token"))?;
+        if let Some(expected) = env_bootstrap_token()
+            && constant_time_eq(header.as_bytes(), expected.as_bytes())
+        {
+            return Ok(Some(TokenRecord {
+                id: "bootstrap".to_string(),
+                name: "bootstrap-admin".to_string(),
+                role: TokenRole::Admin,
+                group: None,
+                machine_id: None,
+                created_ms: 0,
+                last_used_ms: None,
+                revoked_ms: None,
+            }));
+        }
         let conn = self.inner.db.lock().expect("hub db");
         let token = authenticate_token(&conn, header)
             .map_err(ApiError::internal)?
@@ -3196,6 +3230,9 @@ impl Hub {
             if !victims.is_empty() {
                 self.inner.catch_up_projections_locked()?;
             }
+            if volume_sync_enabled() {
+                self.inner.checkpoint_sqlite_for_volume();
+            }
         }
 
         Ok(report)
@@ -3548,22 +3585,88 @@ pub fn spawn_background(hub: Hub, listen: SocketAddr) -> Result<RunningHub> {
 
 /// Bind and serve the Memex Sync Hub until Ctrl-C / SIGTERM. `hub` already owns
 /// `<hub_dir>/serve.lock` on `HubInner`, which stays held until the server and commit worker exit.
+impl HubInner {
+    fn checkpoint_sqlite_for_volume(&self) {
+        if let Ok(conn) = self.db.lock() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        let an_db = analytics_path(&self.hub_paths.state);
+        if an_db.exists()
+            && let Ok(conn) = Connection::open(&an_db)
+        {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+}
+
+fn volume_sync_enabled() -> bool {
+    std::env::var("MEMEX_SYNC_VOLUME_SYNC")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn env_bootstrap_token() -> Option<String> {
+    std::env::var("MEMEX_HUB_BOOTSTRAP_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn serve_blocking(hub: Hub, listen: SocketAddr) -> Result<()> {
     if hub.inner._serve_lock.is_none() {
         bail!("cannot serve a hub opened in catalog-only mode");
     }
+    let shutdown_hub = hub.clone();
     super::store::block_on(async move {
         let listener = tokio::net::TcpListener::bind(listen)
             .await
             .with_context(|| format!("bind sync hub on {listen}"))?;
         let router = build_router(hub);
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+        let res = axum::serve(listener, router)
+            .with_graceful_shutdown(wait_for_shutdown_signal())
             .await
-            .context("serve sync hub")
+            .context("serve sync hub");
+        // Wait for any in-flight commit batch to finish, then checkpoint SQLite WAL cleanly
+        // on shutdown (critical for Modal Volumes v2 & Docker!).
+        {
+            let _guard = shutdown_hub.inner.write_lock.lock();
+            shutdown_hub.checkpoint_sqlite_for_volume();
+        }
+        res
     })
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[derive(Debug)]

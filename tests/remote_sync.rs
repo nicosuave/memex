@@ -4319,83 +4319,131 @@ console.log("ALL_PASS6_WORKER_PROBES_OK");
         }
     }
 
-    // 3. Modal `_effective_tenant` preservation + duplicate/blank `?tenant=` rejection (4.5)!
-    let modal_py = repo_root.join("deploy/modal/memex_worker.py");
+    // 3. Standalone Modal Hub (`deploy/modal/memex_hub.py`) + `MEMEX_HUB_BOOTSTRAP_TOKEN`
+    //    + `MEMEX_SYNC_VOLUME_SYNC=1` WAL-checkpoint durability!
+    {
+        let hub_home = tempfile::tempdir().unwrap();
+        let hub_root = hub_home.path().join("modal-hub");
+        let hub_claude = hub_home.path().join("claude");
+        let hub_codex = hub_home.path().join("codex");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = format!("127.0.0.1:{port}");
+        let url = format!("http://{addr}");
+        let env_tok = "mmx_modal_bootstrap_test_token_12345";
+        let mut child = memex_cmd(hub_home.path(), &hub_claude, &hub_codex)
+            .env("MEMEX_HUB_BOOTSTRAP_TOKEN", env_tok)
+            .env("MEMEX_SYNC_VOLUME_SYNC", "1")
+            .args([
+                "sync",
+                "serve",
+                "--listen",
+                &addr,
+                "--root",
+                hub_root.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let client = HubClient::new(&url, Some(env_tok.to_string())).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if client.health().is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            client.health().is_ok(),
+            "hub with MEMEX_HUB_BOOTSTRAP_TOKEN must start healthy"
+        );
+        client
+            .push(&HubPushRequest {
+                op_id: Some("op_modal_vol_sync_1".to_string()),
+                machine_id: "modal-test-mac".to_string(),
+                label: "modal-test-mac".to_string(),
+                group: None,
+                ephemeral: false,
+                expected_incarnation: None,
+                expected_revision: Some(0),
+                sessions: Vec::new(),
+                session_records: Vec::new(),
+                metadata: None,
+                vector_shard: None,
+            })
+            .unwrap();
+        let wal_path = hub_root.join("sync").join("hub").join("hub.sqlite-wal");
+        let wal_len = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len, 0,
+            "MEMEX_SYNC_VOLUME_SYNC=1 must truncate hub.sqlite-wal after commit"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    let modal_py = repo_root.join("deploy/modal/memex_hub.py");
     let py_check = format!(
         r#"
 import importlib.util, os, sys, types
 
 modal_stub = types.ModuleType("modal")
+seen_cls_kw = dict()
+seen_vol_kw = dict()
+seen_concurrent_kw = dict()
 class _StubApp:
     def __init__(self, *a, **kw): pass
-    def function(self, *a, **kw): return lambda fn: fn
+    def cls(self, *a, **kw):
+        seen_cls_kw.update(kw)
+        return lambda c: c
 class _StubImg:
     @classmethod
     def debian_slim(cls, *a, **kw): return cls()
     def apt_install(self, *a, **kw): return self
-    def pip_install(self, *a, **kw): return self
     def add_local_file(self, *a, **kw): return self
     def run_commands(self, *a, **kw): return self
 modal_stub.App = _StubApp
 modal_stub.Image = _StubImg
 modal_stub.Secret = types.SimpleNamespace(from_name=lambda *a, **kw: None)
-modal_stub.Volume = types.SimpleNamespace(from_name=lambda *a, **kw: None)
-modal_stub.Period = lambda *a, **kw: None
-modal_stub.Cron = lambda *a, **kw: None
-modal_stub.fastapi_endpoint = lambda *a, **kw: (lambda fn: fn)
+modal_stub.Volume = types.SimpleNamespace(from_name=lambda *a, **kw: seen_vol_kw.update(kw))
+modal_stub.concurrent = lambda *a, **kw: (seen_concurrent_kw.update(kw) or (lambda cls: cls))
+modal_stub.enter = lambda *a, **kw: (lambda fn: fn)
+modal_stub.exit = lambda *a, **kw: (lambda fn: fn)
+modal_stub.web_server = lambda *a, **kw: (lambda fn: fn)
 modal_stub.is_local = lambda: False
 sys.modules["modal"] = modal_stub
 
-fastapi_stub = types.ModuleType("fastapi")
-fastapi_stub.Header = lambda *a, **kw: None
-class _HTTPException(Exception):
-    def __init__(self, status_code, detail): self.status_code = status_code; self.detail = detail
-fastapi_stub.HTTPException = _HTTPException
-sys.modules["fastapi"] = fastapi_stub
-resp_stub = types.ModuleType("fastapi.responses")
-resp_stub.JSONResponse = lambda *a, **kw: None
-sys.modules["fastapi.responses"] = resp_stub
-
-os.environ["MEMEX_SYNC_URL"] = "https://sync.example.com?tenant=acme&color=blue"
-spec = importlib.util.spec_from_file_location("memex_worker", {modal_path})
+spec = importlib.util.spec_from_file_location("memex_hub", {modal_path})
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-assert mod._effective_tenant(None) == "acme"
-assert mod._tenant_state_dir(None) == "/data/memex/tenants/acme"
-assert mod._sync_url_for_tenant(None) == "https://sync.example.com?color=blue&tenant=acme"
-assert mod._effective_tenant("beta") == "beta"
-assert mod._sync_url_for_tenant("beta") == "https://sync.example.com?color=blue&tenant=beta"
-assert mod._sync_url_for_tenant("default") == "https://sync.example.com?color=blue"
-
-# Duplicate & blank tenant params MUST raise HTTPException(400)!
-for bad_url in [
-    "https://sync.example.com?tenant=acme&tenant=beta",
-    "https://sync.example.com?tenant=&color=blue",
-]:
-    os.environ["MEMEX_SYNC_URL"] = bad_url
-    try:
-        mod._effective_tenant(None)
-        raise AssertionError(f"expected 400 for {{bad_url}}")
-    except _HTTPException as exc:
-        assert exc.status_code == 400, exc.status_code
-
-print("MODAL_TENANT_OK")
+assert seen_cls_kw.get("max_containers") == 1, seen_cls_kw
+assert seen_vol_kw.get("version") == 2, seen_vol_kw
+assert seen_concurrent_kw.get("max_inputs", 0) >= 10, seen_concurrent_kw
+os.environ.pop("MEMEX_SYNC_MIRROR", None)
+assert mod._build_serve_cmd() == ["memex", "sync", "serve", "--listen", "0.0.0.0:8080", "--root", "/data/memex"]
+os.environ["MEMEX_SYNC_MIRROR"] = "s3://my-bucket/memex"
+assert mod._build_serve_cmd() == ["memex", "sync", "serve", "--listen", "0.0.0.0:8080", "--root", "/data/memex", "--mirror", "s3://my-bucket/memex"]
+print("MODAL_HUB_OK")
 "#,
         modal_path = serde_json::to_string(&modal_py.display().to_string()).unwrap()
     );
     let py_out = Command::new("python3")
         .args(["-c", &py_check])
         .output()
-        .expect("run python3 Modal tenant check");
+        .expect("run python3 Modal hub check");
     assert!(
         py_out.status.success(),
-        "Modal tenant check failed:\nstdout:\n{}\nstderr:\n{}",
+        "Modal hub check failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&py_out.stdout),
         String::from_utf8_lossy(&py_out.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&py_out.stdout).contains("MODAL_TENANT_OK"),
-        "expected MODAL_TENANT_OK marker"
+        String::from_utf8_lossy(&py_out.stdout).contains("MODAL_HUB_OK"),
+        "expected MODAL_HUB_OK marker"
     );
 }
