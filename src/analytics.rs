@@ -642,10 +642,10 @@ impl AnalyticsStore {
     }
 
     pub fn delete_source_path_prefix(&self, prefix: &str) -> Result<()> {
-        let like = format!("{prefix}%");
+        let prefix_chars = prefix.chars().count() as i64;
         let _rows_deleted = self.conn.execute(
-            "DELETE FROM sessions WHERE source_path LIKE ?1",
-            params![like],
+            "DELETE FROM sessions WHERE substr(source_path, 1, ?2) = ?1",
+            params![prefix, prefix_chars],
         )?;
         Ok(())
     }

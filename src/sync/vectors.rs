@@ -119,18 +119,29 @@ pub fn export_shard_for_records(paths: &Paths, records: &[Record]) -> Result<Opt
     }))
 }
 
+/// Outcome of importing one or more vector shards against the current local `SearchIndex`.
+#[derive(Debug, Clone, Default)]
+pub struct VectorImportReport {
+    pub imported: usize,
+    /// Shard indices (into the input slice) that were model/dimension compatible AND matched at
+    /// least one document in the current local `SearchIndex` (either newly added or already
+    /// embedded), so callers know which shards are satisfied vs. still awaiting records/model.
+    pub satisfied_indices: HashSet<usize>,
+}
+
 /// Import a remote `VectorShard` into the local `VectorIndex` for any local `SearchIndex`
 /// documents whose text hash matches (requiring exact model and dimension compatibility so an
 /// existing vector store—including legacy unnamed stores—is never silently wiped or mixed).
 pub fn import_shard(paths: &Paths, shard: &VectorShard) -> Result<usize> {
-    import_shards_batch(paths, std::slice::from_ref(shard))
+    Ok(import_shards_batch(paths, std::slice::from_ref(shard))?.imported)
 }
 
 /// Import multiple remote `VectorShard`s in a single pass and publish ONE `VectorIndex`
 /// generation (holding no lock itself—callers MUST hold `IngestLease::acquire_embedding`!).
-pub fn import_shards_batch(paths: &Paths, shards: &[VectorShard]) -> Result<usize> {
+pub fn import_shards_batch(paths: &Paths, shards: &[VectorShard]) -> Result<VectorImportReport> {
+    let mut report = VectorImportReport::default();
     if shards.is_empty() || !SearchIndex::exists(&paths.index) {
-        return Ok(0);
+        return Ok(report);
     }
 
     // Determine exact target model & dimensions from existing local VectorIndex if present,
@@ -138,18 +149,19 @@ pub fn import_shards_batch(paths: &Paths, shards: &[VectorShard]) -> Result<usiz
     let (target_model, target_dims) = if VectorIndex::exists(&paths.vectors) {
         let existing = VectorIndex::open(&paths.vectors)?;
         let Some(model) = existing.model().map(ToString::to_string) else {
-            return Ok(0);
+            return Ok(report);
         };
         (model, existing.dimensions())
     } else {
         let Some(first) = shards.iter().find(|s| !s.entries.is_empty()) else {
-            return Ok(0);
+            return Ok(report);
         };
         (first.model.clone(), first.dimensions)
     };
 
-    let mut lookup: HashMap<&str, &[f32]> = HashMap::new();
-    for shard in shards {
+    // Map content hash -> (embedding, list of compatible shard indices that provide it).
+    let mut lookup: HashMap<&str, (&[f32], Vec<usize>)> = HashMap::new();
+    for (idx, shard) in shards.iter().enumerate() {
         if shard.model != target_model || shard.dimensions != target_dims {
             continue;
         }
@@ -157,34 +169,44 @@ pub fn import_shards_batch(paths: &Paths, shards: &[VectorShard]) -> Result<usiz
             if e.embedding.len() == target_dims && e.embedding.iter().all(|v| v.is_finite()) {
                 lookup
                     .entry(e.hash.as_str())
-                    .or_insert(e.embedding.as_slice());
+                    .and_modify(|(_, owners)| {
+                        if owners.last().copied() != Some(idx) {
+                            owners.push(idx);
+                        }
+                    })
+                    .or_insert_with(|| (e.embedding.as_slice(), vec![idx]));
             }
         }
     }
     if lookup.is_empty() {
-        return Ok(0);
+        return Ok(report);
     }
 
     let index = SearchIndex::open_existing(&paths.index)?;
     let mut vectors =
         VectorIndex::open_or_create(&paths.vectors, target_dims, Some(&target_model))?;
     let mut imported = 0usize;
+    let mut matched_shards = HashSet::new();
     index.for_each_record(|record| {
-        if vectors.contains(record.doc_id) {
-            return Ok(());
-        }
         if let Some(hash) = vector_content_hash(&record)
-            && let Some(embedding) = lookup.get(hash.as_str())
+            && let Some((embedding, owners)) = lookup.get(hash.as_str())
         {
-            vectors.add(record.doc_id, embedding)?;
-            imported += 1;
+            for &owner in owners {
+                matched_shards.insert(owner);
+            }
+            if !vectors.contains(record.doc_id) {
+                vectors.add(record.doc_id, embedding)?;
+                imported += 1;
+            }
         }
         Ok(())
     })?;
     if imported > 0 {
         vectors.save()?;
     }
-    Ok(imported)
+    report.imported = imported;
+    report.satisfied_indices = matched_shards;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -222,7 +244,7 @@ mod tests {
         vec_a.add(7, &[0.25, 0.5, 0.75, 0.125]).unwrap();
         vec_a.save().unwrap();
 
-        let shard = export_shard_for_records(&paths_a, &[rec_a.clone()])
+        let shard = export_shard_for_records(&paths_a, std::slice::from_ref(&rec_a))
             .unwrap()
             .expect("expected exported shard");
         assert_eq!(shard.entries.len(), 1);

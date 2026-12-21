@@ -5,9 +5,7 @@
 use super::*;
 use crate::machine_identity::MachineIdentity;
 use crate::sync::cas::{
-    DEFAULT_GC_GRACE_MS, compact_cas, compact_cloud, list_cas_machines, list_cas_sessions,
-    load_cas_manifest, prune_cas, pull_from_cas, push_to_cas, push_to_cloud, push_vectors_to_cloud,
-    restore_from_cas, search_cas, search_cloud,
+    DEFAULT_GC_GRACE_MS, compact_cloud, push_to_cloud, push_vectors_to_cloud, search_cloud,
 };
 use crate::sync::client::{HubClient, is_hub_url};
 use crate::sync::hub::{Hub, HubPruneRequest, HubSearchRequest, serve_blocking};
@@ -33,12 +31,12 @@ pub(super) enum SyncCommand {
         #[command(subcommand)]
         action: SyncTokenCommand,
     },
-    /// Push local sessions and incremental deltas to a running hub (`http://`) or zero-server CAS bucket (`s3://`, `file://`)
+    /// Push local sessions and incremental deltas to a Cloudflare DO+R2 worker or `memex sync serve` hub (`http://`, `https://`)
     #[command(
-        after_help = "EXAMPLES:\n    memex sync push\n    MEMEX_SYNC_URL=s3://my-bucket/memex MEMEX_SYNC_GROUP=sandboxes memex sync push --ephemeral\n    MEMEX_SYNC_URL=http://hub:7742 MEMEX_SYNC_TOKEN=mmx_... memex sync push --ephemeral"
+        after_help = "EXAMPLES:\n    memex sync push\n    MEMEX_SYNC_URL=https://memex-sync.workers.dev MEMEX_SYNC_TOKEN=mmx_... memex sync push --ephemeral\n    MEMEX_SYNC_URL=http://hub:7742 MEMEX_SYNC_TOKEN=mmx_... memex sync push --ephemeral"
     )]
     Push(SyncPushArgs),
-    /// Compact small peer segments and GC expired retired segments in an S3/R2/file CAS index
+    /// Compact small peer segments and GC expired retired segments on a Cloudflare DO+R2 backend
     Compact(SyncCompactArgs),
     /// Export local embeddings as a content-addressed vector shard and upload/register it remotely
     PushVectors(SyncPushVectorsArgs),
@@ -157,7 +155,7 @@ pub(super) struct SyncPushArgs {
 
 #[derive(Args)]
 pub(super) struct SyncCompactArgs {
-    /// Remote CAS bucket (`s3://`, `file://`) or Cloudflare DO+R2 URL (`https://`, `http://`)
+    /// Remote Cloudflare DO+R2 URL (`https://`, `http://`)
     #[arg(long)]
     url: Option<String>,
     /// Bearer token for Cloudflare DO+R2 / hub authentication
@@ -432,24 +430,20 @@ pub(super) struct SyncPruneArgs {
     root: Option<PathBuf>,
 }
 
-fn resolve_sync_url(explicit: Option<&str>, config: &UserConfig) -> Result<String> {
-    explicit
+fn resolve_hub_url(explicit: Option<&str>, config: &UserConfig) -> Result<String> {
+    let url = explicit
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToString::to_string)
         .or_else(|| config.sync.resolved_url())
         .ok_or_else(|| {
             anyhow!(
-                "no sync URL configured; pass --url <http://...|s3://...|file://...>, set MEMEX_SYNC_URL, or add `[sync] url = \"...\"` to config.toml"
+                "no sync URL configured; pass --url <https://...|http://...>, set MEMEX_SYNC_URL, or add `[sync] url = \"...\"` to config.toml"
             )
-        })
-}
-
-fn resolve_hub_url(explicit: Option<&str>, config: &UserConfig) -> Result<String> {
-    let url = resolve_sync_url(explicit, config)?;
+        })?;
     if !is_hub_url(&url) {
         bail!(
-            "this command requires a running `memex sync serve` hub URL (http:// or https://), got {url:?}"
+            "Memex remote sync requires a Cloudflare DO+R2 worker or `memex sync serve` hub URL (http:// or https://), got {url:?}"
         );
     }
     Ok(url)
@@ -497,7 +491,7 @@ pub(super) fn run_remote_search_from_cli(
 ) -> Result<()> {
     let paths = Paths::new(root)?;
     let config = UserConfig::load(&paths)?;
-    let url = resolve_sync_url(None, &config)?;
+    let url = resolve_hub_url(None, &config)?;
     let token = resolve_token(None, &config);
     let since = since.as_deref().map(parse_ts_ms).transpose()?;
     let until = until.as_deref().map(parse_ts_ms).transpose()?;
@@ -515,18 +509,12 @@ pub(super) fn run_remote_search_from_cli(
         until,
         limit,
     };
-    let report = if is_hub_url(&url) {
-        let client = HubClient::new(&url, token)?;
-        if client.is_cloud_backend()? {
-            let (report, _stats) = search_cloud(&paths, &client, &req)?;
-            report
-        } else {
-            client.search(&req)?
-        }
-    } else {
-        let store = RemoteStore::open(&url)?;
-        let (report, _stats) = search_cas(&paths, &store, &req)?;
+    let client = HubClient::new(&url, token)?;
+    let report = if client.is_cloud_backend()? {
+        let (report, _stats) = search_cloud(&paths, &client, &req)?;
         report
+    } else {
+        client.search(&req)?
     };
 
     for warning in &report.warnings {
@@ -687,7 +675,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
         SyncCommand::Push(args) => {
             let paths = Paths::new(args.root)?;
             let config = UserConfig::load(&paths)?;
-            let url = resolve_sync_url(args.url.as_deref(), &config)?;
+            let url = resolve_hub_url(args.url.as_deref(), &config)?;
             let token = resolve_token(args.token, &config);
             if !args.no_index {
                 run_local_index(&paths, &config)?;
@@ -699,17 +687,13 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
                 raw_only: args.raw_only,
                 dry_run: args.dry_run,
                 settle_secs: 0,
+                skip_fingerprint_advance: args.no_index,
             };
-            let report = if is_hub_url(&url) {
-                let client = HubClient::new(&url, token)?;
-                if client.is_cloud_backend()? {
-                    push_to_cloud(&paths, &config, &client, &options)?
-                } else {
-                    push_to_hub(&paths, &config, &client, &options)?
-                }
+            let client = HubClient::new(&url, token)?;
+            let report = if client.is_cloud_backend()? {
+                push_to_cloud(&paths, &config, &client, &options)?
             } else {
-                let store = RemoteStore::open(&url)?;
-                push_to_cas(&paths, &config, &store, &options, !options.ephemeral)?
+                push_to_hub(&paths, &config, &client, &options)?
             };
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -767,19 +751,19 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
         SyncCommand::Compact(args) => {
             let paths = Paths::new(args.root)?;
             let config = UserConfig::load(&paths)?;
-            let url = resolve_sync_url(args.url.as_deref(), &config)?;
+            let url = resolve_hub_url(args.url.as_deref(), &config)?;
             let token = resolve_token(args.token, &config);
             let grace_ms = args
                 .gc_grace_secs
                 .map(|s| (s as i64).saturating_mul(1000))
                 .unwrap_or(DEFAULT_GC_GRACE_MS);
-            let report = if is_hub_url(&url) {
-                let client = HubClient::new(&url, token)?;
-                compact_cloud(&client, args.force, grace_ms)?
-            } else {
-                let store = RemoteStore::open(&url)?;
-                compact_cas(&store, args.force, grace_ms)?
-            };
+            let client = HubClient::new(&url, token)?;
+            if !client.is_cloud_backend()? {
+                bail!(
+                    "`memex sync compact` is only needed for Cloudflare DO+R2 backends; `memex sync serve` compacts its Tantivy index automatically in-process"
+                );
+            }
+            let report = compact_cloud(&client, args.force, grace_ms)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -854,7 +838,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
         SyncCommand::Search(args) => {
             let paths = Paths::new(args.root)?;
             let config = UserConfig::load(&paths)?;
-            let url = resolve_sync_url(args.url.as_deref(), &config)?;
+            let url = resolve_hub_url(args.url.as_deref(), &config)?;
             let token = resolve_token(args.token, &config);
             let since = args.since.as_deref().map(parse_ts_ms).transpose()?;
             let until = args.until.as_deref().map(parse_ts_ms).transpose()?;
@@ -871,18 +855,12 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
                 until,
                 limit: args.limit,
             };
-            let report = if is_hub_url(&url) {
-                let client = HubClient::new(&url, token)?;
-                if client.is_cloud_backend()? {
-                    let (report, _stats) = search_cloud(&paths, &client, &req)?;
-                    report
-                } else {
-                    client.search(&req)?
-                }
-            } else {
-                let store = RemoteStore::open(&url)?;
-                let (report, _stats) = search_cas(&paths, &store, &req)?;
+            let client = HubClient::new(&url, token)?;
+            let report = if client.is_cloud_backend()? {
+                let (report, _stats) = search_cloud(&paths, &client, &req)?;
                 report
+            } else {
+                client.search(&req)?
             };
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -927,29 +905,17 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
         SyncCommand::Sessions(args) => {
             let paths = Paths::new(args.root)?;
             let config = UserConfig::load(&paths)?;
-            let url = resolve_sync_url(args.url.as_deref(), &config)?;
+            let url = resolve_hub_url(args.url.as_deref(), &config)?;
             let token = resolve_token(args.token, &config);
-            let rows = if is_hub_url(&url) {
-                let client = HubClient::new(&url, token)?;
-                let source_str = args.source.map(|s| s.storage_labels()[0]);
-                client.sessions(
-                    args.machine.first().map(String::as_str),
-                    args.group.as_deref(),
-                    source_str,
-                    args.project.as_deref(),
-                    args.limit,
-                )?
-            } else {
-                let store = RemoteStore::open(&url)?;
-                list_cas_sessions(
-                    &store,
-                    &args.machine,
-                    args.group.as_deref(),
-                    args.source,
-                    args.project.as_deref(),
-                    args.limit,
-                )?
-            };
+            let client = HubClient::new(&url, token)?;
+            let source_str = args.source.map(|s| s.storage_labels()[0]);
+            let rows = client.sessions(
+                args.machine.first().map(String::as_str),
+                args.group.as_deref(),
+                source_str,
+                args.project.as_deref(),
+                args.limit,
+            )?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             } else if rows.is_empty() {
@@ -980,15 +946,10 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
         SyncCommand::Machines(args) => {
             let paths = Paths::new(args.root)?;
             let config = UserConfig::load(&paths)?;
-            let url = resolve_sync_url(args.url.as_deref(), &config)?;
+            let url = resolve_hub_url(args.url.as_deref(), &config)?;
             let token = resolve_token(args.token, &config);
-            let report = if is_hub_url(&url) {
-                let client = HubClient::new(&url, token)?;
-                client.machines(args.group.as_deref(), args.expand)?
-            } else {
-                let store = RemoteStore::open(&url)?;
-                list_cas_machines(&store, args.group.as_deref(), args.expand)?
-            };
+            let client = HubClient::new(&url, token)?;
+            let report = client.machines(args.group.as_deref(), args.expand)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1028,7 +989,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
         SyncCommand::Restore(args) => {
             let paths = Paths::new(args.root)?;
             let config = UserConfig::load(&paths)?;
-            let url = resolve_sync_url(args.url.as_deref(), &config)?;
+            let url = resolve_hub_url(args.url.as_deref(), &config)?;
             let token = resolve_token(args.token, &config);
             let opts = RestoreOptions {
                 session_id: args.session.as_deref(),
@@ -1037,13 +998,8 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
                 group: args.group.as_deref(),
                 dest: &args.to,
             };
-            let report = if is_hub_url(&url) {
-                let client = HubClient::new(&url, token)?;
-                restore_sessions_from_hub(&paths, &client, &opts)?
-            } else {
-                let store = RemoteStore::open(&url)?;
-                restore_from_cas(&paths, &store, &opts)?
-            };
+            let client = HubClient::new(&url, token)?;
+            let report = restore_sessions_from_hub(&paths, &client, &opts)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1061,7 +1017,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
         SyncCommand::Pull(args) => {
             let paths = Paths::new(args.root)?;
             let config = UserConfig::load(&paths)?;
-            let url = resolve_sync_url(args.url.as_deref(), &config)?;
+            let url = resolve_hub_url(args.url.as_deref(), &config)?;
             let token = resolve_token(args.token, &config);
             let options = PullOptions {
                 session_id: args.session,
@@ -1072,13 +1028,8 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
                 force: args.force,
                 dry_run: args.dry_run,
             };
-            let report = if is_hub_url(&url) {
-                let client = HubClient::new(&url, token)?;
-                pull_session_from_hub(&config, &client, &options)?
-            } else {
-                let store = RemoteStore::open(&url)?;
-                pull_from_cas(&config, &store, &options)?
-            };
+            let client = HubClient::new(&url, token)?;
+            let report = pull_session_from_hub(&config, &client, &options)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1124,7 +1075,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
                 ephemeral: bool,
                 pull_replica: bool,
                 url: Option<String>,
-                backend: &'static str,
+                backend: String,
                 hub_machines: Option<usize>,
                 hub_sessions: Option<usize>,
                 hub_record_log_seq: Option<i64>,
@@ -1141,7 +1092,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
                 ephemeral,
                 pull_replica: config.sync.pull_replica(),
                 url: url.clone(),
-                backend: "none",
+                backend: "none".to_string(),
                 hub_machines: None,
                 hub_sessions: None,
                 hub_record_log_seq: None,
@@ -1152,22 +1103,23 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
             };
 
             if let Some(url_str) = &url {
-                if is_hub_url(url_str) {
-                    out.backend = "hub";
-                    let client = HubClient::new(url_str, token)?;
-                    let health = client.health()?;
-                    out.hub_machines = Some(health.machines);
-                    out.hub_sessions = Some(health.sessions);
-                    out.hub_record_log_seq = Some(health.record_log_seq);
-                } else {
-                    out.backend = "s3-cas";
-                    let store = RemoteStore::open(url_str)?;
-                    if let Some((manifest, _)) = load_cas_manifest(&store)? {
-                        out.cas_generation = Some(manifest.generation);
-                        out.cas_segments = Some(manifest.segments.len());
-                        out.cas_tombstones = Some(manifest.tombstones.len());
-                        out.cas_retired_segments = Some(manifest.retired_segments.len());
-                    }
+                if !is_hub_url(url_str) {
+                    bail!(
+                        "unsupported sync URL {url_str:?}; expected http:// or https:// Cloudflare DO+R2 worker or `memex sync serve` hub"
+                    );
+                }
+                let client = HubClient::new(url_str, token)?;
+                let health = client.health()?;
+                let is_cloud = health.backend.as_deref() == Some("cloudflare-do-r2");
+                out.backend = health.backend.unwrap_or_else(|| "memex-hub".to_string());
+                out.hub_machines = Some(health.machines);
+                out.hub_sessions = Some(health.sessions);
+                out.hub_record_log_seq = Some(health.record_log_seq);
+                if is_cloud && let Ok(manifest) = client.cloud_index() {
+                    out.cas_generation = Some(manifest.generation);
+                    out.cas_segments = Some(manifest.segments.len());
+                    out.cas_tombstones = Some(manifest.tombstones.len());
+                    out.cas_retired_segments = Some(manifest.retired_segments.len());
                 }
             }
 
@@ -1212,7 +1164,7 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
             }
             let paths = Paths::new(args.root)?;
             let config = UserConfig::load(&paths)?;
-            let url = resolve_sync_url(args.url.as_deref(), &config)?;
+            let url = resolve_hub_url(args.url.as_deref(), &config)?;
             let token = resolve_token(args.token, &config);
             let req = HubPruneRequest {
                 machine: args.machine,
@@ -1223,13 +1175,8 @@ pub(super) fn run(command: SyncCommand) -> Result<()> {
                 force_sweep: args.force_sweep,
                 dry_run: args.dry_run,
             };
-            let report = if is_hub_url(&url) {
-                let client = HubClient::new(&url, token)?;
-                client.prune(&req)?
-            } else {
-                let store = RemoteStore::open(&url)?;
-                prune_cas(&store, &req)?
-            };
+            let client = HubClient::new(&url, token)?;
+            let report = client.prune(&req)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

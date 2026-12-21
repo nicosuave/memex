@@ -24,6 +24,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -36,6 +37,7 @@ app = modal.App("memex-worker")
 
 _LOCAL_BIN = os.environ.get("MEMEX_LINUX_BIN")
 _RELEASE_URL = os.environ.get("MEMEX_RELEASE_URL")
+_TENANT_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -50,10 +52,29 @@ elif _RELEASE_URL:
     image = image.run_commands(
         f"curl -fsSL '{_RELEASE_URL}' | tar -xz -C /usr/local/bin && chmod +x /usr/local/bin/memex && memex --version"
     )
+elif modal.is_local():
+    raise RuntimeError(
+        "Refusing to deploy memex_worker without a Linux `memex` binary: "
+        "set MEMEX_LINUX_BIN=/path/to/linux-memex or MEMEX_RELEASE_URL=https://.../memex.tar.gz"
+    )
 
 MEMEX_SECRET = modal.Secret.from_name("memex-sync")
 STATE_VOLUME = modal.Volume.from_name("memex-worker-state", create_if_missing=True)
 STATE_DIR = "/data/memex"
+
+
+def _sanitize_tenant(raw: str | None) -> str:
+    t = (raw or "default").strip()
+    if not t or not _TENANT_RE.match(t) or t in (".", ".."):
+        raise HTTPException(status_code=400, detail=f"invalid tenant name: {raw!r}")
+    return t
+
+
+def _tenant_state_dir(tenant: str | None) -> str:
+    # Isolate EVERY tenant (including "default") under sibling directories so a tenant named
+    # "state", "index", or "vectors" can never collide with default's Memex root directories!
+    safe = _sanitize_tenant(tenant)
+    return f"{STATE_DIR}/tenants/{safe}"
 
 
 def _verify_webhook_auth(authorization: str | None) -> None:
@@ -144,30 +165,31 @@ def run_replica_job(action: str, tenant: str | None = None) -> dict:
     (prevents concurrent LWW volume conflicts between embedding backfill and nightly dream runs).
     """
     STATE_VOLUME.reload()
-    tenant_dir = STATE_DIR if not tenant or tenant == "default" else f"{STATE_DIR}/{tenant}"
+    safe_tenant = _sanitize_tenant(tenant)
+    tenant_dir = _tenant_state_dir(safe_tenant)
     pull = _run_memex(
         ["sync", "pull-replica", "--json"],
         root_dir=tenant_dir,
-        tenant=tenant,
+        tenant=safe_tenant,
         extra_env={"MEMEX_SYNC_PULL_REPLICA": "1"},
     )
     if action == "embed":
         # Always run idempotent embed + push-vectors even if pull-replica returned 0 new rows,
         # so any previously interrupted embedding work finishes and publishes cleanly!
-        embed = _run_memex(["index", "embed"], root_dir=tenant_dir, tenant=tenant)
+        embed = _run_memex(["index", "embed"], root_dir=tenant_dir, tenant=safe_tenant)
         published = _run_memex(
             ["sync", "push-vectors", "--json"],
             root_dir=tenant_dir,
-            tenant=tenant,
+            tenant=safe_tenant,
         )
         STATE_VOLUME.commit()
         return {"action": "embed", "pull": pull, "embed": embed, "vector_shard": published}
     if action == "dream":
-        dream = _run_memex(["dream", "run"], root_dir=tenant_dir, tenant=tenant)
+        dream = _run_memex(["dream", "run"], root_dir=tenant_dir, tenant=safe_tenant)
         push = _run_memex(
             ["sync", "push", "--no-index", "--label", "modal-dream", "--json"],
             root_dir=tenant_dir,
-            tenant=tenant,
+            tenant=safe_tenant,
         )
         STATE_VOLUME.commit()
         return {"action": "dream", "pull": pull, "dream": dream, "push": push}
@@ -206,9 +228,10 @@ def compact_index(
 ) -> JSONResponse:
     """Authenticated webhook triggered by Cloudflare DO; returns 202 immediately via `.spawn()`."""
     _verify_webhook_auth(authorization)
+    tenant = _sanitize_tenant(payload.get("tenant"))
     call = run_compact_job.spawn(
         force=bool(payload.get("force", False)),
-        tenant=payload.get("tenant"),
+        tenant=tenant,
     )
     return JSONResponse({"enqueued": True, "call_id": call.object_id}, status_code=202)
 
@@ -221,5 +244,6 @@ def backfill_embeddings(
 ) -> JSONResponse:
     """Authenticated webhook triggered by Cloudflare DO; returns 202 immediately via `.spawn()`."""
     _verify_webhook_auth(authorization)
-    call = run_replica_job.spawn(action="embed", tenant=payload.get("tenant"))
+    tenant = _sanitize_tenant(payload.get("tenant"))
+    call = run_replica_job.spawn(action="embed", tenant=tenant)
     return JSONResponse({"enqueued": True, "call_id": call.object_id}, status_code=202)

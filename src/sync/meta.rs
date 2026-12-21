@@ -12,7 +12,7 @@ use crate::dream::store::DreamStore;
 use crate::machine::LOCAL_MACHINE_ID;
 use crate::session_meta::{SessionMetaStore, session_meta_path};
 use anyhow::Result;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -201,11 +201,50 @@ pub fn export_session_meta(paths: &Paths) -> Result<SessionMetaBundle> {
         }
     }
 
+    // Export persisted deletion tombstones (`clear_project` / `remove_tags`) so deletions sync!
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT kind, source, session_id, tag, deleted_at
+         FROM session_meta_tombstones
+         WHERE machine = ?1
+         ORDER BY kind, source, session_id, tag",
+    ) {
+        let rows = stmt.query_map(params![LOCAL_MACHINE_ID], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (kind, source, session_id, tag, deleted_at) = r?;
+            if kind == "project" {
+                projects.push(SyncedProjectOverride {
+                    source,
+                    session_id,
+                    project: String::new(),
+                    updated_at: deleted_at,
+                    deleted: true,
+                });
+            } else if kind == "tag" {
+                tags.push(SyncedSessionTag {
+                    source,
+                    session_id,
+                    tag,
+                    created_at: deleted_at,
+                    deleted: true,
+                });
+            }
+        }
+    }
+
     Ok(SessionMetaBundle { projects, tags })
 }
 
-/// Merge remote `session_projects` (LWW by `updated_at`) and `session_tags` (CRDT union)
-/// directly into local `state/session-metadata.sqlite`. Returns `(projects_merged, tags_merged)`.
+/// Merge remote `session_projects` (LWW by `updated_at`) and `session_tags` (CRDT with
+/// deletion tombstones) directly into local `state/session-metadata.sqlite`.
+/// Returns `(projects_merged, tags_merged)`.
 pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(usize, usize)> {
     if bundle.is_empty() {
         return Ok((0, 0));
@@ -227,8 +266,44 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
                  WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND updated_at <= ?4",
                 params![LOCAL_MACHINE_ID, p.source, p.session_id, p.updated_at],
             )?;
+            let still_live: bool = tx
+                .query_row(
+                    "SELECT 1 FROM session_projects
+                     WHERE machine = ?1 AND source = ?2 AND session_id = ?3",
+                    params![LOCAL_MACHINE_ID, p.source, p.session_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !still_live {
+                tx.execute(
+                    "INSERT INTO session_meta_tombstones(machine, kind, source, session_id, tag, deleted_at)
+                     VALUES(?1, 'project', ?2, ?3, '', ?4)
+                     ON CONFLICT(machine, kind, source, session_id, tag) DO UPDATE SET
+                        deleted_at = MAX(session_meta_tombstones.deleted_at, excluded.deleted_at)",
+                    params![LOCAL_MACHINE_ID, p.source, p.session_id, p.updated_at],
+                )?;
+            }
             projects_merged += deleted;
         } else {
+            let tomb_ts: Option<i64> = tx
+                .query_row(
+                    "SELECT deleted_at FROM session_meta_tombstones
+                     WHERE machine = ?1 AND kind = 'project' AND source = ?2 AND session_id = ?3 AND tag = ''",
+                    params![LOCAL_MACHINE_ID, p.source, p.session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if tomb_ts.is_some_and(|dt| dt >= p.updated_at) {
+                continue;
+            }
+            if tomb_ts.is_some() {
+                tx.execute(
+                    "DELETE FROM session_meta_tombstones
+                     WHERE machine = ?1 AND kind = 'project' AND source = ?2 AND session_id = ?3 AND tag = ''",
+                    params![LOCAL_MACHINE_ID, p.source, p.session_id],
+                )?;
+            }
             let changed = tx.execute(
                 "INSERT INTO session_projects(machine, source, session_id, project, updated_at)
                  VALUES(?1, ?2, ?3, ?4, ?5)
@@ -257,11 +332,50 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
                  WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND tag = ?4 AND created_at <= ?5",
                 params![LOCAL_MACHINE_ID, t.source, t.session_id, t.tag, t.created_at],
             )?;
+            let still_live: bool = tx
+                .query_row(
+                    "SELECT 1 FROM session_tags
+                     WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND tag = ?4",
+                    params![LOCAL_MACHINE_ID, t.source, t.session_id, t.tag],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !still_live {
+                tx.execute(
+                    "INSERT INTO session_meta_tombstones(machine, kind, source, session_id, tag, deleted_at)
+                     VALUES(?1, 'tag', ?2, ?3, ?4, ?5)
+                     ON CONFLICT(machine, kind, source, session_id, tag) DO UPDATE SET
+                        deleted_at = MAX(session_meta_tombstones.deleted_at, excluded.deleted_at)",
+                    params![LOCAL_MACHINE_ID, t.source, t.session_id, t.tag, t.created_at],
+                )?;
+            }
             tags_merged += deleted;
         } else {
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO session_tags(machine, source, session_id, tag, created_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
+            let tomb_ts: Option<i64> = tx
+                .query_row(
+                    "SELECT deleted_at FROM session_meta_tombstones
+                     WHERE machine = ?1 AND kind = 'tag' AND source = ?2 AND session_id = ?3 AND tag = ?4",
+                    params![LOCAL_MACHINE_ID, t.source, t.session_id, t.tag],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if tomb_ts.is_some_and(|dt| dt >= t.created_at) {
+                continue;
+            }
+            if tomb_ts.is_some() {
+                tx.execute(
+                    "DELETE FROM session_meta_tombstones
+                     WHERE machine = ?1 AND kind = 'tag' AND source = ?2 AND session_id = ?3 AND tag = ?4",
+                    params![LOCAL_MACHINE_ID, t.source, t.session_id, t.tag],
+                )?;
+            }
+            let changed = tx.execute(
+                "INSERT INTO session_tags(machine, source, session_id, tag, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(machine, source, session_id, tag) DO UPDATE SET
+                    created_at = excluded.created_at
+                 WHERE excluded.created_at > session_tags.created_at",
                 params![
                     LOCAL_MACHINE_ID,
                     t.source,
@@ -270,7 +384,7 @@ pub fn merge_session_meta(paths: &Paths, bundle: &SessionMetaBundle) -> Result<(
                     t.created_at
                 ],
             )?;
-            tags_merged += inserted;
+            tags_merged += changed;
         }
     }
     tx.commit()?;

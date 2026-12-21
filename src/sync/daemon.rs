@@ -8,17 +8,14 @@
 //! - When `[sync] pull_replica = true` (for persistent offline workstations), the same worker
 //!   also pulls new `GET /v1/records?since=<seq>` entries into the local index.
 
-use super::cas::{
-    DEFAULT_GC_GRACE_MS, compact_cas, load_cas_manifest, needs_cas_compaction, push_to_cas,
-    push_to_cloud,
-};
+use super::cas::push_to_cloud;
 use super::client::{HubClient, is_hub_url};
 use super::hub::{Hub, RunningHub, spawn_background};
 use super::push::{PushOptions, push_to_hub};
 use super::replica::pull_replica;
 use super::store::RemoteStore;
 use crate::config::{Paths, UserConfig};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,50 +122,35 @@ fn run_sync_worker(paths: &Paths, url: &str, interval: Duration, shutdown: &Atom
 }
 
 fn run_one_cycle(paths: &Paths, url: &str) -> Result<()> {
+    if !is_hub_url(url) {
+        bail!(
+            "unsupported sync URL {url:?}; daemon sync requires an http:// or https:// Cloudflare DO+R2 worker or `memex sync serve` hub"
+        );
+    }
     let config = UserConfig::load(paths)?;
     let label = config.sync.resolved_label();
     let ephemeral = config.sync.is_ephemeral();
 
-    if is_hub_url(url) {
-        let client = HubClient::new(url, config.sync.resolved_token())?;
-        let is_cloud = client.is_cloud_backend().unwrap_or(false);
-        if config.sync.auto_push() {
-            let options = PushOptions {
-                label: label.clone(),
-                group: config.sync.resolved_group(),
-                ephemeral,
-                raw_only: false,
-                dry_run: false,
-                settle_secs: 60,
-            };
-            if is_cloud {
-                let _ = push_to_cloud(paths, &config, &client, &options)?;
-            } else {
-                let _ = push_to_hub(paths, &config, &client, &options)?;
-            }
+    let client = HubClient::new(url, config.sync.resolved_token())?;
+    let is_cloud = client.is_cloud_backend().unwrap_or(false);
+    if config.sync.auto_push() {
+        let options = PushOptions {
+            label: label.clone(),
+            group: config.sync.resolved_group(),
+            ephemeral,
+            raw_only: false,
+            dry_run: false,
+            settle_secs: 60,
+            skip_fingerprint_advance: false,
+        };
+        if is_cloud {
+            let _ = push_to_cloud(paths, &config, &client, &options)?;
+        } else {
+            let _ = push_to_hub(paths, &config, &client, &options)?;
         }
-        if config.sync.pull_replica() {
-            let _ = pull_replica(paths, &client, ephemeral, label.as_deref())?;
-        }
-    } else {
-        let store = RemoteStore::open(url)?;
-        if config.sync.auto_push() {
-            let options = PushOptions {
-                label,
-                group: config.sync.resolved_group(),
-                ephemeral,
-                raw_only: false,
-                dry_run: false,
-                settle_secs: 60,
-            };
-            let _ = push_to_cas(paths, &config, &store, &options, true)?;
-        }
-        if !ephemeral
-            && let Some((manifest, _)) = load_cas_manifest(&store)?
-            && needs_cas_compaction(&manifest)
-        {
-            let _ = compact_cas(&store, false, DEFAULT_GC_GRACE_MS);
-        }
+    }
+    if config.sync.pull_replica() {
+        let _ = pull_replica(paths, &client, ephemeral, label.as_deref())?;
     }
 
     Ok(())

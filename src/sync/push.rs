@@ -19,7 +19,7 @@
 use super::client::HubClient;
 use super::hub::{HUB_PATH_PREFIX, HubPushRequest, HubSessionRecords};
 use super::manifest::{ArchivedChunk, ArchivedFile, ArchivedSession};
-use super::store::RemoteStore;
+use super::vectors::{VectorShardRef, export_shard_for_records, vector_shard_key};
 use crate::analytics::{AnalyticsStore, SessionKindFilter, analytics_path};
 use crate::config::{Paths, UserConfig};
 use crate::index::SearchIndex;
@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -41,7 +41,7 @@ use std::time::UNIX_EPOCH;
 /// Compact an append-only file back into a single blob once it accumulates this many chunks.
 const MAX_APPEND_CHUNKS: usize = 64;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PushOptions {
     pub label: Option<String>,
     pub group: Option<String>,
@@ -51,6 +51,9 @@ pub struct PushOptions {
     /// Defer actively-written files whose mtime is newer than `now - settle_secs` (used by
     /// background daemon ticks to avoid churning streaming transcripts). `0` for explicit CLI push.
     pub settle_secs: u64,
+    /// When `true` (e.g. CLI `--no-index`), do not advance `hub_session_fingerprints` /
+    /// `hub_session_pushed_ids` because local indexed records may lag behind the file on disk.
+    pub skip_fingerprint_advance: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -89,6 +92,41 @@ pub(super) struct CachedRawFile {
     /// Exact serialized backup length (for SQLite this is the online backup length, NOT `db+wal+shm` stat_size).
     pub(super) raw_size: u64,
     pub(super) compressed_size: u64,
+    /// Set only when upgraded from a legacy 4-tuple entry where SQLite `raw_size` was not stored separately.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) legacy_raw_size_unverified: bool,
+}
+
+fn deserialize_raw_files<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<String, CachedRawFile>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        V2(CachedRawFile),
+        Legacy(u64, i64, String, u64),
+    }
+    let raw = HashMap::<String, Entry>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(k, v)| {
+            let entry = match v {
+                Entry::V2(c) => c,
+                Entry::Legacy(stat_size, mtime_ms, sha256, compressed_size) => CachedRawFile {
+                    stat_size,
+                    mtime_ms,
+                    sha256,
+                    raw_size: stat_size,
+                    compressed_size,
+                    legacy_raw_size_unverified: true,
+                },
+            };
+            (k, entry)
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,12 +142,12 @@ pub(super) struct AppendFileState {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct TargetPushState {
-    /// Remote server epoch (`HubHealth.server_epoch` / `CasIndexManifest.server_epoch`).
+    /// Remote server epoch (`HubHealth.server_epoch`).
     /// When the remote changes epoch (wiped/recreated), local push state is automatically reset.
     #[serde(default)]
     pub(super) server_epoch: Option<String>,
     /// Cached whole-file & SQLite snapshot descriptors keyed by `origin_path`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_raw_files")]
     pub(super) raw_files: HashMap<String, CachedRawFile>,
     /// Cached append-only chunk state for `.jsonl`/`.ndjson` transcripts.
     #[serde(default)]
@@ -121,9 +159,30 @@ pub(super) struct TargetPushState {
     #[serde(default)]
     pub(super) hub_session_pushed_ids: HashMap<String, Vec<String>>,
     /// Digest of the last corpus + metadata pushed to this target; when unchanged, idle ticks do
-    /// 0 network calls and 0 writes to `push-state.json`.
+    /// 0 network writes and 0 writes to `push-state.json`.
     #[serde(default)]
     pub(super) last_hub_corpus_digest: Option<String>,
+    /// In-flight `(corpus_digest, unique_op_id)` persisted before the HTTP push so retries reuse
+    /// the exact `op_id`, while distinct state transitions (including `A -> B -> A`) always mint
+    /// a fresh `op_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_op: Option<(String, String)>,
+}
+
+/// Return the existing `op_id` if retrying an uncommitted push for `corpus_digest`, or mint
+/// a fresh unique UUIDv7 `op_id` for a new state transition (supporting `A -> B -> A`).
+pub(super) fn next_or_reuse_op_id(
+    target_state: &mut TargetPushState,
+    corpus_digest: &str,
+) -> String {
+    if let Some((ref pending_digest, ref pending_id)) = target_state.pending_op
+        && pending_digest == corpus_digest
+    {
+        return pending_id.clone();
+    }
+    let op_id = format!("op_{}", uuid::Uuid::now_v7().simple());
+    target_state.pending_op = Some((corpus_digest.to_string(), op_id.clone()));
+    op_id
 }
 
 pub(super) struct PushLock {
@@ -156,18 +215,18 @@ pub(super) fn load_push_state(paths: &Paths) -> PushState {
         .unwrap_or_default()
 }
 
-pub(super) fn save_push_state(paths: &Paths, state: &PushState) {
+pub(super) fn save_push_state(paths: &Paths, state: &PushState) -> Result<()> {
     let sync_dir = paths.root.join("sync");
-    if fs::create_dir_all(&sync_dir).is_err() {
-        return;
-    }
+    fs::create_dir_all(&sync_dir).with_context(|| format!("create {}", sync_dir.display()))?;
     let target = sync_dir.join("push-state.json");
-    if let Ok(json) = serde_json::to_vec(state)
-        && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&sync_dir)
-        && tmp.write_all(&json).is_ok()
-    {
-        let _ = tmp.persist(target);
-    }
+    let json = serde_json::to_vec(state)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&sync_dir)?;
+    tmp.write_all(&json)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&target)
+        .map_err(|e| e.error)
+        .with_context(|| format!("persist {}", target.display()))?;
+    Ok(())
 }
 
 /// Prepared local transcript/database file ready for upload (cached, delta-chunked, or full).
@@ -195,17 +254,12 @@ pub(super) struct CollectedFile {
     pub(super) is_append_only: bool,
 }
 
-/// Shared blob storage sink used by `push_to_hub`, `push_to_cas`, and `push_to_cloud`.
-pub(super) enum BlobSink<'a> {
-    Hub(&'a HubClient),
-    Store(&'a RemoteStore),
-}
-
-/// Shared delta-chunk + whole-blob upload pipeline across Hub, S3/R2 CAS, and Cloudflare DO+R2.
-/// Deduplicates existence checks, handles wiped-remote whole-file fallbacks, compresses in parallel,
-/// uploads missing blobs/chunks, updates `target_state`, and returns sorted `ArchivedSession`s.
+/// Shared delta-chunk + whole-blob upload pipeline across `memex sync serve` Hub and
+/// Cloudflare DO+R2. Deduplicates existence checks, handles wiped-remote whole-file fallbacks,
+/// compresses in parallel, uploads missing blobs/chunks, updates `target_state`, and returns
+/// sorted `ArchivedSession`s.
 pub(super) fn upload_and_record_files(
-    sink: BlobSink<'_>,
+    client: &HubClient,
     collected_files: Vec<CollectedFile>,
     mut sessions_by_key: BTreeMap<(String, String), ArchivedSession>,
     target_state: &mut TargetPushState,
@@ -231,22 +285,10 @@ pub(super) fn upload_and_record_files(
     let missing_set: HashSet<String> = if dry_run {
         unique_shas
     } else {
-        match sink {
-            BlobSink::Hub(client) => client
-                .check_blobs(unique_shas.into_iter().collect())?
-                .into_iter()
-                .collect(),
-            BlobSink::Store(store) => {
-                let sha_list: Vec<String> = unique_shas.into_iter().collect();
-                let keys: Vec<String> = sha_list.iter().map(|s| format!("blobs/{s}.zst")).collect();
-                let heads = store.head_many_concurrent(keys, 32)?;
-                sha_list
-                    .into_iter()
-                    .zip(heads)
-                    .filter_map(|(sha, sz)| sz.is_none().then_some(sha))
-                    .collect()
-            }
-        }
+        client
+            .check_blobs(unique_shas.into_iter().collect())?
+            .into_iter()
+            .collect()
     };
 
     enum UploadSource {
@@ -288,7 +330,6 @@ pub(super) fn upload_and_record_files(
         tail_sha: String,
     }
     let mut reuploaded_whole: HashMap<String, (String, u64, u64, String)> = HashMap::new();
-    let mut store_uploads: Vec<(String, Bytes)> = Vec::new();
 
     if !reupload_whole_paths.is_empty() {
         let items: Vec<String> = reupload_whole_paths.into_iter().collect();
@@ -301,7 +342,7 @@ pub(super) fn upload_and_record_files(
                 let prefix_sha = sha.clone();
                 let compressed = zstd::encode_all(raw.as_slice(), 3)
                     .with_context(|| format!("compress {origin}"))?;
-                if !dry_run && let BlobSink::Hub(client) = sink {
+                if !dry_run {
                     client.put_blob(&sha, &compressed)?;
                 }
                 Ok(ReuploadedWhole {
@@ -315,9 +356,6 @@ pub(super) fn upload_and_record_files(
             .collect();
         for item in rebuilt? {
             let comp_len = item.comp_bytes.len() as u64;
-            if matches!(sink, BlobSink::Store(_)) {
-                store_uploads.push((format!("blobs/{}.zst", item.sha), item.comp_bytes));
-            }
             reuploaded_whole.insert(
                 item.origin,
                 (item.sha, item.raw_len, comp_len, item.tail_sha),
@@ -343,7 +381,7 @@ pub(super) fn upload_and_record_files(
             };
             let compressed =
                 zstd::encode_all(raw.as_slice(), 3).with_context(|| format!("compress {sha}"))?;
-            if !dry_run && let BlobSink::Hub(client) = sink {
+            if !dry_run {
                 client.put_blob(&sha, &compressed)?;
             }
             Ok((sha, Bytes::from(compressed)))
@@ -352,15 +390,6 @@ pub(super) fn upload_and_record_files(
     let mut uploaded_sizes: HashMap<String, u64> = HashMap::new();
     for (sha, bytes) in compressed_items? {
         uploaded_sizes.insert(sha.clone(), bytes.len() as u64);
-        if matches!(sink, BlobSink::Store(_)) {
-            store_uploads.push((format!("blobs/{sha}.zst"), bytes));
-        }
-    }
-    if !dry_run
-        && !store_uploads.is_empty()
-        && let BlobSink::Store(store) = sink
-    {
-        store.put_many_concurrent(store_uploads, 16)?;
     }
 
     for file in collected_files {
@@ -394,6 +423,7 @@ pub(super) fn upload_and_record_files(
                     sha256: sha.clone(),
                     raw_size: *raw_len,
                     compressed_size: *comp_len,
+                    legacy_raw_size_unverified: false,
                 },
             );
             if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
@@ -449,6 +479,7 @@ pub(super) fn upload_and_record_files(
                     sha256: chain_sha.clone(),
                     raw_size: file.raw_size,
                     compressed_size: total_comp,
+                    legacy_raw_size_unverified: false,
                 },
             );
             if let Some(session) = sessions_by_key.get_mut(&file.session_key) {
@@ -507,6 +538,7 @@ pub(super) fn upload_and_record_files(
                 sha256: file.sha256.clone(),
                 raw_size: file.raw_size,
                 compressed_size,
+                legacy_raw_size_unverified: false,
             },
         );
         if file.is_append_only
@@ -672,7 +704,7 @@ pub fn push_to_hub(
     let identity = MachineIdentity::resolve(paths, options.ephemeral, options.label.as_deref())?;
     let mut state = load_push_state(paths);
     let target_key = format!("hub:{}:{}", client.base_url(), identity.uuid);
-    let target_state = state.targets.entry(target_key).or_default();
+    let target_state = state.targets.entry(target_key.clone()).or_default();
 
     let mut report = PushReport {
         machine_id: identity.uuid.clone(),
@@ -682,6 +714,19 @@ pub fn push_to_hub(
         dry_run: options.dry_run,
         ..Default::default()
     };
+
+    // Always verify remote `server_epoch` BEFORE short-circuiting on `last_hub_corpus_digest`:
+    // if the hub was wiped/recreated, cached local state is invalidated automatically.
+    let remote_epoch = client.health()?.server_epoch;
+    if let Some(ref ep) = remote_epoch
+        && target_state.server_epoch.as_deref() != Some(ep.as_str())
+    {
+        target_state.last_hub_corpus_digest = None;
+        target_state.pending_op = None;
+        target_state.hub_session_fingerprints.clear();
+        target_state.hub_session_pushed_ids.clear();
+        target_state.server_epoch = Some(ep.clone());
+    }
 
     let (sessions_by_key, collected_files) = collect_local_corpus(
         paths,
@@ -712,30 +757,8 @@ pub fn push_to_hub(
         return Ok(report);
     }
 
-    let remote_epoch = client.health().ok().and_then(|h| h.server_epoch);
-    if let Some(ref ep) = remote_epoch
-        && target_state.server_epoch.as_deref() != Some(ep.as_str())
-    {
-        target_state.last_hub_corpus_digest = None;
-        target_state.hub_session_fingerprints.clear();
-        target_state.hub_session_pushed_ids.clear();
-        target_state.server_epoch = Some(ep.clone());
-    }
-
-    let corpus_digest = compute_corpus_digest(
-        &identity,
-        options,
-        &format!(
-            "{}:{}:{meta_digest}",
-            client.token_fingerprint(),
-            target_state.server_epoch.as_deref().unwrap_or("")
-        ),
-        &sessions_by_key,
-        &collected_files,
-    );
-
     let sessions = upload_and_record_files(
-        BlobSink::Hub(client),
+        client,
         collected_files,
         sessions_by_key,
         target_state,
@@ -750,7 +773,26 @@ pub fn push_to_hub(
     };
 
     if !options.dry_run {
-        let op_id = format!("op_{}", &corpus_digest[..32.min(corpus_digest.len())]);
+        let vector_shard =
+            if let Some(shard) = export_shard_for_records(paths, &extracted.raw_records)? {
+                let (zst, shard_sha) = shard.encode_zst()?;
+                client.put_vector_shard(&shard_sha, &zst)?;
+                Some(VectorShardRef {
+                    shard_sha: shard_sha.clone(),
+                    model: shard.model,
+                    dimensions: shard.dimensions,
+                    r2_key: vector_shard_key(&shard_sha),
+                    vector_count: shard.entries.len(),
+                    created_ms: super::now_ms(),
+                })
+            } else {
+                None
+            };
+
+        let op_id = next_or_reuse_op_id(target_state, &corpus_digest);
+        // Persist `pending_op` before sending so an interrupted retry reuses the exact op_id.
+        save_push_state(paths, &state)?;
+
         let resp = client.push(&HubPushRequest {
             op_id: Some(op_id),
             machine_id: identity.uuid,
@@ -760,18 +802,21 @@ pub fn push_to_hub(
             sessions,
             session_records: extracted.session_records,
             metadata: (!local_meta.is_empty()).then_some(local_meta),
+            vector_shard,
         })?;
         report.records_indexed = resp.records_indexed;
         report.index_published = resp.records_indexed > 0;
         report.index_unchanged = resp.records_indexed == 0 && resp.sessions_unchanged > 0;
-        if !options.raw_only {
+        let target_state = state.targets.entry(target_key).or_default();
+        if !options.raw_only && !options.skip_fingerprint_advance {
             for (k, fp, ids) in extracted.new_fingerprints {
                 target_state.hub_session_fingerprints.insert(k.clone(), fp);
                 target_state.hub_session_pushed_ids.insert(k, ids);
             }
         }
+        target_state.pending_op = None;
         target_state.last_hub_corpus_digest = Some(corpus_digest);
-        save_push_state(paths, &state);
+        save_push_state(paths, &state)?;
     }
 
     Ok(report)
@@ -893,7 +938,11 @@ pub(super) fn compute_corpus_digest(
     hasher.update(b"\0");
     hasher.update(options.group.as_deref().unwrap_or("").as_bytes());
     hasher.update(b"\0");
-    hasher.update([options.ephemeral as u8, options.raw_only as u8]);
+    hasher.update([
+        options.ephemeral as u8,
+        options.raw_only as u8,
+        options.skip_fingerprint_advance as u8,
+    ]);
     hasher.update(token_fingerprint.as_bytes());
     hasher.update(b"\n");
 
@@ -1196,9 +1245,12 @@ pub(super) fn collect_local_corpus(
 
             // Stat-cache hit for unchanged non-chunked files (including SQLite via main + -wal + -shm).
             // Crucially uses `cached.raw_size` (exact serialized backup length), NOT `stat_size`!
+            // If upgraded from a legacy 4-tuple entry on a SQLite file, take one fresh snapshot
+            // so `raw_size` is populated accurately.
             if let Some(cached) = target_state.raw_files.get(&item.origin_path)
                 && cached.stat_size == item.stat_size
                 && cached.mtime_ms == item.mtime_ms
+                && !(item.is_sqlite && cached.legacy_raw_size_unverified)
             {
                 return Ok(CollectedFile {
                     session_key: item.session_key,
@@ -1436,5 +1488,31 @@ mod tests {
                 .is_none(),
             "equal-length edit in earlier prefix must reject append delta"
         );
+    }
+
+    #[test]
+    fn push_state_deserializes_legacy_four_tuple_raw_files() {
+        let legacy_json = r#"{
+            "targets": {
+                "hub:http://127.0.0.1:7742:mid": {
+                    "raw_files": {
+                        "/tmp/a.jsonl": [1234, 1700000000000, "abcdef", 512]
+                    },
+                    "last_hub_corpus_digest": "deadbeef"
+                }
+            }
+        }"#;
+        let state: PushState = serde_json::from_str(legacy_json).expect("parse legacy push-state");
+        let target = state
+            .targets
+            .get("hub:http://127.0.0.1:7742:mid")
+            .expect("target present");
+        let entry = target.raw_files.get("/tmp/a.jsonl").expect("entry present");
+        assert_eq!(entry.stat_size, 1234);
+        assert_eq!(entry.raw_size, 1234);
+        assert_eq!(entry.mtime_ms, 1700000000000);
+        assert_eq!(entry.sha256, "abcdef");
+        assert_eq!(entry.compressed_size, 512);
+        assert!(entry.legacy_raw_size_unverified);
     }
 }

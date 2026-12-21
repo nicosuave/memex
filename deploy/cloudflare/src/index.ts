@@ -46,7 +46,7 @@ const DEFAULT_MEMEX_VERSION = "0.41.0";
 
 function sanitizeTenant(raw: string | null): string | null {
   const t = (raw ?? "default").trim();
-  if (!t || !/^[a-zA-Z0-9._-]{1,64}$/.test(t)) return null;
+  if (!t || !/^[a-zA-Z0-9._-]{1,64}$/.test(t) || t === "." || t === "..") return null;
   return t;
 }
 
@@ -65,8 +65,12 @@ export default {
     const id = env.MEMEX_HUB.idFromName(tenant);
     const stub = env.MEMEX_HUB.get(id);
 
-    // Authenticated R2 direct blob / Range-read streaming at the edge (strictly tenant-prefixed).
-    if (url.pathname.startsWith("/v1/blobs/") || url.pathname.startsWith("/v1/r2/")) {
+    // Authenticated R2 direct blob / vector-shard / Range-read streaming at the edge (strictly tenant-prefixed).
+    if (
+      url.pathname.startsWith("/v1/blobs/") ||
+      url.pathname.startsWith("/v1/r2/") ||
+      url.pathname.startsWith("/v1/vectors/shards/")
+    ) {
       return handleEdgeR2(request, env, stub, url, tenant);
     }
 
@@ -119,7 +123,7 @@ async function handleEdgeR2(
     return authCheck;
   }
 
-  // POST /v1/blobs/check -> batch HEAD against tenant-prefixed R2 keys
+  // POST /v1/blobs/check -> batch HEAD against tenant-prefixed R2 keys (with legacy unprefixed fallback for default)
   if (url.pathname === "/v1/blobs/check" && request.method === "POST") {
     const body = (await request.json()) as { sha256s: string[] };
     const missing: string[] = [];
@@ -130,7 +134,11 @@ async function handleEdgeR2(
       const slice = shas.slice(i, i + BATCH);
       const checks = await Promise.all(
         slice.map(async (sha) => {
-          const head = await env.MEMEX_R2.head(tenantKey(tenant, `blobs/${sha}.zst`));
+          const rel = `blobs/${sha}.zst`;
+          let head = await env.MEMEX_R2.head(tenantKey(tenant, rel));
+          if (!head && tenant === "default") {
+            head = await env.MEMEX_R2.head(rel);
+          }
           return head ? null : sha;
         }),
       );
@@ -149,6 +157,12 @@ async function handleEdgeR2(
       return jsonResponse({ error: `invalid sha256 ${sha}` }, 400);
     }
     relKey = `blobs/${sha}.zst`;
+  } else if (url.pathname.startsWith("/v1/vectors/shards/")) {
+    const sha = url.pathname.slice("/v1/vectors/shards/".length);
+    if (!/^[0-9a-f]{64}$/i.test(sha)) {
+      return jsonResponse({ error: `invalid vector shard sha256 ${sha}` }, 400);
+    }
+    relKey = `vectors/${sha}.zst`;
   } else {
     relKey = decodeURIComponent(url.pathname.slice("/v1/r2/".length)).replace(/^\/+/, "");
     if (!relKey || relKey.includes("..") || relKey.split("/").some((p) => p === "" || p === ".")) {
@@ -167,24 +181,36 @@ async function handleEdgeR2(
     return new Response(null, { status: 204 });
   }
 
-  if (request.method === "GET" || request.method === "HEAD") {
-    const head = await env.MEMEX_R2.head(r2Key);
+  if (request.method === "HEAD") {
+    let head = await env.MEMEX_R2.head(r2Key);
+    if (!head && tenant === "default") {
+      head = await env.MEMEX_R2.head(relKey);
+    }
     if (!head) {
       return jsonResponse({ error: `not found: ${relKey}` }, 404);
     }
-    if (request.method === "HEAD") {
-      return new Response(null, {
-        status: 200,
-        headers: {
-          "Content-Length": String(head.size),
-          "Accept-Ranges": "bytes",
-          ETag: head.httpEtag,
-        },
-      });
-    }
+    return new Response(null, {
+      status: 200,
+      headers: {
+        "Content-Length": String(head.size),
+        "Accept-Ranges": "bytes",
+        ETag: head.httpEtag,
+      },
+    });
+  }
 
+  if (request.method === "GET") {
     const rangeHeader = request.headers.get("Range");
     if (rangeHeader) {
+      let resolvedKey = r2Key;
+      let head = await env.MEMEX_R2.head(r2Key);
+      if (!head && tenant === "default") {
+        head = await env.MEMEX_R2.head(relKey);
+        if (head) resolvedKey = relKey;
+      }
+      if (!head) {
+        return jsonResponse({ error: `not found: ${relKey}` }, 404);
+      }
       const resolved = resolveByteRange(rangeHeader, head.size);
       if (!resolved) {
         return new Response(null, {
@@ -192,7 +218,7 @@ async function handleEdgeR2(
           headers: { "Content-Range": `bytes */${head.size}` },
         });
       }
-      const obj = await env.MEMEX_R2.get(r2Key, {
+      const obj = await env.MEMEX_R2.get(resolvedKey, {
         range: { offset: resolved.start, length: resolved.length },
       });
       if (!obj) {
@@ -206,7 +232,11 @@ async function handleEdgeR2(
       return new Response(obj.body, { status: 206, headers });
     }
 
-    const obj = await env.MEMEX_R2.get(r2Key);
+    // Plain un-ranged GET: single R2.get call (no redundant R2.head round-trip).
+    let obj = await env.MEMEX_R2.get(r2Key);
+    if (!obj && tenant === "default") {
+      obj = await env.MEMEX_R2.get(relKey);
+    }
     if (!obj) {
       return jsonResponse({ error: `not found: ${relKey}` }, 404);
     }
@@ -371,18 +401,66 @@ export class MemexHubDO implements DurableObject {
       );
     `);
 
+    // Additive migrations for pre-existing Durable Object SQLite databases.
+    this.ensureColumn("cas_meta", "memex_version", `TEXT NOT NULL DEFAULT '${DEFAULT_MEMEX_VERSION}'`);
+    this.ensureColumn("cas_meta", "server_epoch", "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn("session_projects", "deleted", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("session_tags", "deleted", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("record_log", "deleted", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("record_log", "records_r2_key", "TEXT");
+
     const epoch = `ep_${randomHex(16)}`;
     this.sql.exec(
       "INSERT OR IGNORE INTO cas_meta (id, generation, memex_version, schema_fingerprint, server_epoch, updated_ms) VALUES (1, 0, ?, '', ?, 0)",
       DEFAULT_MEMEX_VERSION,
       epoch,
     );
-    const curEpoch = this.sql
-      .exec<{ server_epoch: string }>("SELECT server_epoch FROM cas_meta WHERE id = 1")
-      .one().server_epoch;
-    if (!curEpoch) {
+    const metaRow = this.sql
+      .exec<{ generation: number; memex_version: string; server_epoch: string }>(
+        "SELECT generation, memex_version, server_epoch FROM cas_meta WHERE id = 1",
+      )
+      .one();
+    if (!metaRow.server_epoch) {
       this.sql.exec("UPDATE cas_meta SET server_epoch = ? WHERE id = 1", epoch);
     }
+    if (!metaRow.memex_version) {
+      this.sql.exec("UPDATE cas_meta SET memex_version = ? WHERE id = 1", DEFAULT_MEMEX_VERSION);
+    }
+
+    // Migrate any legacy MAX_SAFE_INTEGER prune tombstones to a finite generation so future
+    // pushes from a previously pruned machine ID are not permanently hidden.
+    const legacyTombCount = this.sql
+      .exec<{ c: number }>("SELECT COUNT(*) AS c FROM cas_tombstones WHERE replaced_at_gen >= 9007199254740991")
+      .one().c;
+    if (legacyTombCount > 0) {
+      const nextGen = metaRow.generation + 1;
+      this.sql.exec("UPDATE cas_meta SET generation = ? WHERE id = 1", nextGen);
+      this.sql.exec(
+        "UPDATE cas_tombstones SET replaced_at_gen = ? WHERE replaced_at_gen >= 9007199254740991",
+        nextGen,
+      );
+    }
+  }
+
+  private ensureColumn(table: string, column: string, ddl: string) {
+    const cols = this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray();
+    if (!cols.some((c) => c.name === column)) {
+      this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+    }
+  }
+
+  private collectLiveBlobShas(): Set<string> {
+    const liveShas = new Set<string>();
+    for (const r of this.sql.exec<{ files_json: string }>("SELECT files_json FROM sessions").toArray()) {
+      for (const f of JSON.parse(r.files_json) as any[]) {
+        if (f.chunks?.length) {
+          for (const c of f.chunks) liveShas.add(c.sha256);
+        } else if (f.sha256) {
+          liveShas.add(f.sha256);
+        }
+      }
+    }
+    return liveShas;
   }
 
   private async authenticate(request: Request): Promise<TokenRow | Response> {
@@ -546,8 +624,46 @@ export class MemexHubDO implements DurableObject {
         }
       }
 
-      // Idempotent retry check via op_id
       const opId: string | null = typeof req.op_id === "string" && req.op_id.trim() ? req.op_id.trim() : null;
+      const now = Date.now();
+
+      // Perform ALL async R2 spill PUTs BEFORE reading/writing SQLite so the entire
+      // idempotency/schema/retired check + ACID SQLite commit executes synchronously with
+      // ZERO `await` interleaving points!
+      const preparedLogs: Array<{
+        source: string;
+        session_id: string;
+        cwd: string | null;
+        incremental: number;
+        records_json: string;
+        records_r2_key: string | null;
+        count: number;
+      }> = [];
+      for (const batch of req.session_records ?? []) {
+        if (!batch.records?.length) continue;
+        const serialized = JSON.stringify(batch.records);
+        let recordsJson = serialized;
+        let recordsR2Key: string | null = null;
+        if (serialized.length > RECORD_LOG_INLINE_MAX_BYTES) {
+          const spillRel = `records/${now}-${randomHex(8)}.json`;
+          await this.env.MEMEX_R2.put(tenantKey(tenant, spillRel), serialized, {
+            httpMetadata: { contentType: "application/json" },
+          });
+          recordsJson = "[]";
+          recordsR2Key = spillRel;
+        }
+        preparedLogs.push({
+          source: batch.source,
+          session_id: batch.session_id,
+          cwd: batch.cwd ?? null,
+          incremental: batch.incremental ? 1 : 0,
+          records_json: recordsJson,
+          records_r2_key: recordsR2Key,
+          count: batch.records.length,
+        });
+      }
+
+      // --- Synchronous SQLite critical section (no awaits below!) ---
       if (opId) {
         const prior = this.sql
           .exec<{ response_json: string }>("SELECT response_json FROM applied_ops WHERE op_id = ?", opId)
@@ -594,42 +710,6 @@ export class MemexHubDO implements DurableObject {
         if (retiredHit.length > 0) {
           return jsonResponse({ error: `segment ${req.segment.segment_id} is already retired` }, 409);
         }
-      }
-
-      const now = Date.now();
-
-      // Spill large record_log batches to R2 BEFORE SQLite commit to stay well under 8 MB SQL row limit.
-      const preparedLogs: Array<{
-        source: string;
-        session_id: string;
-        cwd: string | null;
-        incremental: number;
-        records_json: string;
-        records_r2_key: string | null;
-        count: number;
-      }> = [];
-      for (const batch of req.session_records ?? []) {
-        if (!batch.records?.length) continue;
-        const serialized = JSON.stringify(batch.records);
-        let recordsJson = serialized;
-        let recordsR2Key: string | null = null;
-        if (serialized.length > RECORD_LOG_INLINE_MAX_BYTES) {
-          const spillRel = `records/${now}-${randomHex(8)}.json`;
-          await this.env.MEMEX_R2.put(tenantKey(tenant, spillRel), serialized, {
-            httpMetadata: { contentType: "application/json" },
-          });
-          recordsJson = "[]";
-          recordsR2Key = spillRel;
-        }
-        preparedLogs.push({
-          source: batch.source,
-          session_id: batch.session_id,
-          cwd: batch.cwd ?? null,
-          incremental: batch.incremental ? 1 : 0,
-          records_json: recordsJson,
-          records_r2_key: recordsR2Key,
-          count: batch.records.length,
-        });
       }
 
       this.sql.exec(
@@ -873,7 +953,7 @@ export class MemexHubDO implements DurableObject {
       if (smallCount > COMPACTION_TRIGGER_SMALL) {
         respHeaders.set("X-Memex-Trigger-Compact", "1");
       }
-      if (recordsIndexed > 0 && !req.vector_shard) {
+      if (recordsIndexed > 0 && (!req.vector_shard || (req.vector_shard.vector_count ?? 0) < recordsIndexed)) {
         respHeaders.set("X-Memex-Trigger-Embed", "1");
       }
       return new Response(payloadJson, { status: 200, headers: respHeaders });
@@ -946,29 +1026,37 @@ export class MemexHubDO implements DurableObject {
 
       let peersMerged = 0;
       if (req.peer_ids?.length) {
+        if (
+          typeof req.base_generation !== "number" ||
+          !Number.isInteger(req.base_generation) ||
+          req.base_generation < 0
+        ) {
+          return jsonResponse(
+            { error: "base_generation (non-negative integer) is required when merging peers" },
+            400,
+          );
+        }
         const meta = this.sql
           .exec<{ generation: number; schema_fingerprint: string }>(
             "SELECT generation, schema_fingerprint FROM cas_meta WHERE id = 1",
           )
           .one();
-        if (req.schema_fingerprint && meta.schema_fingerprint && req.schema_fingerprint !== meta.schema_fingerprint) {
+        if (meta.schema_fingerprint && req.schema_fingerprint !== meta.schema_fingerprint) {
           return jsonResponse({ error: "compaction schema fingerprint mismatch" }, 409);
         }
         // Reject stale compaction if ANY new tombstone was added after `base_generation`
         // (prevents resurrecting documents deleted/rewritten while compaction was in flight!).
-        if (typeof req.base_generation === "number") {
-          const newerTombs = this.sql
-            .exec<{ c: number }>(
-              "SELECT COUNT(*) AS c FROM cas_tombstones WHERE replaced_at_gen > ?",
-              req.base_generation,
-            )
-            .one().c;
-          if (newerTombs > 0) {
-            return jsonResponse(
-              { error: "stale compaction: new tombstones arrived since base_generation" },
-              409,
-            );
-          }
+        const newerTombs = this.sql
+          .exec<{ c: number }>(
+            "SELECT COUNT(*) AS c FROM cas_tombstones WHERE replaced_at_gen > ?",
+            req.base_generation,
+          )
+          .one().c;
+        if (newerTombs > 0) {
+          return jsonResponse(
+            { error: "stale compaction: new tombstones arrived since base_generation" },
+            409,
+          );
         }
 
         const liveRows = this.sql
@@ -1116,8 +1204,17 @@ export class MemexHubDO implements DurableObject {
         }
         let recJson: string = r.records_json;
         if (r.records_r2_key) {
-          const obj = await this.env.MEMEX_R2.get(tenantKey(tenant, r.records_r2_key));
-          recJson = obj ? await obj.text() : "[]";
+          let obj = await this.env.MEMEX_R2.get(tenantKey(tenant, r.records_r2_key));
+          if (!obj && tenant === "default") {
+            obj = await this.env.MEMEX_R2.get(r.records_r2_key);
+          }
+          if (!obj) {
+            return jsonResponse(
+              { error: `missing spilled record_log object: ${r.records_r2_key}` },
+              500,
+            );
+          }
+          recJson = await obj.text();
         }
         if (entries.length > 0 && totalBytes + recJson.length > RECORD_LOG_PAGE_MAX_BYTES) {
           has_more = true;
@@ -1341,27 +1438,21 @@ export class MemexHubDO implements DurableObject {
 
       if (req.sweep_orphans) {
         const graceMs = req.force_sweep ? 0 : ORPHAN_UPLOAD_GRACE_MS;
-        const liveShas = new Set<string>();
-        for (const r of this.sql.exec<{ files_json: string }>("SELECT files_json FROM sessions").toArray()) {
-          for (const f of JSON.parse(r.files_json) as any[]) {
-            if (f.chunks?.length) {
-              for (const c of f.chunks) liveShas.add(c.sha256);
-            } else if (f.sha256) {
-              liveShas.add(f.sha256);
-            }
-          }
-        }
         const blobPrefix = tenantKey(tenant, "blobs/");
         let cursor: string | undefined;
         let deleted = 0;
         do {
           const listed = await this.env.MEMEX_R2.list({ prefix: blobPrefix, cursor });
+          // Re-query live SHAs AFTER `await R2.list` so any older blob newly referenced by a
+          // push that ran while `R2.list` was in flight is NEVER deleted!
+          const liveShas = this.collectLiveBlobShas();
+          const checkNow = Date.now();
           const orphans = listed.objects
             .filter((o) => {
               const sha = o.key.slice(blobPrefix.length).replace(/\.zst$/, "");
               if (liveShas.has(sha)) return false;
               const uploadedMs = o.uploaded instanceof Date ? o.uploaded.getTime() : 0;
-              return graceMs === 0 || now - uploadedMs >= graceMs;
+              return graceMs === 0 || checkNow - uploadedMs >= graceMs;
             })
             .map((o) => o.key);
           if (!dryRun && orphans.length > 0) {
@@ -1390,19 +1481,35 @@ export class MemexHubDO implements DurableObject {
       const mrows = this.sql
         .exec<any>("SELECT machine_id, label, group_name, ephemeral, updated_ms FROM machines")
         .toArray();
-      const victims: string[] = [];
+      let victims: string[] = [];
+      const exactMachineIds: string[] = [];
       for (const m of mrows) {
         if (req.ephemeral_only && !m.ephemeral) continue;
-        if (
-          req.machine &&
-          m.machine_id.toLowerCase() !== req.machine.toLowerCase() &&
-          m.label.toLowerCase() !== req.machine.toLowerCase()
-        ) {
-          continue;
-        }
         if (req.group && m.group_name !== req.group) continue;
         if (cutoff !== null && m.updated_ms > cutoff) continue;
+        if (req.machine) {
+          if (m.machine_id === req.machine) {
+            exactMachineIds.push(m.machine_id);
+            continue;
+          }
+          if (
+            m.machine_id.toLowerCase() !== req.machine.toLowerCase() &&
+            m.label.toLowerCase() !== req.machine.toLowerCase()
+          ) {
+            continue;
+          }
+        }
         victims.push(m.machine_id);
+      }
+      if (exactMachineIds.length > 0) {
+        victims = exactMachineIds;
+      } else if (req.machine && victims.length > 1) {
+        return jsonResponse(
+          {
+            error: `ambiguous machine selector "${req.machine}" matched ${victims.length} machines (${victims.join(", ")}); specify an exact machine_id`,
+          },
+          400,
+        );
       }
       if (!dryRun && victims.length > 0) {
         const nextGen =

@@ -142,6 +142,9 @@ pub struct HubPushRequest {
     /// `usage-cache.sqlite3` rollups, memory snapshots, and dream generations).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<MetadataSyncPayload>,
+    /// Optional content-addressed vector shard uploaded via `PUT /v1/vectors/shards/{sha}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_shard: Option<VectorShardRef>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -478,6 +481,14 @@ fn init_hub_schema(conn: &Connection) -> Result<()> {
             op_id TEXT PRIMARY KEY,
             response_json TEXT NOT NULL,
             created_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS vector_shards (
+            shard_sha TEXT PRIMARY KEY,
+            model TEXT NOT NULL,
+            dimensions INTEGER NOT NULL,
+            r2_key TEXT NOT NULL,
+            vector_count INTEGER NOT NULL,
+            created_ms INTEGER NOT NULL
         );",
     )?;
     // Additive migrations for pre-existing hub.sqlite databases.
@@ -515,6 +526,7 @@ struct PushJob {
 struct HubInner {
     hub_paths: Paths,
     blobs_dir: PathBuf,
+    vectors_dir: PathBuf,
     index_dir: PathBuf,
     db: Mutex<Connection>,
     write_lock: Mutex<()>,
@@ -530,6 +542,8 @@ impl Hub {
         hub_paths.ensure_dirs()?;
         let blobs_dir = dir.join("blobs");
         fs::create_dir_all(&blobs_dir)?;
+        let vectors_dir = dir.join("vectors");
+        fs::create_dir_all(&vectors_dir)?;
         let conn = open_hub_db(paths)?;
         // Ensure unified index & analytics store exist on startup so readers/RPCs succeed immediately.
         let _ = SearchIndex::open_or_create(&hub_paths.index)?;
@@ -541,6 +555,7 @@ impl Hub {
             index_dir: hub_paths.index.clone(),
             hub_paths,
             blobs_dir,
+            vectors_dir,
             db: Mutex::new(conn),
             write_lock: Mutex::new(()),
             push_tx,
@@ -614,6 +629,107 @@ impl Hub {
             .blobs_dir
             .join(&sha256[..2])
             .join(format!("{sha256}.zst")))
+    }
+
+    fn vector_shard_path(&self, sha256: &str) -> Result<PathBuf> {
+        validate_sha256(sha256)?;
+        Ok(self
+            .inner
+            .vectors_dir
+            .join(&sha256[..2])
+            .join(format!("{sha256}.zst")))
+    }
+
+    fn put_vector_shard(&self, sha256: &str, compressed: &[u8]) -> Result<(), ApiError> {
+        let path = self
+            .vector_shard_path(sha256)
+            .map_err(ApiError::bad_request)?;
+        let raw = zstd::decode_all(compressed).map_err(|error| {
+            ApiError::bad_request(anyhow!("invalid zstd vector shard: {error}"))
+        })?;
+        let actual = super::sha256_hex(&raw);
+        if actual != sha256 {
+            return Err(ApiError::bad_request(anyhow!(
+                "vector shard sha256 mismatch: URL says {sha256}, content hashed to {actual}"
+            )));
+        }
+        if !path.is_file() {
+            let parent = path.parent().expect("vector shard parent");
+            fs::create_dir_all(parent).map_err(|e| ApiError::internal(e.into()))?;
+            let mut tmp = tempfile::NamedTempFile::new_in(parent)
+                .map_err(|e| ApiError::internal(e.into()))?;
+            tmp.write_all(compressed)
+                .map_err(|e| ApiError::internal(e.into()))?;
+            tmp.as_file()
+                .sync_all()
+                .map_err(|e| ApiError::internal(e.into()))?;
+            let _ = tmp.persist_noclobber(&path);
+        }
+        Ok(())
+    }
+
+    fn get_vector_shard(&self, sha256: &str) -> Result<Vec<u8>, ApiError> {
+        let path = self
+            .vector_shard_path(sha256)
+            .map_err(ApiError::bad_request)?;
+        match fs::read(&path) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(ApiError::not_found(
+                format!("vector shard {sha256} not found"),
+            )),
+            Err(error) => Err(ApiError::internal(error.into())),
+        }
+    }
+
+    fn list_vector_shards(&self) -> Result<Vec<VectorShardRef>, ApiError> {
+        let conn = self.inner.db.lock().expect("hub db");
+        let mut stmt = conn
+            .prepare(
+                "SELECT shard_sha, model, dimensions, r2_key, vector_count, created_ms
+                 FROM vector_shards ORDER BY created_ms ASC",
+            )
+            .map_err(|e| ApiError::internal(e.into()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(VectorShardRef {
+                    shard_sha: row.get(0)?,
+                    model: row.get(1)?,
+                    dimensions: row.get::<_, i64>(2)?.max(0) as usize,
+                    r2_key: row.get(3)?,
+                    vector_count: row.get::<_, i64>(4)?.max(0) as usize,
+                    created_ms: row.get(5)?,
+                })
+            })
+            .map_err(|e| ApiError::internal(e.into()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| ApiError::internal(e.into()))?);
+        }
+        Ok(out)
+    }
+
+    fn register_vector_shard(&self, shard: &VectorShardRef) -> Result<(), ApiError> {
+        validate_sha256(&shard.shard_sha).map_err(ApiError::bad_request)?;
+        let conn = self.inner.db.lock().expect("hub db");
+        conn.execute(
+            "INSERT OR REPLACE INTO vector_shards
+             (shard_sha, model, dimensions, r2_key, vector_count, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                shard.shard_sha,
+                shard.model,
+                shard.dimensions as i64,
+                shard.r2_key,
+                shard.vector_count as i64,
+                if shard.created_ms > 0 {
+                    shard.created_ms
+                } else {
+                    super::now_ms()
+                },
+            ],
+        )
+        .map_err(|e| ApiError::internal(e.into()))?;
+        Ok(())
     }
 
     fn next_doc_id(&self, conn: &Connection, count: u64) -> Result<u64> {
@@ -743,13 +859,15 @@ impl Hub {
             sessions: Vec<ArchivedSession>,
             session_writes: Vec<SessionDbWrite>,
             metadata: Option<MetadataSyncPayload>,
+            vector_shard: Option<VectorShardRef>,
             to_index: Vec<IndexItem>,
             unchanged: usize,
-            reply: tokio::sync::oneshot::Sender<Result<HubPushResponse, ApiError>>,
+            replies: Vec<tokio::sync::oneshot::Sender<Result<HubPushResponse, ApiError>>>,
         }
 
         let now = super::now_ms();
-        let mut prepared = Vec::with_capacity(batch.len());
+        let mut prepared: Vec<PreparedPush> = Vec::with_capacity(batch.len());
+        let mut batch_op_ids: HashMap<String, usize> = HashMap::new();
         let mut superseded_shas: HashSet<String> = HashSet::new();
 
         for job in batch {
@@ -762,10 +880,21 @@ impl Hub {
                 sessions,
                 session_records,
                 metadata,
+                vector_shard,
             } = job.req;
 
-            // Idempotent op_id check: return cached response without duplicating work.
-            if let Some(ref oid) = op_id {
+            // Idempotent op_id check: deduplicate both against committed `applied_ops` AND
+            // against earlier jobs with the same `op_id` in this coalesced batch!
+            let normalized_op_id = op_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref oid) = normalized_op_id {
+                if let Some(&existing_idx) = batch_op_ids.get(oid) {
+                    prepared[existing_idx].replies.push(job.reply);
+                    continue;
+                }
                 let cached: Option<String> = {
                     let conn = self.inner.db.lock().expect("hub db");
                     conn.query_row(
@@ -894,19 +1023,25 @@ impl Hub {
             })();
 
             match plan_res {
-                Ok(()) => prepared.push(PreparedPush {
-                    op_id,
-                    machine_id,
-                    label,
-                    group,
-                    ephemeral,
-                    sessions,
-                    session_writes,
-                    metadata,
-                    to_index,
-                    unchanged,
-                    reply: job.reply,
-                }),
+                Ok(()) => {
+                    if let Some(ref oid) = normalized_op_id {
+                        batch_op_ids.insert(oid.clone(), prepared.len());
+                    }
+                    prepared.push(PreparedPush {
+                        op_id: normalized_op_id,
+                        machine_id,
+                        label,
+                        group,
+                        ephemeral,
+                        sessions,
+                        session_writes,
+                        metadata,
+                        vector_shard,
+                        to_index,
+                        unchanged,
+                        replies: vec![job.reply],
+                    });
+                }
                 Err(err) => {
                     let _ = job.reply.send(Err(err));
                 }
@@ -930,6 +1065,10 @@ impl Hub {
             records_zst: Vec<u8>,
         }
         let mut log_entries: Vec<PendingLogEntry> = Vec::new();
+        // Stage Tantivy `writer.commit()` BEFORE the SQLite transaction, but defer
+        // `index.publish_generation()` and `analytics.flush()` until AFTER SQLite commits so a
+        // SQLite failure never exposes uncommitted search/analytics state to readers!
+        let mut staged_publish: Option<(SearchIndex, AnalyticsWriter)> = None;
         let index_res: Result<(), ApiError> = if total_records > 0 {
             (|| {
                 let mut next_doc_id = {
@@ -1015,11 +1154,7 @@ impl Hub {
                     }
                 }
                 writer.commit().map_err(|e| ApiError::internal(e.into()))?;
-                index.publish_generation().map_err(ApiError::internal)?;
-                analytics.flush().map_err(ApiError::internal)?;
-                let store = AnalyticsStore::open(analytics_path(&self.inner.hub_paths.state))
-                    .map_err(ApiError::internal)?;
-                store.mark_complete().map_err(ApiError::internal)?;
+                staged_publish = Some((index, analytics));
                 Ok(())
             })()
         } else {
@@ -1206,6 +1341,27 @@ impl Hub {
                         }
                     }
 
+                    if let Some(vs) = &item.vector_shard {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO vector_shards
+                             (shard_sha, model, dimensions, r2_key, vector_count, created_ms)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![
+                                vs.shard_sha,
+                                vs.model,
+                                vs.dimensions as i64,
+                                vs.r2_key,
+                                vs.vector_count as i64,
+                                if vs.created_ms > 0 {
+                                    vs.created_ms
+                                } else {
+                                    now
+                                },
+                            ],
+                        )
+                        .map_err(|e| ApiError::internal(e.into()))?;
+                    }
+
                     if let Some(ref oid) = item.op_id {
                         let resp_obj = HubPushResponse {
                             machine_id: item.machine_id.clone(),
@@ -1247,17 +1403,36 @@ impl Hub {
             Ok(())
         };
 
-        let final_res = index_res.and(db_commit_res);
+        let publish_res: Result<(), ApiError> = if index_res.is_ok() && db_commit_res.is_ok() {
+            if let Some((index, mut analytics)) = staged_publish.take() {
+                (|| {
+                    index.publish_generation().map_err(ApiError::internal)?;
+                    analytics.flush().map_err(ApiError::internal)?;
+                    let store = AnalyticsStore::open(analytics_path(&self.inner.hub_paths.state))
+                        .map_err(ApiError::internal)?;
+                    store.mark_complete().map_err(ApiError::internal)?;
+                    Ok(())
+                })()
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+
+        let final_res = index_res.and(db_commit_res).and(publish_res);
 
         // Reply to all waiting push clients BEFORE running blob reclamation or tiered segment
         // compaction so sandbox HTTP pushes never block on background maintenance!
         let mut needs_post_commit_maintenance = false;
         for (p_idx, item) in prepared.into_iter().enumerate() {
             if let Err(err) = &final_res {
-                let _ = item.reply.send(Err(ApiError {
-                    status: err.status,
-                    message: err.message.clone(),
-                }));
+                for reply in item.replies {
+                    let _ = reply.send(Err(ApiError {
+                        status: err.status,
+                        message: err.message.clone(),
+                    }));
+                }
                 continue;
             }
             if let Some(meta) = &item.metadata
@@ -1283,17 +1458,23 @@ impl Hub {
                     let _ = mirror.put(&super::manifest::manifest_key(&item.machine_id), json);
                 }
             }
-            let _ = item.reply.send(Ok(HubPushResponse {
+            let resp = HubPushResponse {
                 machine_id: item.machine_id,
                 sessions_total: item.sessions.len(),
                 sessions_indexed: indexed_sessions_counts[p_idx],
                 records_indexed: indexed_counts[p_idx],
                 sessions_unchanged: item.unchanged,
-            }));
+            };
+            for reply in item.replies {
+                let _ = reply.send(Ok(resp.clone()));
+            }
         }
 
-        // Reclaim any superseded blobs/chunks that no remaining session references.
+        // Reclaim any superseded blobs/chunks that no remaining session references, respecting
+        // ORPHAN_UPLOAD_GRACE_MS so concurrent in-flight uploads sharing a blob SHA are never
+        // deleted before their push commits!
         if !superseded_shas.is_empty() {
+            let check_now = super::now_ms();
             let still_live: HashSet<String> = {
                 let conn = self.inner.db.lock().expect("hub db");
                 let mut set = HashSet::new();
@@ -1317,6 +1498,10 @@ impl Hub {
             for sha in superseded_shas {
                 if !still_live.contains(&sha)
                     && let Ok(path) = self.blob_path(&sha)
+                    && let Ok(meta) = fs::metadata(&path)
+                    && let Ok(modified) = meta.modified()
+                    && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+                    && check_now.saturating_sub(dur.as_millis() as i64) >= ORPHAN_UPLOAD_GRACE_MS
                 {
                     let _ = fs::remove_file(path);
                 }
@@ -1859,16 +2044,11 @@ impl Hub {
                 .map_err(|e| ApiError::internal(e.into()))?;
 
             let mut selected_ids = Vec::new();
+            let mut exact_machine_ids = Vec::new();
             for row in mrows {
                 let (id, label, group, ephemeral, updated_ms) =
                     row.map_err(|e| ApiError::internal(e.into()))?;
                 if req.ephemeral_only && !ephemeral {
-                    continue;
-                }
-                if let Some(m) = &req.machine
-                    && !id.eq_ignore_ascii_case(m)
-                    && !label.eq_ignore_ascii_case(m)
-                {
                     continue;
                 }
                 if let Some(g) = &req.group
@@ -1881,7 +2061,27 @@ impl Hub {
                 {
                     continue;
                 }
+                if let Some(m) = &req.machine {
+                    if id == *m {
+                        exact_machine_ids.push(id);
+                        continue;
+                    }
+                    if !id.eq_ignore_ascii_case(m) && !label.eq_ignore_ascii_case(m) {
+                        continue;
+                    }
+                }
                 selected_ids.push(id);
+            }
+            if !exact_machine_ids.is_empty() {
+                selected_ids = exact_machine_ids;
+            } else if let Some(m) = &req.machine
+                && selected_ids.len() > 1
+            {
+                return Err(ApiError::bad_request(anyhow!(
+                    "ambiguous machine selector {m:?} matched {} machines ({}); specify an exact machine_id",
+                    selected_ids.len(),
+                    selected_ids.join(", ")
+                )));
             }
 
             let mut out = Vec::new();
@@ -1944,45 +2144,48 @@ impl Hub {
                 }
             }
             writer.commit().map_err(|e| ApiError::internal(e.into()))?;
-            index.publish_generation().map_err(ApiError::internal)?;
-            analytics.flush().map_err(ApiError::internal)?;
 
-            // Commit catalog deletions + explicit record_log deletion tombstones atomically!
+            // Commit catalog deletions + explicit record_log deletion tombstones atomically
+            // BEFORE publishing the Tantivy generation and flushing Analytics!
             let empty_zst =
                 zstd::encode_all(&b"[]"[..], 3).map_err(|e| ApiError::internal(e.into()))?;
-            let mut conn = self.inner.db.lock().expect("hub db");
-            let tx = conn
-                .transaction()
-                .map_err(|e| ApiError::internal(e.into()))?;
-            for victim in &victims {
-                tx.execute(
-                    "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_zst, created_ms)
-                     VALUES (?1, '', '', NULL, 0, 1, ?2, ?3)",
-                    params![victim.machine_id, empty_zst, now],
-                )
-                .map_err(|e| ApiError::internal(e.into()))?;
-                tx.execute(
-                    "DELETE FROM usage_rollups WHERE machine_id = ?1",
-                    params![victim.machine_id],
-                )
-                .map_err(|e| ApiError::internal(e.into()))?;
-                tx.execute(
-                    "DELETE FROM artifacts WHERE machine_id = ?1",
-                    params![victim.machine_id],
-                )
-                .map_err(|e| ApiError::internal(e.into()))?;
-                tx.execute(
-                    "DELETE FROM sessions WHERE machine_id = ?1",
-                    params![victim.machine_id],
-                )
-                .map_err(|e| ApiError::internal(e.into()))?;
-                tx.execute(
-                    "DELETE FROM machines WHERE machine_id = ?1",
-                    params![victim.machine_id],
-                )
-                .map_err(|e| ApiError::internal(e.into()))?;
+            {
+                let mut conn = self.inner.db.lock().expect("hub db");
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                for victim in &victims {
+                    tx.execute(
+                        "INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_zst, created_ms)
+                         VALUES (?1, '', '', NULL, 0, 1, ?2, ?3)",
+                        params![victim.machine_id, empty_zst, now],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                    tx.execute(
+                        "DELETE FROM usage_rollups WHERE machine_id = ?1",
+                        params![victim.machine_id],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                    tx.execute(
+                        "DELETE FROM artifacts WHERE machine_id = ?1",
+                        params![victim.machine_id],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                    tx.execute(
+                        "DELETE FROM sessions WHERE machine_id = ?1",
+                        params![victim.machine_id],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                    tx.execute(
+                        "DELETE FROM machines WHERE machine_id = ?1",
+                        params![victim.machine_id],
+                    )
+                    .map_err(|e| ApiError::internal(e.into()))?;
+                }
+                tx.commit().map_err(|e| ApiError::internal(e.into()))?;
             }
-            tx.commit().map_err(|e| ApiError::internal(e.into()))?;
+            index.publish_generation().map_err(ApiError::internal)?;
+            analytics.flush().map_err(ApiError::internal)?;
         }
 
         for victim in victims {
@@ -2243,6 +2446,12 @@ pub fn build_router(hub: Hub) -> Router {
         .route("/v1/health", get(api_health))
         .route("/v1/blobs/check", post(api_check_blobs))
         .route("/v1/blobs/{sha256}", put(api_put_blob).get(api_get_blob))
+        .route("/v1/vectors", get(api_list_vectors))
+        .route("/v1/vectors/register", post(api_register_vector_shard))
+        .route(
+            "/v1/vectors/shards/{sha256}",
+            put(api_put_vector_shard).get(api_get_vector_shard),
+        )
         .route("/v1/push", post(api_push))
         .route("/v1/records", get(api_records))
         .route("/v1/metadata", get(api_metadata))
@@ -2413,6 +2622,55 @@ async fn api_get_blob(
 ) -> Result<Bytes, ApiError> {
     let _ = hub.auth(&headers)?;
     let bytes = hub.get_blob(&sha256)?;
+    Ok(Bytes::from(bytes))
+}
+
+async fn api_list_vectors(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<VectorShardRef>>, ApiError> {
+    let _ = hub.auth(&headers)?;
+    Ok(Json(hub.list_vector_shards()?))
+}
+
+async fn api_register_vector_shard(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    Json(shard): Json<VectorShardRef>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let token = hub.auth(&headers)?;
+    if let Some(t) = token
+        && !t.role.can_push()
+    {
+        return Err(ApiError::forbidden("token does not have push permission"));
+    }
+    hub.register_vector_shard(&shard)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn api_put_vector_shard(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    AxumPath(sha256): AxumPath<String>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let token = hub.auth(&headers)?;
+    if let Some(t) = token
+        && !t.role.can_push()
+    {
+        return Err(ApiError::forbidden("token does not have push permission"));
+    }
+    hub.put_vector_shard(&sha256, &body)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_get_vector_shard(
+    State(hub): State<Hub>,
+    headers: HeaderMap,
+    AxumPath(sha256): AxumPath<String>,
+) -> Result<Bytes, ApiError> {
+    let _ = hub.auth(&headers)?;
+    let bytes = hub.get_vector_shard(&sha256)?;
     Ok(Bytes::from(bytes))
 }
 

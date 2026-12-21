@@ -140,6 +140,81 @@ impl HubClient {
         Ok(())
     }
 
+    pub fn put_vector_shard(&self, shard_sha: &str, compressed: &[u8]) -> Result<()> {
+        let url = self.endpoint_url(&format!("/v1/vectors/shards/{shard_sha}"), &[])?;
+        for attempt in 1..=MAX_RETRIES {
+            let mut req = self.agent.put(&url);
+            if let Some(token) = &self.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            match req
+                .header("Content-Type", "application/zstd")
+                .send(compressed)
+            {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if (200..300).contains(&status) {
+                        return Ok(());
+                    }
+                    let msg = read_error_body(r);
+                    if is_transient_status(status) && attempt < MAX_RETRIES {
+                        std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                        continue;
+                    }
+                    bail!("hub PUT /v1/vectors/shards/{shard_sha} failed (HTTP {status}): {msg}");
+                }
+                Err(err) if attempt < MAX_RETRIES => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                }
+                Err(err) => {
+                    return Err(anyhow!("hub PUT /v1/vectors/shards/{shard_sha}: {err}"));
+                }
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn get_vector_shard(&self, shard_sha: &str) -> Result<Option<Bytes>> {
+        let url = self.endpoint_url(&format!("/v1/vectors/shards/{shard_sha}"), &[])?;
+        for attempt in 1..=MAX_RETRIES {
+            let mut req = self.agent.get(&url);
+            if let Some(token) = &self.token {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
+            match req.call() {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    if status == 404 {
+                        return Ok(None);
+                    }
+                    if (200..300).contains(&status) {
+                        let mut bytes = Vec::new();
+                        r.into_body()
+                            .as_reader()
+                            .take(MAX_RESPONSE_BYTES)
+                            .read_to_end(&mut bytes)?;
+                        return Ok(Some(Bytes::from(bytes)));
+                    }
+                    let msg = read_error_body(r);
+                    if is_transient_status(status) && attempt < MAX_RETRIES {
+                        std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                        continue;
+                    }
+                    bail!("hub GET /v1/vectors/shards/{shard_sha} failed (HTTP {status}): {msg}");
+                }
+                Err(err) if attempt < MAX_RETRIES => {
+                    let _ = err;
+                    std::thread::sleep(Duration::from_millis(150 * u64::from(attempt)));
+                }
+                Err(err) => {
+                    return Err(anyhow!("hub GET /v1/vectors/shards/{shard_sha}: {err}"));
+                }
+            }
+        }
+        unreachable!()
+    }
+
     pub fn put_r2(&self, key: &str, data: &[u8]) -> Result<()> {
         let trimmed = key.trim_start_matches('/');
         let url = self.endpoint_url(&format!("/v1/r2/{trimmed}"), &[])?;

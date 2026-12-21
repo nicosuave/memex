@@ -12,8 +12,8 @@ use super::manifest::{ArchivedFile, ArchivedSession};
 use crate::config::{Paths, UserConfig};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
-use std::fs;
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
@@ -311,14 +311,31 @@ pub(super) fn pull_matched_with(
     }
 
     let forked_session_id = any_needs_fork.then(|| uuid::Uuid::now_v7().to_string());
-    let mut written_paths = Vec::with_capacity(planned.len());
-    let mut overall_action = PullAction::UpToDate;
 
+    // Precompute ALL final destinations and rewritten payloads BEFORE writing any file on disk,
+    // and fail closed if any forked destination already exists or collides!
+    struct WritePlan {
+        target: PathBuf,
+        bytes: Vec<u8>,
+        action: PullAction,
+        expected_prefix: Option<Vec<u8>>,
+        existing_stamp: Option<(u64, std::time::SystemTime)>,
+    }
+    let mut write_plans = Vec::with_capacity(planned.len());
+    let mut seen_targets = std::collections::HashSet::with_capacity(planned.len());
     for item in planned {
-        let (final_target, action) = if let Some(ref new_id) = forked_session_id {
-            // When any file in a bundle requires forking, fork the ENTIRE bundle together so
-            // parent + subagent files share one coherent forked session identity.
+        let _ = item.needs_fork;
+        if let Some(ref new_id) = forked_session_id {
             let target = forked_destination(&item.target, &session.session_id, new_id);
+            if target.exists() {
+                bail!(
+                    "refusing to overwrite existing forked destination {}",
+                    target.display()
+                );
+            }
+            if !seen_targets.insert(target.clone()) {
+                bail!("duplicate forked destination path {}", target.display());
+            }
             let rewritten = rewrite_forked_jsonl(
                 &session.source,
                 &item.raw,
@@ -326,57 +343,86 @@ pub(super) fn pull_matched_with(
                 new_id,
                 item.compressed_origin,
             )?;
-            if !options.dry_run {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                write_new_atomic(&target, &rewritten)?;
-            }
-            (target, PullAction::Forked)
+            write_plans.push(WritePlan {
+                target,
+                bytes: rewritten,
+                action: PullAction::Forked,
+                expected_prefix: None,
+                existing_stamp: None,
+            });
         } else {
-            let _ = item.needs_fork;
-            match item.kind {
-                PullAction::UpToDate => (item.target, PullAction::UpToDate),
-                PullAction::Created => {
-                    if !options.dry_run {
-                        if let Some(parent) = item.target.parent() {
-                            fs::create_dir_all(parent)
-                                .with_context(|| format!("create {}", parent.display()))?;
-                        }
-                        write_new_atomic(&item.target, &item.raw)?;
-                    }
-                    (item.target, PullAction::Created)
-                }
-                PullAction::Appended | PullAction::Overwritten => {
-                    if !options.dry_run {
-                        // Guard against concurrent live harness writes between preflight and replace!
-                        if let Some((orig_len, orig_mtime)) = item.existing_stamp
-                            && item.kind == PullAction::Appended
-                            && let Ok(now_meta) = fs::metadata(&item.target)
-                        {
-                            let now_stamp = (
-                                now_meta.len(),
-                                now_meta.modified().unwrap_or(std::time::UNIX_EPOCH),
-                            );
-                            if now_stamp != (orig_len, orig_mtime) {
-                                bail!(
-                                    "local file {} was modified concurrently while pulling; retry or pass --fork",
-                                    item.target.display()
-                                );
-                            }
-                        }
-                        write_replace_atomic(&item.target, &item.raw)?;
-                    }
-                    (item.target, item.kind)
-                }
-                PullAction::Forked => unreachable!(),
-            }
-        };
-
-        if action != PullAction::UpToDate {
-            overall_action = action;
+            let expected_prefix = (item.kind == PullAction::Appended)
+                .then(|| fs::read(&item.target).ok())
+                .flatten();
+            write_plans.push(WritePlan {
+                target: item.target,
+                bytes: item.raw,
+                action: item.kind,
+                expected_prefix,
+                existing_stamp: item.existing_stamp,
+            });
         }
-        written_paths.push(final_target);
+    }
+
+    let mut written_paths = Vec::with_capacity(write_plans.len());
+    let mut overall_action = PullAction::UpToDate;
+
+    for plan in write_plans {
+        match plan.action {
+            PullAction::UpToDate => {}
+            PullAction::Created | PullAction::Forked => {
+                if !options.dry_run {
+                    if let Some(parent) = plan.target.parent() {
+                        fs::create_dir_all(parent)
+                            .with_context(|| format!("create {}", parent.display()))?;
+                    }
+                    write_new_atomic(&plan.target, &plan.bytes)?;
+                }
+            }
+            PullAction::Appended => {
+                if !options.dry_run {
+                    // Hold an exclusive OS advisory lock on the existing file while verifying
+                    // its contents are still a strict prefix of the incoming file and replacing!
+                    let mut existing = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&plan.target)
+                        .with_context(|| {
+                            format!("open {} for locked append", plan.target.display())
+                        })?;
+                    existing.lock().with_context(|| {
+                        format!("lock {} for fast-forward append", plan.target.display())
+                    })?;
+                    let meta = existing.metadata()?;
+                    let now_stamp = (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+                    let mut current_bytes = Vec::with_capacity(meta.len() as usize);
+                    existing.read_to_end(&mut current_bytes)?;
+                    let stamp_changed = plan.existing_stamp.is_some_and(|orig| orig != now_stamp);
+                    let prefix_changed = plan
+                        .expected_prefix
+                        .as_deref()
+                        .is_some_and(|orig| orig != current_bytes.as_slice());
+                    if stamp_changed || prefix_changed || !plan.bytes.starts_with(&current_bytes) {
+                        bail!(
+                            "local file {} was modified concurrently while pulling; retry or pass --fork",
+                            plan.target.display()
+                        );
+                    }
+                    write_replace_atomic(&plan.target, &plan.bytes)?;
+                    drop(existing);
+                }
+            }
+            PullAction::Overwritten => {
+                if !options.dry_run {
+                    write_replace_atomic(&plan.target, &plan.bytes)?;
+                }
+            }
+        }
+
+        if plan.action != PullAction::UpToDate {
+            overall_action = plan.action;
+        }
+        written_paths.push(plan.target);
     }
 
     Ok(PullReport {
@@ -452,13 +498,33 @@ fn rewrite_forked_jsonl(
 }
 
 fn forked_destination(original: &Path, old_id: &str, new_id: &str) -> PathBuf {
+    // Rewrite EVERY path component containing `old_id` (both parent directory segments such as
+    // Claude `<project>/<old_id>/subagents/agent-1.jsonl` AND the file name itself) so forked
+    // subagents never collide with the original session's directory!
+    let mut rebuilt = PathBuf::new();
+    let mut replaced_any = false;
+    for comp in original.components() {
+        match comp {
+            Component::Normal(part) => {
+                if let Some(s) = part.to_str()
+                    && s.contains(old_id)
+                {
+                    rebuilt.push(s.replace(old_id, new_id));
+                    replaced_any = true;
+                } else {
+                    rebuilt.push(part);
+                }
+            }
+            other => rebuilt.push(other.as_os_str()),
+        }
+    }
+    if replaced_any {
+        return rebuilt;
+    }
     let file_name = original
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("session.jsonl");
-    if file_name.contains(old_id) {
-        return original.with_file_name(file_name.replace(old_id, new_id));
-    }
     let forked = if let Some(stem) = file_name.strip_suffix(".jsonl.zst") {
         format!("{stem}-{new_id}.jsonl.zst")
     } else if let Some(stem) = file_name.strip_suffix(".jsonl") {
@@ -561,4 +627,19 @@ fn write_replace_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|error| error.error)
         .with_context(|| format!("replace {}", target.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forked_destination_rewrites_claude_subagent_parent_directory() {
+        let orig = Path::new("/home/u/.claude/projects/-proj/old-sid/subagents/agent-1.jsonl");
+        let forked = forked_destination(orig, "old-sid", "new-sid");
+        assert_eq!(
+            forked,
+            Path::new("/home/u/.claude/projects/-proj/new-sid/subagents/agent-1.jsonl")
+        );
+    }
 }

@@ -1348,8 +1348,28 @@ impl SearchIndex {
         )))
     }
 
+    pub(crate) fn records_by_doc_id_with_segments(
+        &self,
+        doc_id: u64,
+    ) -> Result<Vec<(String, Record)>> {
+        self.records_matching_query_with_segments(Box::new(TermQuery::new(
+            Term::from_field_u64(self.fields.doc_id, doc_id),
+            IndexRecordOption::Basic,
+        )))
+    }
+
     pub(crate) fn records_by_event_id(&self, event_id: &str) -> Result<Vec<Record>> {
         self.records_matching_query(Box::new(TermQuery::new(
+            Term::from_field_text(self.fields.event_id, event_id),
+            IndexRecordOption::Basic,
+        )))
+    }
+
+    pub(crate) fn records_by_event_id_with_segments(
+        &self,
+        event_id: &str,
+    ) -> Result<Vec<(String, Record)>> {
+        self.records_matching_query_with_segments(Box::new(TermQuery::new(
             Term::from_field_text(self.fields.event_id, event_id),
             IndexRecordOption::Basic,
         )))
@@ -1362,6 +1382,20 @@ impl SearchIndex {
             return Ok(None);
         };
         self.records_matching_query(Box::new(TermQuery::new(
+            Term::from_field_text(field, record_id),
+            IndexRecordOption::Basic,
+        )))
+        .map(Some)
+    }
+
+    pub(crate) fn records_by_canonical_id_with_segments(
+        &self,
+        record_id: &str,
+    ) -> Result<Option<Vec<(String, Record)>>> {
+        let Some(field) = self.fields.canonical_record_id else {
+            return Ok(None);
+        };
+        self.records_matching_query_with_segments(Box::new(TermQuery::new(
             Term::from_field_text(field, record_id),
             IndexRecordOption::Basic,
         )))
@@ -1394,6 +1428,24 @@ impl SearchIndex {
         session_id: Option<&str>,
         source: Option<crate::types::SourceKind>,
     ) -> Result<Vec<Record>> {
+        let query = self.context_scope_query(session_id, source);
+        self.records_matching_query(query)
+    }
+
+    pub(crate) fn records_by_context_scope_with_segments(
+        &self,
+        session_id: Option<&str>,
+        source: Option<crate::types::SourceKind>,
+    ) -> Result<Vec<(String, Record)>> {
+        let query = self.context_scope_query(session_id, source);
+        self.records_matching_query_with_segments(query)
+    }
+
+    fn context_scope_query(
+        &self,
+        session_id: Option<&str>,
+        source: Option<crate::types::SourceKind>,
+    ) -> Box<dyn Query> {
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         if let Some(session_id) = session_id {
             clauses.push((
@@ -1409,12 +1461,11 @@ impl SearchIndex {
         {
             clauses.push((Occur::Must, query));
         }
-        let query: Box<dyn Query> = if clauses.is_empty() {
+        if clauses.is_empty() {
             Box::new(AllQuery)
         } else {
             Box::new(BooleanQuery::new(clauses))
-        };
-        self.records_matching_query(query)
+        }
     }
 
     #[cfg(test)]
@@ -1459,6 +1510,30 @@ impl SearchIndex {
             .map(|(_, address)| {
                 let doc = searcher.doc::<TantivyDocument>(address)?;
                 Ok(record_from_doc(&self.fields, &doc))
+            })
+            .collect()
+    }
+
+    fn records_matching_query_with_segments(
+        &self,
+        query: Box<dyn Query>,
+    ) -> Result<Vec<(String, Record)>> {
+        let reader = self.reader()?;
+        let searcher = reader.searcher();
+        let count = searcher.search(query.as_ref(), &Count)?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let top_docs = searcher.search(query.as_ref(), &TopDocs::with_limit(count))?;
+        top_docs
+            .into_iter()
+            .map(|(_, address)| {
+                let seg_id = searcher
+                    .segment_reader(address.segment_ord)
+                    .segment_id()
+                    .uuid_string();
+                let doc = searcher.doc::<TantivyDocument>(address)?;
+                Ok((seg_id, record_from_doc(&self.fields, &doc)))
             })
             .collect()
     }
@@ -1765,6 +1840,16 @@ impl SearchIndex {
             records.push(record_from_doc(&self.fields, &doc));
         }
         Ok(records)
+    }
+
+    pub fn records_by_session_id_with_segments(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<(String, Record)>> {
+        self.records_matching_query_with_segments(Box::new(TermQuery::new(
+            Term::from_field_text(self.fields.session_id, session_id),
+            IndexRecordOption::Basic,
+        )))
     }
 
     /// Every source path indexed under `session_id`, read from identity fast fields where the
@@ -2166,6 +2251,24 @@ impl SearchIndex {
 
     pub fn recent_records(&self, limit: usize) -> Result<Vec<Record>> {
         self.recent_records_filtered(limit, None, None)
+    }
+
+    pub fn recent_records_with_segments(&self, limit: usize) -> Result<Vec<(String, Record)>> {
+        let reader = self.reader()?;
+        let searcher = reader.searcher();
+        let collector =
+            TopDocs::with_limit(limit.max(1)).order_by_fast_field::<u64>("ts", Order::Desc);
+        let top_docs: Vec<(u64, tantivy::DocAddress)> = searcher.search(&AllQuery, &collector)?;
+        let mut records = Vec::with_capacity(top_docs.len());
+        for (_ts, addr) in top_docs {
+            let seg_id = searcher
+                .segment_reader(addr.segment_ord)
+                .segment_id()
+                .uuid_string();
+            let doc = searcher.doc::<TantivyDocument>(addr)?;
+            records.push((seg_id, record_from_doc(&self.fields, &doc)));
+        }
+        Ok(records)
     }
 
     pub fn recent_records_for_source(

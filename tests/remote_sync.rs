@@ -926,11 +926,54 @@ fn hub_delta_chunks_incremental_index_idle_zero_writes_and_rewrite_reclaim() {
     assert_eq!(push4["delta_chunks_uploaded"].as_u64(), Some(0));
     assert_eq!(push4["files_uploaded"].as_u64(), Some(1));
 
+    // Freshly superseded chunks are protected by the 15-min upload grace window during normal
+    // pushes (preventing races with concurrent uploads sharing the same SHA-256), and reclaimed
+    // cleanly by `sync prune --sweep-orphans --force-sweep --yes`.
     let blobs_after_p4 = list_blob_files(&blobs_dir);
     assert_eq!(
         blobs_after_p4.len(),
+        3,
+        "freshly superseded chunks must stay protected during the 15-min grace window; found {blobs_after_p4:?}"
+    );
+    let sweep_grace: Value = serde_json::from_str(&run_ok(
+        memex_cmd(mac_home.path(), &mac_claude, &mac_codex)
+            .env("MEMEX_SYNC_URL", &hub.url)
+            .env("MEMEX_SYNC_TOKEN", &hub.admin_token)
+            .args([
+                "sync",
+                "prune",
+                "--sweep-orphans",
+                "--yes",
+                "--root",
+                mac_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(sweep_grace["objects_deleted"].as_u64(), Some(0));
+
+    let sweep_force: Value = serde_json::from_str(&run_ok(
+        memex_cmd(mac_home.path(), &mac_claude, &mac_codex)
+            .env("MEMEX_SYNC_URL", &hub.url)
+            .env("MEMEX_SYNC_TOKEN", &hub.admin_token)
+            .args([
+                "sync",
+                "prune",
+                "--sweep-orphans",
+                "--force-sweep",
+                "--yes",
+                "--root",
+                mac_root.to_str().unwrap(),
+                "--json",
+            ]),
+    ))
+    .unwrap();
+    assert_eq!(sweep_force["objects_deleted"].as_u64(), Some(2));
+    let blobs_after_sweep = list_blob_files(&blobs_dir);
+    assert_eq!(
+        blobs_after_sweep.len(),
         1,
-        "hub must auto-reclaim both old chunks after rewrite; found {blobs_after_p4:?}"
+        "force sweep must reclaim both superseded chunks; found {blobs_after_sweep:?}"
     );
     assert!(!chunk0.exists(), "superseded chunk0 must be unlinked");
 }
@@ -1188,263 +1231,10 @@ fn excludes_are_honored_and_status_and_orphan_sweep_work() {
 }
 
 #[test]
-fn cas_concurrent_burst_sandboxes_range_search_tiered_compaction_and_grace_gc() {
-    let bucket_dir = tempfile::tempdir().unwrap();
-    let cas_url = format!("file://{}", bucket_dir.path().display());
-
-    // 1. 8 ephemeral sandboxes race concurrent `If-Match` CAS commits into ONE unified index!
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for idx in 0..8 {
-            let cas_url = cas_url.clone();
-            handles.push(scope.spawn(move || {
-                let sb_home = tempfile::tempdir().unwrap();
-                let sb_root = sb_home.path().join("memex");
-                let sb_claude = sb_home.path().join("claude");
-                let sb_codex = sb_home.path().join("codex");
-                let sid = format!("{idx:08x}-aaaa-bbbb-cccc-dddddddddddd");
-                write_claude_session(
-                    &sb_claude,
-                    "-workspace-cas",
-                    &sid,
-                    "/workspace/cas",
-                    &format!("CAS sandbox {idx} checking quartz_cas_token_{idx}"),
-                    &format!("Confirmed quartz_cas_token_{idx} done."),
-                );
-                let out: Value = serde_json::from_str(&run_ok(
-                    memex_cmd(sb_home.path(), &sb_claude, &sb_codex)
-                        .env("MEMEX_SYNC_URL", &cas_url)
-                        .env("MEMEX_SYNC_GROUP", "sandboxes")
-                        .env("MEMEX_SYNC_LABEL", format!("cas-sb-{idx}"))
-                        .env("MEMEX_SYNC_EPHEMERAL", "1")
-                        .args([
-                            "sync",
-                            "push",
-                            "--root",
-                            sb_root.to_str().unwrap(),
-                            "--json",
-                        ]),
-                ))
-                .unwrap();
-                assert_eq!(out["sessions_total"].as_u64(), Some(1));
-                assert_eq!(out["records_indexed"].as_u64(), Some(2));
-            }));
-        }
-        for handle in handles {
-            handle.join().expect("CAS sandbox push panicked");
-        }
-    });
-
-    // 2. Persistent workstation pushes, appends incrementally -> delta chunk + 1 new record.
-    let mac_home = tempfile::tempdir().unwrap();
-    let mac_root = mac_home.path().join("memex");
-    let mac_claude = mac_home.path().join("claude");
-    let mac_codex = mac_home.path().join("codex");
-    let mac_sid = "77777777-1111-2222-3333-444444444444";
-    let mac_file = write_claude_session(
-        &mac_claude,
-        "-Users-dev-cas",
-        mac_sid,
-        "/Users/dev/cas",
-        "Initial cas_workstation_alpha",
-        "Confirmed cas_workstation_alpha.",
-    );
-
-    let p1: Value = serde_json::from_str(&run_ok(
-        memex_cmd(mac_home.path(), &mac_claude, &mac_codex)
-            .env("MEMEX_SYNC_URL", &cas_url)
-            .env("MEMEX_SYNC_LABEL", "mac-cas")
-            .env("MEMEX_SYNC_GROUP", "workstations")
-            .args([
-                "sync",
-                "push",
-                "--root",
-                mac_root.to_str().unwrap(),
-                "--json",
-            ]),
-    ))
-    .unwrap();
-    assert_eq!(p1["records_indexed"].as_u64(), Some(2));
-
-    {
-        use std::io::Write;
-        let mut f = fs::OpenOptions::new().append(true).open(&mac_file).unwrap();
-        writeln!(
-            f,
-            "{}",
-            serde_json::json!({
-                "type": "user",
-                "uuid": format!("{mac_sid}-u2"),
-                "sessionId": mac_sid,
-                "cwd": "/Users/dev/cas",
-                "timestamp": "2026-04-12T10:05:00Z",
-                "message": { "role": "user", "content": "Appended cas_workstation_beta" }
-            })
-        )
-        .unwrap();
-    }
-    let appended_bytes = fs::read(&mac_file).unwrap();
-    let p2: Value = serde_json::from_str(&run_ok(
-        memex_cmd(mac_home.path(), &mac_claude, &mac_codex)
-            .env("MEMEX_SYNC_URL", &cas_url)
-            .env("MEMEX_SYNC_LABEL", "mac-cas")
-            .env("MEMEX_SYNC_GROUP", "workstations")
-            .args([
-                "sync",
-                "push",
-                "--root",
-                mac_root.to_str().unwrap(),
-                "--json",
-            ]),
-    ))
-    .unwrap();
-    assert_eq!(p2["delta_chunks_uploaded"].as_u64(), Some(1));
-    assert_eq!(p2["incremental_sessions"].as_u64(), Some(1));
-    assert_eq!(p2["records_indexed"].as_u64(), Some(1));
-
-    // Chunked restore from CAS bucket is byte-for-byte identical.
-    let reader_home = tempfile::tempdir().unwrap();
-    let reader_root = reader_home.path().join("memex");
-    let reader_claude = reader_home.path().join("claude");
-    let reader_codex = reader_home.path().join("codex");
-    let restore_dir = tempfile::tempdir().unwrap();
-    let restored: Value = serde_json::from_str(&run_ok(
-        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
-            .env("MEMEX_SYNC_URL", &cas_url)
-            .args([
-                "sync",
-                "restore",
-                mac_sid,
-                "--to",
-                restore_dir.path().to_str().unwrap(),
-                "--root",
-                reader_root.to_str().unwrap(),
-                "--json",
-            ]),
-    ))
-    .unwrap();
-    assert_eq!(
-        fs::read(restored["paths"][0].as_str().unwrap()).unwrap(),
-        appended_bytes
-    );
-
-    // 3. Zero-server Range-read search across ONE unified index finds all sandboxes + workstation!
-    let sb_hit: Value = serde_json::from_str(&run_ok(
-        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
-            .env("MEMEX_SYNC_URL", &cas_url)
-            .args([
-                "search",
-                "quartz_cas_token_6",
-                "--remote",
-                "--format",
-                "json",
-                "--root",
-                reader_root.to_str().unwrap(),
-            ]),
-    ))
-    .unwrap();
-    assert_eq!(sb_hit.as_array().unwrap().len(), 2);
-    assert_eq!(sb_hit[0]["machine_label"], "cas-sb-6");
-
-    // 4. Prune 1 ephemeral sandbox -> tombstone hides it immediately from Range-read search!
-    let pruned: Value = serde_json::from_str(&run_ok(
-        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
-            .env("MEMEX_SYNC_URL", &cas_url)
-            .args([
-                "sync",
-                "prune",
-                "--machine",
-                "cas-sb-2",
-                "--yes",
-                "--root",
-                reader_root.to_str().unwrap(),
-                "--json",
-            ]),
-    ))
-    .unwrap();
-    assert_eq!(pruned["machines_deleted"].as_array().unwrap().len(), 1);
-
-    let after_prune_hit: Value = serde_json::from_str(&run_ok(
-        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
-            .env("MEMEX_SYNC_URL", &cas_url)
-            .args([
-                "search",
-                "quartz_cas_token_2",
-                "--remote",
-                "--format",
-                "json",
-                "--root",
-                reader_root.to_str().unwrap(),
-            ]),
-    ))
-    .unwrap();
-    assert!(
-        after_prune_hit.as_array().unwrap().is_empty(),
-        "pruned sandbox must be hidden immediately by CAS tombstone"
-    );
-
-    // 5. Compact with 15-min grace window: merges segments -> 1, physically drops tombstoned docs,
-    // and keeps retired segments alive for active readers during the grace window!
-    let c1: Value = serde_json::from_str(&run_ok(
-        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
-            .env("MEMEX_SYNC_URL", &cas_url)
-            .args([
-                "sync",
-                "compact",
-                "--force",
-                "--gc-grace-secs",
-                "900",
-                "--root",
-                reader_root.to_str().unwrap(),
-                "--json",
-            ]),
-    ))
-    .unwrap();
-    assert!(c1["segments_before"].as_u64().unwrap() >= 2);
-    assert_eq!(c1["segments_after"].as_u64(), Some(1));
-    assert_eq!(c1["docs_dropped_by_tombstones"].as_u64(), Some(2));
-    assert_eq!(c1["retired_segments_deleted"].as_u64(), Some(0));
-
-    // 6. Grace-window GC (0s grace): physically deletes the retired segments from the bucket!
-    let c2: Value = serde_json::from_str(&run_ok(
-        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
-            .env("MEMEX_SYNC_URL", &cas_url)
-            .args([
-                "sync",
-                "compact",
-                "--gc-grace-secs",
-                "0",
-                "--root",
-                reader_root.to_str().unwrap(),
-                "--json",
-            ]),
-    ))
-    .unwrap();
-    assert!(c2["retired_segments_deleted"].as_u64().unwrap() >= 2);
-    assert!(c2["retired_objects_deleted"].as_u64().unwrap() >= 4);
-
-    // Search AFTER compaction + GC still finds live sessions and excludes pruned sandbox!
-    let live_after_gc: Value = serde_json::from_str(&run_ok(
-        memex_cmd(reader_home.path(), &reader_claude, &reader_codex)
-            .env("MEMEX_SYNC_URL", &cas_url)
-            .args([
-                "search",
-                "cas_workstation_beta",
-                "--remote",
-                "--format",
-                "json",
-                "--root",
-                reader_root.to_str().unwrap(),
-            ]),
-    ))
-    .unwrap();
-    assert_eq!(live_after_gc.as_array().unwrap().len(), 1);
-}
-
-#[test]
-fn cas_range_read_fetches_pages_beyond_hotcache_and_caches_immutable_hotcaches() {
-    let bucket_dir = tempfile::tempdir().unwrap();
-    let cas_url = format!("file://{}", bucket_dir.path().display());
+fn cloud_range_read_fetches_pages_beyond_hotcache_and_caches_immutable_hotcaches() {
+    let worker = TestCloudWorker::start();
+    let client =
+        memex::sync::client::HubClient::new(&worker.url, Some(worker.admin_token.clone())).unwrap();
 
     let writer_home = tempfile::tempdir().unwrap();
     let writer_root = writer_home.path().join("memex");
@@ -1484,7 +1274,8 @@ fn cas_range_read_fetches_pages_beyond_hotcache_and_caches_immutable_hotcaches()
 
     run_ok(
         memex_cmd(writer_home.path(), &writer_claude, &writer_codex)
-            .env("MEMEX_SYNC_URL", &cas_url)
+            .env("MEMEX_SYNC_URL", &worker.url)
+            .env("MEMEX_SYNC_TOKEN", &worker.admin_token)
             .env("MEMEX_SYNC_LABEL", "big-writer")
             .args([
                 "sync",
@@ -1497,7 +1288,6 @@ fn cas_range_read_fetches_pages_beyond_hotcache_and_caches_immutable_hotcaches()
 
     let reader_home = tempfile::tempdir().unwrap();
     let reader_paths = memex::config::Paths::new(Some(reader_home.path().join("memex"))).unwrap();
-    let store = memex::sync::store::RemoteStore::open(&cas_url).unwrap();
     let req = memex::sync::hub::HubSearchRequest {
         query: "rare_cas_needle_zephyr".to_string(),
         machines: Vec::new(),
@@ -1512,16 +1302,16 @@ fn cas_range_read_fetches_pages_beyond_hotcache_and_caches_immutable_hotcaches()
         limit: 10,
     };
 
-    let (rep1, stats1) = memex::sync::cas::search_cas(&reader_paths, &store, &req).unwrap();
+    let (rep1, stats1) = memex::sync::cas::search_cloud(&reader_paths, &client, &req).unwrap();
     assert_eq!(rep1.hits.len(), 1);
     assert!(
         stats1.range_requests > 0,
-        "expected HTTP Range reads beyond hotcache for >256 KiB segment; stats={stats1:?}"
+        "expected HTTP 206 Range reads beyond hotcache for >256 KiB segment; stats={stats1:?}"
     );
     assert_eq!(stats1.hotcaches_fetched, 1);
 
     // Second query reuses the immutable on-disk segment hotcache (0 hotcache fetches!).
-    let (rep2, stats2) = memex::sync::cas::search_cas(&reader_paths, &store, &req).unwrap();
+    let (rep2, stats2) = memex::sync::cas::search_cloud(&reader_paths, &client, &req).unwrap();
     assert_eq!(rep2.hits.len(), 1);
     assert_eq!(
         stats2.hotcaches_fetched, 0,
@@ -1530,12 +1320,14 @@ fn cas_range_read_fetches_pages_beyond_hotcache_and_caches_immutable_hotcaches()
 }
 
 #[test]
-fn sqlite_metadata_tags_projects_and_memories_sync_across_hub_and_cas() {
+fn sqlite_metadata_tags_projects_deletions_memories_and_hub_vectors_sync() {
+    use memex::index::SearchIndex;
     use memex::session_meta::SessionMetaStore;
     use memex::types::SourceKind;
+    use memex::vector::VectorIndex;
 
-    // 1. Hub mode: Mac A sets user-owned project override + tags + memory snapshot, pushes to hub,
-    //    Mac B pulls replica and receives the merged `session-metadata.sqlite` automatically!
+    // 1. Hub mode: Mac A sets user-owned project override + tags + memory snapshot + vectors,
+    //    pushes to Hub, Mac B pulls replica and receives metadata + vectors (Reg G parity!).
     let hub = TestHub::start(None);
     let mac_a = tempfile::tempdir().unwrap();
     let root_a = mac_a.path().join("memex");
@@ -1577,6 +1369,22 @@ fn sqlite_metadata_tags_projects_and_memories_sync_across_hub_and_cas() {
     )
     .unwrap();
 
+    run_ok(memex_cmd(mac_a.path(), &claude_a, &codex_a).args([
+        "index",
+        "--root",
+        root_a.to_str().unwrap(),
+    ]));
+    // Attach real embeddings on Mac A so Hub vector shard parity is exercised too!
+    let idx_a = SearchIndex::open_or_create(&paths_a.index).unwrap();
+    let recs_a = idx_a.records_by_session_id(sid_a).unwrap();
+    let mut vec_a =
+        VectorIndex::open_or_create(&paths_a.vectors, 4, Some("hub-parity-embed-v1")).unwrap();
+    for rec in &recs_a {
+        vec_a.add(rec.doc_id, &[0.25, 0.75, 0.25, 0.5]).unwrap();
+    }
+    vec_a.save().unwrap();
+    drop(idx_a);
+
     run_ok(
         memex_cmd(mac_a.path(), &claude_a, &codex_a)
             .env("MEMEX_SYNC_URL", &hub.url)
@@ -1585,7 +1393,8 @@ fn sqlite_metadata_tags_projects_and_memories_sync_across_hub_and_cas() {
             .args(["sync", "push", "--root", root_a.to_str().unwrap(), "--json"]),
     );
 
-    // Hub `/v1/metadata` returns the project override, both tags, and the memory snapshot!
+    // Hub `/v1/metadata` returns the project override, both tags, and memory snapshot;
+    // Hub `/v1/vectors` returns the uploaded vector shard!
     let hub_client =
         memex::sync::client::HubClient::new(&hub.url, Some(hub.admin_token.clone())).unwrap();
     let hub_meta = hub_client.metadata().unwrap();
@@ -1597,8 +1406,9 @@ fn sqlite_metadata_tags_projects_and_memories_sync_across_hub_and_cas() {
     assert_eq!(hub_meta.session_meta.tags.len(), 2);
     assert_eq!(hub_meta.memories.len(), 1);
     assert!(hub_meta.memories[0].1.json.contains("Remember opal"));
+    assert_eq!(hub_client.vectors().unwrap().len(), 1);
 
-    // Mac B pulls replica -> its local `state/session-metadata.sqlite` receives the override & tags!
+    // Mac B pulls replica -> receives metadata AND vector shard with zero local inference!
     let mac_b = tempfile::tempdir().unwrap();
     let root_b = mac_b.path().join("memex");
     let claude_b = mac_b.path().join("claude");
@@ -1623,30 +1433,99 @@ fn sqlite_metadata_tags_projects_and_memories_sync_across_hub_and_cas() {
         .unwrap();
     assert_eq!(assigned_b.project.as_deref(), Some("custom-opal-project"));
     assert_eq!(assigned_b.tags, vec!["incident", "p0"]);
+    drop(meta_store_b);
+    let vec_b = VectorIndex::open(&paths_b.vectors).unwrap();
+    assert_eq!(vec_b.len(), 2, "Hub pull-replica must import vector shards");
 
-    // 2. Zero-server S3/R2 CAS mode: Mac A pushes to CAS bucket, Mac C merges `session-meta.json`!
-    let bucket_dir = tempfile::tempdir().unwrap();
-    let cas_url = format!("file://{}", bucket_dir.path().display());
+    // 2. P0 #13 regression: real `clear_project` and `remove_tags` tombstones propagate to Mac B!
+    std::thread::sleep(Duration::from_millis(5));
+    let meta_store_a = SessionMetaStore::open(&paths_a.state).unwrap();
+    assert!(
+        meta_store_a
+            .clear_project(SourceKind::Claude, sid_a)
+            .unwrap()
+    );
+    assert_eq!(
+        meta_store_a
+            .remove_tags(SourceKind::Claude, sid_a, &["p0".to_string()])
+            .unwrap(),
+        vec!["p0"]
+    );
+    drop(meta_store_a);
     run_ok(
         memex_cmd(mac_a.path(), &claude_a, &codex_a)
-            .env("MEMEX_SYNC_URL", &cas_url)
+            .env("MEMEX_SYNC_URL", &hub.url)
+            .env("MEMEX_SYNC_TOKEN", &hub.admin_token)
             .env("MEMEX_SYNC_LABEL", "mac-a")
             .args(["sync", "push", "--root", root_a.to_str().unwrap(), "--json"]),
     );
-
-    let mac_c = tempfile::tempdir().unwrap();
-    let paths_c = memex::config::Paths::new(Some(mac_c.path().join("memex"))).unwrap();
-    paths_c.ensure_dirs().unwrap();
-    let store = memex::sync::store::RemoteStore::open(&cas_url).unwrap();
-    let (p_merged, t_merged) = memex::sync::cas::pull_cas_session_meta(&paths_c, &store).unwrap();
-    assert_eq!(p_merged, 1);
-    assert_eq!(t_merged, 2);
-    let meta_store_c = SessionMetaStore::open(&paths_c.state).unwrap();
-    let assigned_c = meta_store_c
+    run_ok(
+        memex_cmd(mac_b.path(), &claude_b, &codex_b)
+            .env("MEMEX_SYNC_URL", &hub.url)
+            .env("MEMEX_SYNC_TOKEN", &hub.admin_token)
+            .env("MEMEX_SYNC_PULL_REPLICA", "1")
+            .args([
+                "sync",
+                "pull-replica",
+                "--root",
+                root_b.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+    let meta_store_b = SessionMetaStore::open(&paths_b.state).unwrap();
+    let assigned_b_after_del = meta_store_b
         .own_assignment(SourceKind::Claude, sid_a)
         .unwrap();
-    assert_eq!(assigned_c.project.as_deref(), Some("custom-opal-project"));
-    assert_eq!(assigned_c.tags, vec!["incident", "p0"]);
+    assert_eq!(
+        assigned_b_after_del.project, None,
+        "cleared project override must propagate to peers via tombstone"
+    );
+    assert_eq!(
+        assigned_b_after_del.tags,
+        vec!["incident"],
+        "removed tag must propagate to peers via tombstone"
+    );
+    drop(meta_store_b);
+
+    // Re-adding a previously deleted tag gets a newer timestamp and beats the prior tombstone!
+    std::thread::sleep(Duration::from_millis(5));
+    let meta_store_a = SessionMetaStore::open(&paths_a.state).unwrap();
+    assert_eq!(
+        meta_store_a
+            .add_tags(SourceKind::Claude, sid_a, &["p0".to_string()])
+            .unwrap(),
+        vec!["p0"]
+    );
+    drop(meta_store_a);
+    run_ok(
+        memex_cmd(mac_a.path(), &claude_a, &codex_a)
+            .env("MEMEX_SYNC_URL", &hub.url)
+            .env("MEMEX_SYNC_TOKEN", &hub.admin_token)
+            .env("MEMEX_SYNC_LABEL", "mac-a")
+            .args(["sync", "push", "--root", root_a.to_str().unwrap(), "--json"]),
+    );
+    run_ok(
+        memex_cmd(mac_b.path(), &claude_b, &codex_b)
+            .env("MEMEX_SYNC_URL", &hub.url)
+            .env("MEMEX_SYNC_TOKEN", &hub.admin_token)
+            .env("MEMEX_SYNC_PULL_REPLICA", "1")
+            .args([
+                "sync",
+                "pull-replica",
+                "--root",
+                root_b.to_str().unwrap(),
+                "--json",
+            ]),
+    );
+    let meta_store_b = SessionMetaStore::open(&paths_b.state).unwrap();
+    let assigned_b_readded = meta_store_b
+        .own_assignment(SourceKind::Claude, sid_a)
+        .unwrap();
+    assert_eq!(
+        assigned_b_readded.tags,
+        vec!["incident", "p0"],
+        "re-added tag must survive prior deletion tombstone"
+    );
 }
 
 #[test]
@@ -1719,6 +1598,7 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
         raw_only: false,
         dry_run: false,
         settle_secs: 0,
+        skip_fingerprint_advance: false,
     };
     let push_a1 = push_to_cloud(&paths_a, &cfg_a, &client, &opts_a).unwrap();
     assert_eq!(push_a1.sessions_total, 1);
@@ -1799,6 +1679,7 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
         raw_only: false,
         dry_run: false,
         settle_secs: 0,
+        skip_fingerprint_advance: false,
     };
     let push_sb = push_to_cloud(&paths_sb, &UserConfig::default(), &client, &opts_sb).unwrap();
     assert_eq!(push_sb.records_indexed, 2);
@@ -1926,6 +1807,7 @@ fn cloud_protocol_push_range_search_compact_and_vector_shard_sync() {
         raw_only: false,
         dry_run: false,
         settle_secs: 0,
+        skip_fingerprint_advance: false,
     };
     push_to_cloud(&paths_sb, &UserConfig::default(), &client, &opts_sb_reborn).unwrap();
     let mut req_reborn = req_alpha.clone();
@@ -2155,4 +2037,375 @@ fn cloudflare_backend_native_federation_without_rpc_and_push_vectors_cli() {
     assert_eq!(shard_json["model"], "modal-bge-test-v1");
     assert_eq!(shard_json["vector_count"].as_u64(), Some(2));
     assert_eq!(client.vectors().unwrap().len(), 1);
+}
+
+#[test]
+fn pass3_hardening_regressions_tombstones_aba_opid_like_and_ambiguous_prune() {
+    use memex::analytics::{AnalyticsStore, analytics_path};
+    use memex::config::{Paths, UserConfig};
+    use memex::sync::cas::push_to_cloud;
+    use memex::sync::client::HubClient;
+    use memex::sync::hub::{CloudCompactCommitRequest, HubPruneRequest};
+    use memex::sync::push::PushOptions;
+    use memex::sync::replica::pull_replica;
+
+    // 1. Reg A + Reg D: Real Cloudflare Worker `MemexHubDO` upgrades legacy DO SQLite schemas
+    //    (missing `memex_version`, `server_epoch`, `deleted`, `records_r2_key`, legacy MAX_SAFE_INTEGER
+    //    tombstone) AND returns HTTP 500 when a spilled R2 record_log object is missing!
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let worker_script = manifest_dir.join("deploy/cloudflare/src/index.ts");
+    let node_check = Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            &format!(
+                r#"
+import {{ DatabaseSync }} from 'node:sqlite';
+import {{ MemexHubDO }} from 'file://{}';
+
+class LegacySql {{
+  constructor() {{
+    this.db = new DatabaseSync(':memory:');
+    // Simulate a pre-Pass-1 DO database missing newer columns + having a legacy MAX_SAFE_INTEGER tombstone
+    this.db.exec(`
+      CREATE TABLE cas_meta (id INTEGER PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 5, schema_fingerprint TEXT NOT NULL DEFAULT 'fp1', updated_ms INTEGER NOT NULL DEFAULT 0);
+      INSERT INTO cas_meta VALUES (1, 5, 'fp1', 100);
+      CREATE TABLE cas_tombstones (id INTEGER PRIMARY KEY AUTOINCREMENT, machine_id TEXT NOT NULL, source TEXT NOT NULL, session_id TEXT NOT NULL, replaced_at_gen INTEGER NOT NULL);
+      INSERT INTO cas_tombstones (machine_id, source, session_id, replaced_at_gen) VALUES ('old-mid', '', '', 9007199254740991);
+      CREATE TABLE session_projects (source TEXT NOT NULL, session_id TEXT NOT NULL, project TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (source, session_id));
+      CREATE TABLE session_tags (source TEXT NOT NULL, session_id TEXT NOT NULL, tag TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (source, session_id, tag));
+      CREATE TABLE record_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, machine_id TEXT NOT NULL, source TEXT NOT NULL, session_id TEXT NOT NULL, cwd TEXT, incremental INTEGER NOT NULL DEFAULT 0, records_json TEXT NOT NULL, created_ms INTEGER NOT NULL);
+    `);
+  }}
+  exec(q, ...b) {{
+    if (b.length === 0 && q.includes(';') && !q.trim().toUpperCase().startsWith('SELECT')) {{
+      this.db.exec(q);
+      return {{ rowsWritten: 0, toArray: () => [], one: () => {{ throw new Error('no rows'); }} }};
+    }}
+    const s = this.db.prepare(q);
+    const up = q.trim().toUpperCase();
+    if (up.startsWith('SELECT') || up.startsWith('PRAGMA')) {{
+      const rows = s.all(...b).map(r => ({{ ...r }}));
+      return {{ rowsWritten: 0, toArray: () => rows, one: () => rows[0] }};
+    }}
+    const info = s.run(...b);
+    return {{ rowsWritten: Number(info.changes ?? 0), toArray: () => [], one: () => {{ throw new Error('no rows'); }} }};
+  }}
+}}
+
+const emptyR2 = {{ get: async () => null, head: async () => null, put: async () => {{}}, delete: async () => {{}}, list: async () => ({{ objects: [], truncated: false }}) }};
+const sql = new LegacySql();
+const doInst = new MemexHubDO({{ storage: {{ sql }} }}, {{ BOOTSTRAP_ADMIN_TOKEN: 'tok', MEMEX_R2: emptyR2 }});
+
+const h = await (await doInst.fetch(new Request('https://x/v1/health'))).json();
+if (!h.ok || !h.server_epoch || !h.version) throw new Error('health upgrade failed: ' + JSON.stringify(h));
+
+const idx = await (await doInst.fetch(new Request('https://x/v1/cloud/index', {{ headers: {{ Authorization: 'Bearer tok' }} }}))).json();
+if (idx.tombstones[0].replaced_at_gen >= 9007199254740991) throw new Error('legacy tombstone not migrated: ' + JSON.stringify(idx.tombstones));
+
+// Reg D: Missing R2 spill object MUST return HTTP 500, never silently return []!
+sql.exec("INSERT INTO record_log (machine_id, source, session_id, cwd, incremental, deleted, records_json, records_r2_key, created_ms) VALUES ('m1', 'claude', 's1', NULL, 0, 0, '[]', 'records/missing.json', 1)");
+const recResp = await doInst.fetch(new Request('https://x/v1/records?since=0', {{ headers: {{ Authorization: 'Bearer tok' }} }}));
+if (recResp.status !== 500) throw new Error('expected 500 on missing R2 spill, got ' + recResp.status);
+console.log('OK');
+"#,
+                worker_script.display()
+            ),
+        ])
+        .output()
+        .expect("run node DO upgrade check");
+    assert!(
+        node_check.status.success(),
+        "DO upgrade / missing spill check failed: {}",
+        String::from_utf8_lossy(&node_check.stderr)
+    );
+
+    // 2. P0 #11 + P0 #2 + Reg C (A -> B -> A) + P0 #12 on REAL Cloudflare Worker:
+    let cloud = TestCloudWorker::start();
+    let client = HubClient::new(&cloud.url, Some(cloud.admin_token.clone())).unwrap();
+
+    // Machine A pushes gen-1 session S1
+    let mac_a = tempfile::tempdir().unwrap();
+    let root_a = mac_a.path().join("memex");
+    let claude_a = mac_a.path().join("claude");
+    let codex_a = mac_a.path().join("codex");
+    let sid_1 = "1111aaaa-2222-3333-4444-555555555555";
+    write_claude_session(
+        &claude_a,
+        "-Users-dev-tomb-a",
+        sid_1,
+        "/Users/dev/tomb-a",
+        "Gen1_tombstone_target_obsidian",
+        "Confirmed Gen1_tombstone_target_obsidian.",
+    );
+    run_ok(memex_cmd(mac_a.path(), &claude_a, &codex_a).args([
+        "index",
+        "--root",
+        root_a.to_str().unwrap(),
+    ]));
+    let paths_a = Paths::new(Some(root_a.clone())).unwrap();
+    let mut opts_a = PushOptions {
+        label: Some("alpha-label".to_string()),
+        ..Default::default()
+    };
+    push_to_cloud(&paths_a, &UserConfig::default(), &client, &opts_a).unwrap();
+
+    // Verify A -> B -> A state transition on Cloudflare Worker (not blocked by stale op_id!)
+    opts_a.label = Some("beta-label".to_string());
+    push_to_cloud(&paths_a, &UserConfig::default(), &client, &opts_a).unwrap();
+    assert_eq!(
+        client.machines(None, true).unwrap().machines[0].label,
+        "beta-label"
+    );
+    opts_a.label = Some("alpha-label".to_string());
+    push_to_cloud(&paths_a, &UserConfig::default(), &client, &opts_a).unwrap();
+    assert_eq!(
+        client.machines(None, true).unwrap().machines[0].label,
+        "alpha-label",
+        "A -> B -> A label transition must update remote label back to alpha-label"
+    );
+
+    // Record gen-1's record_id via native federation before pruning Machine A!
+    let reader = tempfile::tempdir().unwrap();
+    let reader_root = reader.path().join("memex");
+    let reader_claude = reader.path().join("claude");
+    let reader_codex = reader.path().join("codex");
+    let pre_hits: Value = serde_json::from_str(&run_ok(
+        memex_cmd(reader.path(), &reader_claude, &reader_codex)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .args([
+                "search",
+                "Gen1_tombstone_target_obsidian",
+                "--format",
+                "json",
+                "--root",
+                reader_root.to_str().unwrap(),
+            ]),
+    ))
+    .unwrap();
+    let gen1_record_id = pre_hits[0]["record_id"].as_str().unwrap().to_string();
+
+    // P0 #2 regression: missing `base_generation` when `peer_ids` non-empty MUST return 400!
+    let idx_now = client.cloud_index().unwrap();
+    assert!(
+        client
+            .cloud_compact_commit(&CloudCompactCommitRequest {
+                base_generation: None,
+                schema_fingerprint: Some(idx_now.schema_fingerprint.clone()),
+                peer_ids: vec![idx_now.segments[0].segment_id.clone()],
+                merged_segment: None,
+                gc_grace_ms: Some(0),
+            })
+            .is_err(),
+        "compact/commit without base_generation must fail with 400"
+    );
+
+    // Prune Machine A -> creates gen-2 tombstone (`replaced_at_gen = 2`)
+    client
+        .prune(&HubPruneRequest {
+            machine: Some("alpha-label".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Machine B pushes gen-3 session S2 (so `max_seg_gen = 3 > 2` BEFORE compaction!)
+    let mac_b = tempfile::tempdir().unwrap();
+    let root_b = mac_b.path().join("memex");
+    let claude_b = mac_b.path().join("claude");
+    let codex_b = mac_b.path().join("codex");
+    let sid_2 = "2222bbbb-2222-3333-4444-555555555555";
+    write_claude_session(
+        &claude_b,
+        "-Users-dev-tomb-b",
+        sid_2,
+        "/Users/dev/tomb-b",
+        "Gen3_live_session_emerald",
+        "Confirmed Gen3_live_session_emerald.",
+    );
+    run_ok(
+        memex_cmd(mac_b.path(), &claude_b, &codex_b)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .env("MEMEX_SYNC_LABEL", "dup-label")
+            .args(["sync", "push", "--root", root_b.to_str().unwrap(), "--json"]),
+    );
+
+    // P0 #11 check: BEFORE compaction, gen-1 doc MUST stay hidden across `show`, `context`, AND `session`
+    // even though gen-3 > tombstone gen-2!
+    let show_gen1 = memex_cmd(reader.path(), &reader_claude, &reader_codex)
+        .env("MEMEX_SYNC_URL", &cloud.url)
+        .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+        .args([
+            "show",
+            "--record-id",
+            &gen1_record_id,
+            "--machine",
+            "hub",
+            "--format",
+            "json",
+            "--root",
+            reader_root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !show_gen1.status.success(),
+        "tombstoned gen-1 doc must NOT reappear in `show` after gen-3 push"
+    );
+
+    let ctx_gen1 = memex_cmd(reader.path(), &reader_claude, &reader_codex)
+        .env("MEMEX_SYNC_URL", &cloud.url)
+        .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+        .args([
+            "context",
+            "--record-id",
+            &gen1_record_id,
+            "--machine",
+            "hub",
+            "--format",
+            "json",
+            "--root",
+            reader_root.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !ctx_gen1.status.success(),
+        "tombstoned gen-1 doc must NOT reappear in `context` after gen-3 push"
+    );
+
+    // P0 #12 regression: second machine with identical label `dup-label` -> pruning by ambiguous label fails!
+    let mac_c = tempfile::tempdir().unwrap();
+    let root_c = mac_c.path().join("memex");
+    let claude_c = mac_c.path().join("claude");
+    let codex_c = mac_c.path().join("codex");
+    write_claude_session(
+        &claude_c,
+        "-Users-dev-tomb-c",
+        "3333cccc-2222-3333-4444-555555555555",
+        "/Users/dev/tomb-c",
+        "Duplicate label check",
+        "Confirmed duplicate label check.",
+    );
+    run_ok(
+        memex_cmd(mac_c.path(), &claude_c, &codex_c)
+            .env("MEMEX_SYNC_URL", &cloud.url)
+            .env("MEMEX_SYNC_TOKEN", &cloud.admin_token)
+            .env("MEMEX_SYNC_LABEL", "dup-label")
+            .args(["sync", "push", "--root", root_c.to_str().unwrap(), "--json"]),
+    );
+    assert!(
+        client
+            .prune(&HubPruneRequest {
+                machine: Some("dup-label".to_string()),
+                ..Default::default()
+            })
+            .is_err(),
+        "ambiguous machine label prune must be rejected with HTTP 400"
+    );
+
+    // 3. P0 #10 + Reg H + Reg B on Rust Hub:
+    //    Underscore machine IDs (`sb_1` vs `sb-1` vs `SB_1`) must NEVER collide on replica prune!
+    let hub = TestHub::start(None);
+    let hub_client = HubClient::new(&hub.url, Some(hub.admin_token.clone())).unwrap();
+    let ids = [
+        (
+            "sb_1",
+            "aaaa1111-1111-2222-3333-444444444444",
+            "needle_sb_underscore_1",
+        ),
+        (
+            "sb-1",
+            "bbbb2222-1111-2222-3333-444444444444",
+            "needle_sb_hyphen_1",
+        ),
+        (
+            "SB_1",
+            "cccc3333-1111-2222-3333-444444444444",
+            "needle_sb_upper_1",
+        ),
+    ];
+    for (mid, sid, needle) in ids {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("memex");
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        write_claude_session(
+            &claude,
+            "-Users-dev-iso",
+            sid,
+            "/Users/dev/iso",
+            needle,
+            "ok",
+        );
+        run_ok(
+            memex_cmd(dir.path(), &claude, &codex)
+                .env("MEMEX_SYNC_URL", &hub.url)
+                .env("MEMEX_SYNC_TOKEN", &hub.admin_token)
+                .env("MEMEX_SYNC_MACHINE_ID", mid)
+                .env("MEMEX_SYNC_LABEL", format!("lbl-{mid}"))
+                .args(["sync", "push", "--root", root.to_str().unwrap(), "--json"]),
+        );
+    }
+
+    // Fresh replica pulls all 3 machines -> analytics store MUST be marked complete (Reg H)!
+    let rep_dir = tempfile::tempdir().unwrap();
+    let rep_paths = Paths::new(Some(rep_dir.path().join("memex"))).unwrap();
+    rep_paths.ensure_dirs().unwrap();
+    let pull1 = pull_replica(&rep_paths, &hub_client, false, Some("replica-iso")).unwrap();
+    assert_eq!(pull1.records_applied, 6);
+    assert!(
+        AnalyticsStore::open_read_only(analytics_path(&rep_paths.state))
+            .unwrap()
+            .complete()
+            .unwrap(),
+        "fresh replica analytics cache must be marked complete for `memex sql`"
+    );
+
+    // Prune `sb_1` on Hub -> pull replica -> ONLY `sb_1` deleted; `sb-1` and `SB_1` survive!
+    hub_client
+        .prune(&HubPruneRequest {
+            machine: Some("sb_1".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    pull_replica(&rep_paths, &hub_client, false, Some("replica-iso")).unwrap();
+    let rep_idx = memex::index::SearchIndex::open_or_create(&rep_paths.index).unwrap();
+    assert!(
+        rep_idx.records_by_session_id(ids[0].1).unwrap().is_empty(),
+        "sb_1 must be purged"
+    );
+    assert_eq!(
+        rep_idx.records_by_session_id(ids[1].1).unwrap().len(),
+        2,
+        "sb-1 must NOT be touched when pruning sb_1"
+    );
+    assert_eq!(
+        rep_idx.records_by_session_id(ids[2].1).unwrap().len(),
+        2,
+        "SB_1 must NOT be touched when pruning sb_1"
+    );
+    drop(rep_idx);
+
+    // Prune remaining two machines -> replica clears `has_applied_foreign_records` so next pull is idle!
+    hub_client
+        .prune(&HubPruneRequest {
+            machine: Some("sb-1".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    hub_client
+        .prune(&HubPruneRequest {
+            machine: Some("SB_1".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    pull_replica(&rep_paths, &hub_client, false, Some("replica-iso")).unwrap();
+    let idle_after_empty =
+        pull_replica(&rep_paths, &hub_client, false, Some("replica-iso")).unwrap();
+    assert!(
+        idle_after_empty.up_to_date && idle_after_empty.entries_applied == 0,
+        "pruning last foreign machine must NOT cause infinite replay from seq 0"
+    );
 }

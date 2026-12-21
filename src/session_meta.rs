@@ -39,6 +39,15 @@ const TABLES: &str = "
         created_at INTEGER NOT NULL,
         PRIMARY KEY (machine, source, session_id, tag)
     );
+    CREATE TABLE IF NOT EXISTS {schema}.session_meta_tombstones (
+        machine TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        source TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        tag TEXT NOT NULL DEFAULT '',
+        deleted_at INTEGER NOT NULL,
+        PRIMARY KEY (machine, kind, source, session_id, tag)
+    );
     CREATE INDEX IF NOT EXISTS {schema}.session_tags_tag_idx ON session_tags(tag);
 ";
 
@@ -148,6 +157,12 @@ impl SessionMetaStore {
     }
 
     pub fn set_project(&self, source: SourceKind, session_id: &str, project: &str) -> Result<()> {
+        let now = now_ms();
+        self.conn.execute(
+            "DELETE FROM session_meta_tombstones
+             WHERE machine = ?1 AND kind = 'project' AND source = ?2 AND session_id = ?3 AND tag = ''",
+            params![LOCAL_MACHINE_ID, source.storage_label(), session_id],
+        )?;
         self.conn.execute(
             "INSERT INTO session_projects(machine, source, session_id, project, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5)
@@ -158,18 +173,34 @@ impl SessionMetaStore {
                 source.storage_label(),
                 session_id,
                 project,
-                now_ms()
+                now
             ],
         )?;
         Ok(())
     }
 
-    /// Returns whether an override existed.
+    /// Returns whether an override existed. Records a deletion tombstone so remote sync
+    /// propagates the cleared project across machines instead of resurrecting it.
     pub fn clear_project(&self, source: SourceKind, session_id: &str) -> Result<bool> {
-        Ok(self.conn.execute(
+        let deleted = self.conn.execute(
             "DELETE FROM session_projects WHERE machine = ?1 AND source = ?2 AND session_id = ?3",
             params![LOCAL_MACHINE_ID, source.storage_label(), session_id],
-        )? > 0)
+        )? > 0;
+        if deleted {
+            self.conn.execute(
+                "INSERT INTO session_meta_tombstones(machine, kind, source, session_id, tag, deleted_at)
+                 VALUES(?1, 'project', ?2, ?3, '', ?4)
+                 ON CONFLICT(machine, kind, source, session_id, tag) DO UPDATE SET
+                     deleted_at = MAX(session_meta_tombstones.deleted_at, excluded.deleted_at)",
+                params![
+                    LOCAL_MACHINE_ID,
+                    source.storage_label(),
+                    session_id,
+                    now_ms()
+                ],
+            )?;
+        }
+        Ok(deleted)
     }
 
     /// Returns the tags that were not already present.
@@ -182,9 +213,26 @@ impl SessionMetaStore {
         let now = now_ms();
         let mut added = Vec::new();
         for tag in tags {
-            let inserted = self.conn.execute(
-                "INSERT OR IGNORE INTO session_tags(machine, source, session_id, tag, created_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
+            let existed: bool = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM session_tags
+                     WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND tag = ?4",
+                    params![LOCAL_MACHINE_ID, source.storage_label(), session_id, tag],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            self.conn.execute(
+                "DELETE FROM session_meta_tombstones
+                 WHERE machine = ?1 AND kind = 'tag' AND source = ?2 AND session_id = ?3 AND tag = ?4",
+                params![LOCAL_MACHINE_ID, source.storage_label(), session_id, tag],
+            )?;
+            self.conn.execute(
+                "INSERT INTO session_tags(machine, source, session_id, tag, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(machine, source, session_id, tag) DO UPDATE SET
+                     created_at = MAX(session_tags.created_at, excluded.created_at)",
                 params![
                     LOCAL_MACHINE_ID,
                     source.storage_label(),
@@ -193,20 +241,22 @@ impl SessionMetaStore {
                     now
                 ],
             )?;
-            if inserted > 0 {
+            if !existed {
                 added.push(tag.clone());
             }
         }
         Ok(added)
     }
 
-    /// Returns the tags that were present and removed.
+    /// Returns the tags that were present and removed. Records deletion tombstones so remote
+    /// sync propagates tag removal across machines instead of resurrecting deleted tags.
     pub fn remove_tags(
         &self,
         source: SourceKind,
         session_id: &str,
         tags: &[String],
     ) -> Result<Vec<String>> {
+        let now = now_ms();
         let mut removed = Vec::new();
         for tag in tags {
             let deleted = self.conn.execute(
@@ -215,6 +265,19 @@ impl SessionMetaStore {
                 params![LOCAL_MACHINE_ID, source.storage_label(), session_id, tag],
             )?;
             if deleted > 0 {
+                self.conn.execute(
+                    "INSERT INTO session_meta_tombstones(machine, kind, source, session_id, tag, deleted_at)
+                     VALUES(?1, 'tag', ?2, ?3, ?4, ?5)
+                     ON CONFLICT(machine, kind, source, session_id, tag) DO UPDATE SET
+                         deleted_at = MAX(session_meta_tombstones.deleted_at, excluded.deleted_at)",
+                    params![
+                        LOCAL_MACHINE_ID,
+                        source.storage_label(),
+                        session_id,
+                        tag,
+                        now
+                    ],
+                )?;
                 removed.push(tag.clone());
             }
         }

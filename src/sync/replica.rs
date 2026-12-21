@@ -15,7 +15,7 @@
 
 use super::client::HubClient;
 use super::hub::{HUB_PATH_PREFIX, encode_hub_path};
-use crate::analytics::{AnalyticsWriter, analytics_path};
+use crate::analytics::{AnalyticsStore, AnalyticsWriter, analytics_path};
 use crate::config::Paths;
 use crate::index::SearchIndex;
 use crate::lease::IngestLease;
@@ -58,6 +58,10 @@ struct ReplicaTargetState {
     last_meta_digest: Option<String>,
     #[serde(default)]
     imported_vector_shards: HashSet<String>,
+    /// Digest of `(last_seq, remote_shard_shas, local_vector_model)` at the last vector import
+    /// attempt so incompatible/early shards aren't permanently skipped yet idle ticks do 0 writes.
+    #[serde(default)]
+    last_vector_probe_key: Option<String>,
 }
 
 fn load_replica_state(paths: &Paths) -> ReplicaState {
@@ -113,10 +117,10 @@ fn local_has_replicated_rows(paths: &Paths) -> bool {
     ) else {
         return false;
     };
-    let pattern = format!("{HUB_PATH_PREFIX}%");
+    let prefix_chars = HUB_PATH_PREFIX.chars().count() as i64;
     conn.query_row(
-        "SELECT 1 FROM sessions WHERE source_path LIKE ?1 LIMIT 1",
-        rusqlite::params![pattern],
+        "SELECT 1 FROM sessions WHERE substr(source_path, 1, ?2) = ?1 LIMIT 1",
+        rusqlite::params![HUB_PATH_PREFIX, prefix_chars],
         |_| Ok(()),
     )
     .is_ok()
@@ -125,19 +129,21 @@ fn local_has_replicated_rows(paths: &Paths) -> bool {
 fn collect_hub_paths_for_machine(paths: &Paths, machine_prefix: &str) -> Vec<String> {
     let db_path = analytics_path(&paths.state);
     let mut out = HashSet::new();
+    let prefix_chars = machine_prefix.chars().count() as i64;
     if db_path.exists()
         && let Ok(conn) = rusqlite::Connection::open_with_flags(
             &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        && let Ok(mut stmt) =
-            conn.prepare("SELECT DISTINCT source_path FROM sessions WHERE source_path LIKE ?1")
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT source_path FROM sessions WHERE substr(source_path, 1, ?2) = ?1",
+        )
+        && let Ok(rows) = stmt.query_map(rusqlite::params![machine_prefix, prefix_chars], |r| {
+            r.get::<_, String>(0)
+        })
     {
-        let like = format!("{machine_prefix}%");
-        if let Ok(rows) = stmt.query_map(rusqlite::params![like], |r| r.get::<_, String>(0)) {
-            for sp in rows.flatten() {
-                out.insert(sp);
-            }
+        for sp in rows.flatten() {
+            out.insert(sp);
         }
     }
     if out.is_empty()
@@ -152,6 +158,32 @@ fn collect_hub_paths_for_machine(paths: &Paths, machine_prefix: &str) -> Vec<Str
         });
     }
     out.into_iter().collect()
+}
+
+fn vector_probe_key(
+    paths: &Paths,
+    seq: i64,
+    remote_shards: &[super::vectors::VectorShardRef],
+) -> String {
+    let local_model = if crate::vector::VectorIndex::exists(&paths.vectors) {
+        crate::vector::VectorIndex::open(&paths.vectors)
+            .ok()
+            .and_then(|v| v.model().map(|m| format!("{m}:{}", v.dimensions())))
+            .unwrap_or_else(|| "legacy".to_string())
+    } else {
+        "none".to_string()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(seq.to_le_bytes());
+    hasher.update(b"|");
+    hasher.update(local_model.as_bytes());
+    let mut shas: Vec<&str> = remote_shards.iter().map(|s| s.shard_sha.as_str()).collect();
+    shas.sort_unstable();
+    for s in shas {
+        hasher.update(b"|");
+        hasher.update(s.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// Pull incremental remote records from `GET /v1/records?since=<seq>` into the local index so
@@ -204,18 +236,22 @@ pub fn pull_replica(
             .is_none_or(|m| m.session_meta.is_empty())
             && peek_target.and_then(|t| t.last_meta_digest.as_deref()) != Some(d)
     });
-    let unseen_shards: Vec<super::vectors::VectorShardRef> = client
-        .vectors()
-        .unwrap_or_default()
-        .into_iter()
+    let remote_shards = client.vectors().unwrap_or_default();
+    let unseen_shards: Vec<super::vectors::VectorShardRef> = remote_shards
+        .iter()
         .filter(|s| !peek_target.is_some_and(|t| t.imported_vector_shards.contains(&s.shard_sha)))
+        .cloned()
         .collect();
+    let peek_vec_probe = vector_probe_key(paths, peek_seq, &remote_shards);
+    let vectors_need_work = !unseen_shards.is_empty()
+        && peek_target.and_then(|t| t.last_vector_probe_key.as_deref())
+            != Some(peek_vec_probe.as_str());
 
     let records_idle = !peek_needs_rebuild
         && !epoch_changed
         && first_page.entries.is_empty()
         && first_page.next_seq == peek_seq;
-    if records_idle && !meta_changed && unseen_shards.is_empty() {
+    if records_idle && !meta_changed && !vectors_need_work {
         return Ok(PullReplicaReport {
             entries_applied: 0,
             records_applied: 0,
@@ -247,6 +283,7 @@ pub fn pull_replica(
         target.has_applied_foreign_records = false;
         target.imported_vector_shards.clear();
         target.last_meta_digest = None;
+        target.last_vector_probe_key = None;
     }
     if let Some(ep) = remote_epoch_now {
         target.server_epoch = Some(ep);
@@ -257,8 +294,9 @@ pub fn pull_replica(
     let mut total_entries = 0usize;
     let mut total_records = 0usize;
     let mut state_dirty = false;
+    let mut saw_delete = false;
 
-    let epoch_key = target
+    let mut epoch_key = target
         .server_epoch
         .clone()
         .unwrap_or_else(|| client.base_url().to_string());
@@ -272,21 +310,56 @@ pub fn pull_replica(
     // Apply pages incrementally and persist `replica-state.json` after EVERY committed page!
     let mut cached_first =
         (!epoch_reset && !local_wiped && cursor == peek_seq).then_some(first_page);
+    let mut epoch_restarts = 0u32;
     loop {
         let page = match cached_first.take() {
             Some(p) => p,
             None => client.records(cursor, REPLICA_PAGE_LIMIT, Some(&identity.uuid))?,
         };
-        if let Some(ep) = &page.server_epoch
-            && target.server_epoch.as_deref() != Some(ep.as_str())
-        {
-            target.server_epoch = Some(ep.clone());
-            state_dirty = true;
+        if let Some(ep) = &page.server_epoch {
+            if target.server_epoch.is_some() && target.server_epoch.as_deref() != Some(ep.as_str())
+            {
+                // Mid-pull server_epoch change: restart cleanly from seq 0 under the new epoch!
+                epoch_restarts += 1;
+                if epoch_restarts > 3 {
+                    anyhow::bail!("remote server_epoch changed repeatedly during pull-replica");
+                }
+                target.server_epoch = Some(ep.clone());
+                target.last_seq = 0;
+                target.has_applied_foreign_records = false;
+                target.imported_vector_shards.clear();
+                target.last_meta_digest = None;
+                target.last_vector_probe_key = None;
+                cursor = 0;
+                epoch_key = ep.clone();
+                state_dirty = true;
+                state.targets.insert(target_key.clone(), target.clone());
+                save_replica_state(paths, &state)?;
+                continue;
+            }
+            if target.server_epoch.is_none() {
+                target.server_epoch = Some(ep.clone());
+                epoch_key = ep.clone();
+                state_dirty = true;
+            }
         }
         let advanced = page.next_seq > cursor;
         let next_cursor = page.next_seq;
 
         if !page.entries.is_empty() {
+            // Pre-scan for `deleted: true` entries in this page so earlier adds for a pruned
+            // machine in the SAME page are skipped (avoiding buffered Tantivy adds surviving
+            // `delete_by_source_path`!).
+            let mut max_delete_seq_by_machine: HashMap<String, i64> = HashMap::new();
+            for entry in &page.entries {
+                if entry.deleted {
+                    max_delete_seq_by_machine
+                        .entry(entry.machine_id.clone())
+                        .and_modify(|s| *s = (*s).max(entry.seq))
+                        .or_insert(entry.seq);
+                }
+            }
+
             let index = SearchIndex::open_or_create_for_continuous_ingest(&paths.index)?;
             let mut writer = index.writer()?;
             let mut analytics = AnalyticsWriter::open(analytics_path(&paths.state))?;
@@ -294,12 +367,19 @@ pub fn pull_replica(
             for entry in page.entries {
                 total_entries += 1;
                 if entry.deleted {
+                    saw_delete = true;
                     // Explicit prune deletion event: purge all replicated records for this machine!
                     let prefix = format!("{HUB_PATH_PREFIX}{}/", entry.machine_id);
                     for sp in collect_hub_paths_for_machine(paths, &prefix) {
                         index.delete_by_source_path(&mut writer, &sp);
                     }
                     analytics.delete_source_path_prefix(&prefix)?;
+                    continue;
+                }
+                if max_delete_seq_by_machine
+                    .get(&entry.machine_id)
+                    .is_some_and(|&del_seq| entry.seq < del_seq)
+                {
                     continue;
                 }
 
@@ -336,7 +416,13 @@ pub fn pull_replica(
                     if !seen_ids.insert(cid) {
                         continue;
                     }
-                    record.doc_id = replica_doc_id(&epoch_key, entry.seq, rec_idx);
+                    let doc_id = replica_doc_id(&epoch_key, entry.seq, rec_idx);
+                    // Idempotent crashed-page replay guard: if this incremental deterministic
+                    // doc_id is already committed in Tantivy, skip re-adding it!
+                    if entry.incremental && index.get_by_doc_id(doc_id)?.is_some() {
+                        continue;
+                    }
+                    record.doc_id = doc_id;
                     record.source_path = encode_hub_path(&entry.machine_id, &record.source_path);
                     analytics.record(&record)?;
                     index.add_record_owned(&mut writer, record)?;
@@ -348,6 +434,16 @@ pub fn pull_replica(
             writer.commit()?;
             index.publish_generation()?;
             analytics.flush()?;
+            if saw_delete {
+                // If pruning deleted the last foreign machine, clear `has_applied_foreign_records`
+                // so future idle ticks do not mistake an empty replica for a wiped local index!
+                target.has_applied_foreign_records = local_has_replicated_rows(paths);
+            }
+            if target.has_applied_foreign_records {
+                // Ensure `memex sql` / `memex.sessions` works immediately on a fresh replica!
+                let store = AnalyticsStore::open(analytics_path(&paths.state))?;
+                store.mark_complete()?;
+            }
         }
 
         if advanced || total_entries > 0 {
@@ -388,11 +484,18 @@ pub fn pull_replica(
 
     // Pull and import unseen content-addressed vector shards under the shared EMBEDDING lease
     // (one single batch save -> one vector generation, never racing the background embedder!).
-    if !unseen_shards.is_empty() && SearchIndex::exists(&paths.index) {
+    // Works identically against both Cloudflare DO+R2 and self-hosted `memex sync serve` hubs.
+    let current_shards: Vec<super::vectors::VectorShardRef> = remote_shards
+        .iter()
+        .filter(|s| !target.imported_vector_shards.contains(&s.shard_sha))
+        .cloned()
+        .collect();
+    let mut vectors_imported = 0usize;
+    if !current_shards.is_empty() && SearchIndex::exists(&paths.index) {
         let mut decoded = Vec::new();
         let mut fetched_shas = Vec::new();
-        for shard_ref in unseen_shards {
-            if let Ok(Some(bytes)) = client.get_r2(&shard_ref.r2_key)
+        for shard_ref in current_shards {
+            if let Ok(Some(bytes)) = client.get_vector_shard(&shard_ref.shard_sha)
                 && let Ok(shard) = super::vectors::VectorShard::decode_zst(&bytes)
             {
                 decoded.push(shard);
@@ -406,10 +509,17 @@ pub fn pull_replica(
                 REPLICA_LEASE_TIMEOUT,
             )
             .context("acquire embedding lease for vector shard import")?;
-            super::vectors::import_shards_batch(paths, &decoded)?;
-            for sha in fetched_shas {
-                target.imported_vector_shards.insert(sha);
+            let outcome = super::vectors::import_shards_batch(paths, &decoded)?;
+            vectors_imported = outcome.imported;
+            // ONLY mark shards that were model/dimension-compatible AND matched >= 1 local doc!
+            // Shards that arrived before their records or for another model stay pending until
+            // records arrive or the local vector model changes.
+            for (idx, sha) in fetched_shas.into_iter().enumerate() {
+                if outcome.satisfied_indices.contains(&idx) {
+                    target.imported_vector_shards.insert(sha);
+                }
             }
+            target.last_vector_probe_key = Some(vector_probe_key(paths, cursor, &remote_shards));
             state_dirty = true;
         }
     }
@@ -425,6 +535,6 @@ pub fn pull_replica(
         records_applied: total_records,
         previous_seq,
         current_seq: cursor,
-        up_to_date: total_entries == 0 && !meta_changed,
+        up_to_date: total_entries == 0 && !meta_changed && vectors_imported == 0,
     })
 }

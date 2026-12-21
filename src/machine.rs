@@ -3904,25 +3904,238 @@ fn cloud_record_is_live(
     )
 }
 
-fn cloud_latest_record_gen(manifest: &crate::sync::cas::CasIndexManifest, record: &Record) -> bool {
-    let (machine_id, _) = crate::sync::hub::decode_hub_path(&record.source_path);
-    let max_seg_gen = manifest
+fn cloud_seg_gen_map(manifest: &crate::sync::cas::CasIndexManifest) -> HashMap<String, u64> {
+    manifest
         .segments
         .iter()
-        .map(|s| s.added_gen)
-        .max()
-        .unwrap_or(0);
-    !manifest.is_tombstoned(
-        &machine_id,
-        record.source.storage_label(),
-        &record.session_id,
-        max_seg_gen,
-    )
+        .map(|s| (s.segment_id.clone(), s.added_gen))
+        .collect()
+}
+
+fn cloud_live_session_records(
+    index: &SearchIndex,
+    manifest: &crate::sync::cas::CasIndexManifest,
+    seg_gen_map: &HashMap<String, u64>,
+    session_id: &str,
+    source_path: &str,
+) -> Result<Vec<Record>> {
+    let mut records: Vec<Record> = index
+        .records_by_session_id_with_segments(session_id)?
+        .into_iter()
+        .filter(|(seg_id, rec)| {
+            (source_path.is_empty() || rec.source_path == source_path)
+                && cloud_record_is_live(manifest, seg_gen_map, rec, Some(seg_id))
+        })
+        .map(|(_, rec)| rec)
+        .collect();
+    records.sort_by(|left, right| {
+        left.turn_id
+            .cmp(&right.turn_id)
+            .then_with(|| left.ts.cmp(&right.ts))
+            .then_with(|| left.doc_id.cmp(&right.doc_id))
+    });
+    Ok(records)
+}
+
+fn cloud_live_session_page(
+    index: &SearchIndex,
+    manifest: &crate::sync::cas::CasIndexManifest,
+    seg_gen_map: &HashMap<String, u64>,
+    request: &SessionPageRequest,
+) -> Result<(Vec<Record>, usize, Option<usize>)> {
+    let all = cloud_live_session_records(
+        index,
+        manifest,
+        seg_gen_map,
+        &request.session_id,
+        &request.source_path,
+    )?;
+    let total = all.len();
+    let page: Vec<Record> = all
+        .into_iter()
+        .skip(request.offset)
+        .take(request.limit)
+        .collect();
+    let next_offset = (request.offset + page.len() < total).then_some(request.offset + page.len());
+    Ok((page, total, next_offset))
+}
+
+fn cloud_selector_matches(record: &Record, selector: &ContextSelector) -> bool {
+    let (session_id, source, matched) = match selector {
+        ContextSelector::RecordId {
+            id,
+            session_id,
+            source,
+        } => (
+            session_id,
+            source,
+            crate::retrieval::canonical_record_id(record) == *id,
+        ),
+        ContextSelector::DocId {
+            id,
+            session_id,
+            source,
+        } => (session_id, source, record.doc_id == *id),
+        ContextSelector::EventId {
+            id,
+            session_id,
+            source,
+        } => (
+            session_id,
+            source,
+            record.links.event_id.as_deref() == Some(id.as_str()),
+        ),
+    };
+    matched
+        && session_id
+            .as_deref()
+            .is_none_or(|sid| record.session_id == sid)
+        && source.is_none_or(|src| record.source == src)
+}
+
+fn cloud_dedup_records(records: Vec<Record>) -> Vec<Record> {
+    let mut unique: HashMap<String, Record> = HashMap::new();
+    for rec in records {
+        let key = crate::retrieval::canonical_record_id(&rec);
+        match unique.get(&key) {
+            Some(prev)
+                if (prev.ts, prev.turn_id, prev.doc_id) >= (rec.ts, rec.turn_id, rec.doc_id) => {}
+            _ => {
+                unique.insert(key, rec);
+            }
+        }
+    }
+    let mut out: Vec<Record> = unique.into_values().collect();
+    out.sort_by(|left, right| {
+        left.turn_id
+            .cmp(&right.turn_id)
+            .then_with(|| left.ts.cmp(&right.ts))
+            .then_with(|| left.doc_id.cmp(&right.doc_id))
+            .then_with(|| {
+                crate::retrieval::canonical_record_id(left)
+                    .cmp(&crate::retrieval::canonical_record_id(right))
+            })
+    });
+    out
+}
+
+fn cloud_resolve_record(
+    index: &SearchIndex,
+    manifest: &crate::sync::cas::CasIndexManifest,
+    seg_gen_map: &HashMap<String, u64>,
+    selector: &ContextSelector,
+) -> Result<Record> {
+    let raw = match selector {
+        ContextSelector::RecordId {
+            id,
+            session_id,
+            source,
+        } => match index.records_by_canonical_id_with_segments(id)? {
+            Some(records) => records,
+            None => index.records_by_context_scope_with_segments(session_id.as_deref(), *source)?,
+        },
+        ContextSelector::DocId { id, .. } => index.records_by_doc_id_with_segments(*id)?,
+        ContextSelector::EventId { id, .. } => index.records_by_event_id_with_segments(id)?,
+    };
+    let live: Vec<Record> = raw
+        .into_iter()
+        .filter(|(seg_id, rec)| {
+            cloud_record_is_live(manifest, seg_gen_map, rec, Some(seg_id))
+                && cloud_selector_matches(rec, selector)
+        })
+        .map(|(_, rec)| rec)
+        .collect();
+    let candidates = cloud_dedup_records(live);
+    match candidates.as_slice() {
+        [] => bail!("context anchor not found"),
+        [anchor] => Ok(anchor.clone()),
+        _ => Err(anyhow!(
+            "context selector is ambiguous; matching record IDs: {}",
+            candidates
+                .iter()
+                .map(crate::retrieval::canonical_record_id)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn cloud_context_records(
+    index: &SearchIndex,
+    manifest: &crate::sync::cas::CasIndexManifest,
+    seg_gen_map: &HashMap<String, u64>,
+    selector: &ContextSelector,
+    options: ContextOptions,
+) -> Result<ContextResult> {
+    options.validate()?;
+    let anchor = cloud_resolve_record(index, manifest, seg_gen_map, selector)?;
+    let anchor_id = crate::retrieval::canonical_record_id(&anchor);
+    let session_live: Vec<Record> = cloud_live_session_records(
+        index,
+        manifest,
+        seg_gen_map,
+        &anchor.session_id,
+        &anchor.source_path,
+    )?
+    .into_iter()
+    .filter(|r| r.source == anchor.source)
+    .collect();
+    let session_records = cloud_dedup_records(session_live);
+    let anchor_pos = session_records
+        .iter()
+        .position(|r| crate::retrieval::canonical_record_id(r) == anchor_id)
+        .ok_or_else(|| anyhow!("resolved context anchor is not in its session"))?;
+
+    let first = anchor_pos.saturating_sub(options.before);
+    let last = (anchor_pos + options.after + 1).min(session_records.len());
+    fn interaction_id_of(rec: &Record) -> Option<&str> {
+        match rec.role.as_str() {
+            "tool_use" => rec.links.event_id.as_deref(),
+            "tool_result" | "tool" => rec.links.parent_tool_use_id.as_deref(),
+            _ => None,
+        }
+    }
+    let interaction_ids: std::collections::HashSet<String> = if options.expand_interactions {
+        session_records[first..last]
+            .iter()
+            .filter_map(|r| interaction_id_of(r).map(str::to_owned))
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    let mut records = Vec::with_capacity(last - first);
+    for (pos, rec) in session_records.into_iter().enumerate() {
+        let (relation, distance) = if (first..last).contains(&pos) {
+            let dist = pos as i64 - anchor_pos as i64;
+            let rel = match dist.cmp(&0) {
+                std::cmp::Ordering::Less => crate::retrieval::ContextRelation::Before,
+                std::cmp::Ordering::Equal => crate::retrieval::ContextRelation::Anchor,
+                std::cmp::Ordering::Greater => crate::retrieval::ContextRelation::After,
+            };
+            (rel, dist)
+        } else if interaction_id_of(&rec).is_some_and(|id| interaction_ids.contains(id)) {
+            (crate::retrieval::ContextRelation::Interaction, 0)
+        } else {
+            continue;
+        };
+        records.push(crate::retrieval::ContextRecord {
+            record_id: crate::retrieval::canonical_record_id(&rec),
+            relation,
+            distance,
+            record: rec,
+        });
+    }
+    Ok(ContextResult {
+        anchor_record_id: anchor_id,
+        records,
+    })
 }
 
 /// Serve native federation (`memex search`, `sessions`, `session`, `show`, `context`, etc.)
 /// directly against a Cloudflare DO + R2 control plane by Range-reading the unified Tantivy
 /// index via `/v1/cloud/index` + `/v1/r2/*` (no `POST /v1/rpc` needed on the Worker!).
+/// Every operation filters tombstoned docs by their exact Tantivy segment ID (`added_gen`).
 fn handle_cloud_rpc(
     paths: &Paths,
     client: &crate::sync::client::HubClient,
@@ -3942,11 +4155,7 @@ fn handle_cloud_rpc(
                     records: Vec::new(),
                 });
             };
-            let seg_gen_map: HashMap<String, u64> = manifest
-                .segments
-                .iter()
-                .map(|s| (s.segment_id.clone(), s.added_gen))
-                .collect();
+            let seg_gen_map = cloud_seg_gen_map(&manifest);
             let want = spec.limit.max(1);
             let mut fetch_limit = if manifest.tombstones.is_empty() {
                 want
@@ -3984,18 +4193,33 @@ fn handle_cloud_rpc(
                     records: Vec::new(),
                 });
             };
-            let fetch = if manifest.tombstones.is_empty() {
-                limit
+            let seg_gen_map = cloud_seg_gen_map(&manifest);
+            let want = limit.max(1);
+            let mut fetch = if manifest.tombstones.is_empty() {
+                want
             } else {
-                limit.saturating_mul(4).max(40)
+                want.saturating_mul(4).max(40)
             };
-            let records = index
-                .recent_records(fetch)?
-                .into_iter()
-                .filter(|r| cloud_latest_record_gen(&manifest, r))
-                .take(limit)
-                .map(|r| (0.0, r))
-                .collect();
+            let max_fetch = want.saturating_mul(16).max(200);
+            let mut records = Vec::new();
+            loop {
+                let raw = index.recent_records_with_segments(fetch)?;
+                let raw_len = raw.len();
+                records.clear();
+                for (seg_id, rec) in raw {
+                    if !cloud_record_is_live(&manifest, &seg_gen_map, &rec, Some(&seg_id)) {
+                        continue;
+                    }
+                    records.push((0.0, rec));
+                    if records.len() >= want {
+                        break;
+                    }
+                }
+                if records.len() >= want || raw_len < fetch || fetch >= max_fetch {
+                    break;
+                }
+                fetch = fetch.saturating_mul(2).min(max_fetch);
+            }
             Ok(RpcPayload::Records { records })
         }
         RpcOperation::Sessions { input } => {
@@ -4073,10 +4297,14 @@ fn handle_cloud_rpc(
                     ),
                 });
             };
-            let records: Vec<Record> = records_for_session(&index, &session_id, &source_path)?
-                .into_iter()
-                .filter(|r| cloud_latest_record_gen(&manifest, r))
-                .collect();
+            let seg_gen_map = cloud_seg_gen_map(&manifest);
+            let records = cloud_live_session_records(
+                &index,
+                &manifest,
+                &seg_gen_map,
+                &session_id,
+                &source_path,
+            )?;
             Ok(RpcPayload::Session {
                 context: SessionContext::new(records, &source_path, &session_id, &default_cfg),
             })
@@ -4085,9 +4313,14 @@ fn handle_cloud_rpc(
             let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 bail!("doc_id not found");
             };
+            let seg_gen_map = cloud_seg_gen_map(&manifest);
             let record = index
-                .get_by_doc_id(doc_id)?
-                .filter(|r| cloud_latest_record_gen(&manifest, r))
+                .records_by_doc_id_with_segments(doc_id)?
+                .into_iter()
+                .find(|(seg_id, rec)| {
+                    cloud_record_is_live(&manifest, &seg_gen_map, rec, Some(seg_id))
+                })
+                .map(|(_, rec)| rec)
                 .ok_or_else(|| anyhow!("doc_id not found"))?;
             Ok(RpcPayload::Record {
                 record: Box::new(record),
@@ -4097,10 +4330,8 @@ fn handle_cloud_rpc(
             let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 bail!("record not found");
             };
-            let rec = resolve_record(&index, &selector)?;
-            if !cloud_latest_record_gen(&manifest, &rec) {
-                bail!("record not found");
-            }
+            let seg_gen_map = cloud_seg_gen_map(&manifest);
+            let rec = cloud_resolve_record(&index, &manifest, &seg_gen_map, &selector)?;
             Ok(RpcPayload::Record {
                 record: Box::new(rec),
             })
@@ -4109,12 +4340,8 @@ fn handle_cloud_rpc(
             let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 bail!("record not found");
             };
-            let mut ctx = context_records(&index, &selector, options)?;
-            ctx.records
-                .retain(|r| cloud_latest_record_gen(&manifest, &r.record));
-            if ctx.records.is_empty() {
-                bail!("record not found");
-            }
+            let seg_gen_map = cloud_seg_gen_map(&manifest);
+            let ctx = cloud_context_records(&index, &manifest, &seg_gen_map, &selector, options)?;
             Ok(RpcPayload::Context { context: ctx })
         }
         RpcOperation::ReadRecord {
@@ -4130,10 +4357,8 @@ fn handle_cloud_rpc(
             let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 bail!("record not found");
             };
-            let record = resolve_record(&index, &selector)?;
-            if !cloud_latest_record_gen(&manifest, &record) {
-                bail!("record not found");
-            }
+            let seg_gen_map = cloud_seg_gen_map(&manifest);
+            let record = cloud_resolve_record(&index, &manifest, &seg_gen_map, &selector)?;
             let mut budget = ReadBudget::from_remaining(Some(max_chars));
             Ok(RpcPayload::BoundedRecord {
                 record: Box::new(apply_record_budget(
@@ -4154,13 +4379,9 @@ fn handle_cloud_rpc(
             let Some((index, manifest)) = crate::sync::cas::open_cloud_index(paths, client)? else {
                 bail!("record not found");
             };
-            let mut context = context_records(&index, &selector, options)?;
-            context
-                .records
-                .retain(|r| cloud_latest_record_gen(&manifest, &r.record));
-            if context.records.is_empty() {
-                bail!("record not found");
-            }
+            let seg_gen_map = cloud_seg_gen_map(&manifest);
+            let context =
+                cloud_context_records(&index, &manifest, &seg_gen_map, &selector, options)?;
             Ok(RpcPayload::BoundedContext {
                 context: apply_context_budget(context, offset, Some(max_chars))?,
             })
@@ -4180,10 +4401,9 @@ fn handle_cloud_rpc(
                     },
                 });
             };
-            let (mut records, total) = records_for_session_page(&index, &request)?;
-            records.retain(|r| cloud_latest_record_gen(&manifest, r));
-            let next_offset =
-                (request.offset + records.len() < total).then_some(request.offset + records.len());
+            let seg_gen_map = cloud_seg_gen_map(&manifest);
+            let (records, total, next_offset) =
+                cloud_live_session_page(&index, &manifest, &seg_gen_map, &request)?;
             Ok(RpcPayload::SessionPage {
                 context: SessionPageContext {
                     session_id: request.session_id,
@@ -4199,17 +4419,15 @@ fn handle_cloud_rpc(
         RpcOperation::SessionBatch { requests } => {
             validate_session_batch(&requests)?;
             let opened = crate::sync::cas::open_cloud_index(paths, client)?;
+            let seg_gen_map = opened.as_ref().map(|(_, m)| cloud_seg_gen_map(m));
             let mut contexts = Vec::with_capacity(requests.len());
             for req in requests {
-                let (mut records, total) = match &opened {
-                    Some((idx, _)) => records_for_session_page(idx, &req)?,
-                    None => (Vec::new(), 0),
+                let (records, total, next_offset) = match (&opened, &seg_gen_map) {
+                    (Some((idx, manifest)), Some(map)) => {
+                        cloud_live_session_page(idx, manifest, map, &req)?
+                    }
+                    _ => (Vec::new(), 0, None),
                 };
-                if let Some((_, manifest)) = &opened {
-                    records.retain(|r| cloud_latest_record_gen(manifest, r));
-                }
-                let next_offset =
-                    (req.offset + records.len() < total).then_some(req.offset + records.len());
                 contexts.push(SessionPageContext {
                     session_id: req.session_id,
                     source_path: req.source_path,
@@ -4228,17 +4446,15 @@ fn handle_cloud_rpc(
         } => {
             validate_session_batch(&requests)?;
             let opened = crate::sync::cas::open_cloud_index(paths, client)?;
+            let seg_gen_map = opened.as_ref().map(|(_, m)| cloud_seg_gen_map(m));
             let mut contexts = Vec::with_capacity(requests.len());
             for req in requests {
-                let (mut records, total) = match &opened {
-                    Some((idx, _)) => records_for_session_page(idx, &req)?,
-                    None => (Vec::new(), 0),
+                let (records, total, next_offset) = match (&opened, &seg_gen_map) {
+                    (Some((idx, manifest)), Some(map)) => {
+                        cloud_live_session_page(idx, manifest, map, &req)?
+                    }
+                    _ => (Vec::new(), 0, None),
                 };
-                if let Some((_, manifest)) = &opened {
-                    records.retain(|r| cloud_latest_record_gen(manifest, r));
-                }
-                let next_offset =
-                    (req.offset + records.len() < total).then_some(req.offset + records.len());
                 contexts.push(SessionPageContext {
                     session_id: req.session_id,
                     source_path: req.source_path,

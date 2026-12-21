@@ -19,5 +19,5 @@ new_sqlite_classes = ["MemexHubDO"]
 # MODAL_COMPACT_URL = "https://<org>--memex-worker-compact-index.modal.run"
 # MODAL_EMBED_URL = "https://<org>--memex-worker-backfill-embeddings.modal.run"
 # Required secrets (set via `wrangler secret put`):
-# - BOOTSTRAP_ADMIN_TOKEN  (optional initial admin bearer token; auto-bootstrapped if omitted)
-# - MODAL_WEBHOOK_SECRET   (optional shared secret sent as Bearer to Modal webhooks)
+# - BOOTSTRAP_ADMIN_TOKEN  (required initial admin bearer token to mint scoped tokens via POST /v1/tokens)
+# - MODAL_WEBHOOK_SECRET   (required shared secret sent as Bearer to Modal webhooks when Modal URLs are set)

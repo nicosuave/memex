@@ -1,49 +1,46 @@
-//! Zero-server S3/R2/file CAS Unified Tantivy Index + Byte-Size-Tiered Compaction + Range-Read Search.
+//! Cloudflare DO + R2 Range-read Unified Tantivy Index client + Byte-Size-Tiered Compaction.
 //!
 //! # Architecture
 //!
 //! ```text
-//! index/CURRENT.json                      CAS-protected pointer (If-Match: <etag> / If-None-Match: *)
-//! index/segments/<seg_id>/<filename>      immutable Tantivy segment files (exact raw bytes w/ footers)
-//! index/hotcache/<seg_id>.zst             immutable per-segment recorded Tantivy open slices (cached forever locally)
-//! blobs/<sha256>.zst                      content-addressed zstd transcript chunks & SQLite snapshots
-//! sessions/<machine_id>.json              per-machine session catalog (machine-owned, zero CAS contention)
+//! Cloudflare SQLite DO                    ACID catalog: machines, sessions, metadata, record_log,
+//!                                         cas_meta, cas_segments, cas_tombstones, vector_shards
+//! R2 index/segments/<seg_id>/<filename>   immutable Tantivy segment files (exact raw bytes w/ footers)
+//! R2 index/hotcache/<seg_id>.zst          immutable per-segment recorded Tantivy open slices (cached locally)
+//! R2 blobs/<sha256>.zst                   content-addressed zstd transcript chunks & SQLite snapshots
+//! R2 vectors/<sha256>.zst                 content-addressed zstd vector shards
 //! ```
 //!
-//! - **Multi-writer without a server:** Any sandbox builds ONE tiny standalone Tantivy segment
-//!   for ONLY its new records, uploads its immutable `<seg_id>/*` + hotcache, and appends the
-//!   segment metadata into `index/CURRENT.json` via conditional S3/R2 `If-Match` CAS.
-//! - **Fast single-index Range-read search:** Fresh sandboxes fetch `index/CURRENT.json`, load any
+//! - **Multi-writer over Cloudflare DO + R2:** Each sandbox builds ONE tiny standalone Tantivy
+//!   segment for ONLY its new records, uploads its immutable `<seg_id>/*` + hotcache to R2 via
+//!   authenticated Worker routes, and commits the segment + metadata + record_log atomically in
+//!   the tenant's SQLite Durable Object (`POST /v1/cloud/push`).
+//! - **Fast single-index Range-read search:** Fresh sandboxes fetch `GET /v1/cloud/index`, load any
 //!   uncached per-segment hotcaches in parallel (cached permanently on local disk by immutable
 //!   `seg_id`), synthesize `meta.json` in memory, and open **ONE unified Tantivy index** over
-//!   bounded LRU-cached HTTP Range GETs.
-//! - **Tiered, lock-free compaction + grace-window GC:** Uses Memex's byte-size-tiered peer
-//!   selection (never touches the 3 largest segments or segments ≥ 5% of total corpus bytes; merges
-//!   4–32 similarly-sized factor-of-2 peers into 1 segment; drops tombstoned docs; CAS-swaps the
-//!   peers while preserving any concurrent appends; retires replaced segments for a 15-minute
-//!   grace window before physical deletion so in-flight Range-read queries never see a 404).
+//!   bounded LRU-cached HTTP `Range` GETs (`GET /v1/r2/*` -> `206 Partial Content`).
+//! - **Tiered, conflict-safe compaction + grace-window GC:** Uses Memex's byte-size-tiered peer
+//!   selection (never touches the 3 largest segments or segments >= 5% of total corpus bytes; merges
+//!   4-32 similarly-sized factor-of-2 peers into 1 segment; drops tombstoned docs; commits with
+//!   `base_generation` + `schema_fingerprint` conflict checks so concurrent tombstones are never
+//!   resurrected; retires replaced segments for a 15-minute grace window before R2 deletion).
 
 use super::client::HubClient;
 use super::hub::{
-    CloudCompactCommitRequest, CloudPushRequest, GroupRow, HubPruneRequest, HubSearchRequest,
-    MachineRow, MachineSearchSummary, MachinesReport, PruneReport, RemoteSearchHit,
-    RemoteSearchReport, RemoteSessionEntry, decode_hub_path, encode_hub_path,
+    CloudCompactCommitRequest, CloudPushRequest, HubSearchRequest, MachineSearchSummary,
+    RemoteSearchHit, RemoteSearchReport, decode_hub_path, encode_hub_path,
 };
-use super::manifest::{ArchivedFile, ENCODING_ZSTD, MANIFEST_FORMAT, MachineManifest};
 use super::push::{
-    BlobSink, ExtractedSessionDelta, PushLock, PushOptions, PushReport, collect_local_corpus,
-    compute_corpus_digest, extract_changed_session_records, load_push_state, save_push_state,
-    upload_and_record_files,
+    ExtractedSessionDelta, PushLock, PushOptions, PushReport, collect_local_corpus,
+    compute_corpus_digest, extract_changed_session_records, load_push_state, next_or_reuse_op_id,
+    save_push_state, upload_and_record_files,
 };
-use super::restore::{
-    PullOptions, PullReport, RestoreOptions, RestoreReport, pull_matched_with, restore_items_with,
-};
-use super::store::{CasResult, DEFAULT_RANGE_CONCURRENCY, RemoteStore, VersionedObject};
+use super::store::DEFAULT_RANGE_CONCURRENCY;
 use super::vectors::{VectorShardRef, export_shard_for_records, vector_shard_key};
 use crate::config::{Paths, UserConfig};
 use crate::index::{QueryOptions, SearchIndex};
 use crate::machine_identity::MachineIdentity;
-use crate::types::{Record, SourceFilter};
+use crate::types::Record;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use rayon::prelude::*;
@@ -61,10 +58,6 @@ use tantivy::directory::{
     Directory, DirectoryLock, FileHandle, Lock, MmapDirectory, OwnedBytes, WatchCallback,
     WatchHandle, WritePtr,
 };
-
-pub const CAS_INDEX_KEY: &str = "index/CURRENT.json";
-const CAS_FORMAT: u32 = 1;
-const CAS_MAX_RETRIES: usize = 24;
 
 /// Keep the 3 largest segments untouched during background tiered compaction (mirrors `src/index/compaction.rs`).
 pub const CAS_KEEP_LARGEST_SEGMENTS: usize = 3;
@@ -91,14 +84,6 @@ const PAGE_SIZE: u64 = 128 * 1024;
 /// Bounded LRU page cache capacity per query (~32 MiB max).
 const PAGE_CACHE_MAX_PAGES: usize = 256;
 
-pub fn blob_key(sha256: &str) -> String {
-    format!("blobs/{sha256}.zst")
-}
-
-pub fn session_catalog_key(machine_id: &str) -> String {
-    format!("sessions/{machine_id}.json")
-}
-
 pub fn segment_file_key(seg_id: &str, filename: &str) -> String {
     format!("index/segments/{seg_id}/{filename}")
 }
@@ -107,7 +92,7 @@ pub fn segment_hotcache_key(seg_id: &str) -> String {
     format!("index/hotcache/{seg_id}.zst")
 }
 
-/// Unified CAS-protected global index manifest stored at `index/CURRENT.json`.
+/// Unified cloud index manifest returned by `GET /v1/cloud/index`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CasIndexManifest {
     pub format: u32,
@@ -151,7 +136,6 @@ pub struct CasTombstone {
     /// Empty string matches all sessions for `machine_id` (used when pruning an entire machine).
     pub session_id: String,
     /// Segments with `added_gen < replaced_at_gen` have matching docs hidden.
-    /// Full machine deletion uses `u64::MAX`.
     pub replaced_at_gen: u64,
 }
 
@@ -164,20 +148,6 @@ pub struct RetiredSegment {
 }
 
 impl CasIndexManifest {
-    fn new(schema_fingerprint: String) -> Self {
-        Self {
-            format: CAS_FORMAT,
-            generation: 0,
-            memex_version: env!("CARGO_PKG_VERSION").to_string(),
-            schema_fingerprint,
-            server_epoch: Some(format!("ep_{}", uuid::Uuid::new_v4().simple())),
-            updated_ms: super::now_ms(),
-            segments: Vec::new(),
-            tombstones: Vec::new(),
-            retired_segments: Vec::new(),
-        }
-    }
-
     pub(crate) fn is_tombstoned(
         &self,
         machine_id: &str,
@@ -191,15 +161,6 @@ impl CasIndexManifest {
                 && (t.source.is_empty() || t.source == source)
                 && (t.session_id.is_empty() || t.session_id == session_id)
         })
-    }
-
-    /// Drop any tombstones that can no longer affect any remaining live segment.
-    fn gc_obsolete_tombstones(&mut self) {
-        let Some(min_gen) = self.segments.iter().map(|s| s.added_gen).min() else {
-            self.tombstones.clear();
-            return;
-        };
-        self.tombstones.retain(|t| t.replaced_at_gen > min_gen);
     }
 }
 
@@ -250,150 +211,6 @@ pub struct CasReadStats {
     pub hotcaches_fetched: u64,
 }
 
-/// Fetch `index/CURRENT.json` with its ETag/version for CAS updates.
-pub fn load_cas_manifest(
-    store: &RemoteStore,
-) -> Result<Option<(CasIndexManifest, VersionedObject)>> {
-    let Some(obj) = store.get_with_version(CAS_INDEX_KEY)? else {
-        return Ok(None);
-    };
-    let manifest: CasIndexManifest =
-        serde_json::from_slice(&obj.bytes).context("parse index/CURRENT.json")?;
-    if manifest.format != CAS_FORMAT {
-        bail!(
-            "unsupported CAS index format {} (expected {CAS_FORMAT})",
-            manifest.format
-        );
-    }
-    Ok(Some((manifest, obj)))
-}
-
-/// Push local sessions, append-only raw delta chunks, and 1 standalone Tantivy segment into
-/// the zero-server S3/R2 CAS unified index.
-pub fn push_to_cas(
-    paths: &Paths,
-    config: &UserConfig,
-    store: &RemoteStore,
-    options: &PushOptions,
-    auto_compact: bool,
-) -> Result<PushReport> {
-    let _lock = PushLock::acquire(paths)?;
-    let identity = MachineIdentity::resolve(paths, options.ephemeral, options.label.as_deref())?;
-    let mut state = load_push_state(paths);
-    let target_key = format!("cas:{}:{}", store.label(), identity.uuid);
-    let target_state = state.targets.entry(target_key).or_default();
-
-    let mut report = PushReport {
-        machine_id: identity.uuid.clone(),
-        label: identity.label.clone(),
-        group: options.group.clone(),
-        ephemeral: options.ephemeral,
-        dry_run: options.dry_run,
-        ..Default::default()
-    };
-
-    let (sessions_by_key, collected_files) = collect_local_corpus(
-        paths,
-        config,
-        target_state,
-        options.settle_secs,
-        &mut report,
-    )?;
-    let local_meta = super::meta::collect_local_metadata(paths)?;
-    let meta_digest = local_meta.digest();
-
-    let corpus_digest = compute_corpus_digest(
-        &identity,
-        options,
-        &format!("{}:{meta_digest}", store.label()),
-        &sessions_by_key,
-        &collected_files,
-    );
-    if target_state.last_hub_corpus_digest.as_deref() == Some(corpus_digest.as_str()) {
-        report.sessions_total = sessions_by_key.len();
-        report.files_total = collected_files.len();
-        report.files_reused = collected_files.len();
-        report.index_unchanged = true;
-        return Ok(report);
-    }
-
-    let sessions = upload_and_record_files(
-        BlobSink::Store(store),
-        collected_files,
-        sessions_by_key,
-        target_state,
-        options.dry_run,
-        &mut report,
-    )?;
-
-    let extracted = if options.raw_only {
-        ExtractedSessionDelta::default()
-    } else {
-        extract_changed_session_records(paths, &sessions, target_state, &mut report)?
-    };
-    let records_for_segment = prepare_segment_records(&identity.uuid, extracted.raw_records);
-
-    if !options.dry_run {
-        // 4. Write machine-owned session catalog (`sessions/<machine_id>.json`).
-        let manifest = MachineManifest {
-            format: MANIFEST_FORMAT,
-            encoding: ENCODING_ZSTD.to_string(),
-            machine_id: identity.uuid.clone(),
-            label: identity.label.clone(),
-            group: options.group.clone(),
-            ephemeral: options.ephemeral,
-            updated_ms: super::now_ms(),
-            sessions,
-        };
-        store.put(
-            &session_catalog_key(&identity.uuid),
-            serde_json::to_vec_pretty(&manifest)?,
-        )?;
-        if !local_meta.is_empty() {
-            sync_cas_metadata(store, &identity.uuid, &local_meta)?;
-        }
-
-        // 5. Build 1 standalone Tantivy segment + hotcache and commit via S3/R2 `If-Match` CAS!
-        if !records_for_segment.is_empty() || !extracted.rewritten_scopes.is_empty() {
-            let record_count = records_for_segment.len();
-            let uploaded_seg = if !records_for_segment.is_empty() {
-                Some(build_and_upload_segment(
-                    &CasObjectBackend::Store(store.clone()),
-                    records_for_segment,
-                )?)
-            } else {
-                None
-            };
-            let committed_manifest = cas_commit_segment(
-                store,
-                &identity.uuid,
-                uploaded_seg,
-                &extracted.rewritten_scopes,
-            )?;
-            report.records_indexed = record_count;
-            report.index_published = record_count > 0;
-            report.index_unchanged = record_count == 0;
-
-            // Optional background-style tiered compaction on persistent machines when small
-            // peer segments accumulate past the threshold.
-            if auto_compact && !options.ephemeral && needs_cas_compaction(&committed_manifest) {
-                let _ = compact_cas(store, false, DEFAULT_GC_GRACE_MS);
-            }
-        } else {
-            report.index_unchanged = true;
-        }
-
-        for (k, fp, ids) in extracted.new_fingerprints {
-            target_state.hub_session_fingerprints.insert(k.clone(), fp);
-            target_state.hub_session_pushed_ids.insert(k, ids);
-        }
-        target_state.last_hub_corpus_digest = Some(corpus_digest);
-        save_push_state(paths, &state);
-    }
-
-    Ok(report)
-}
-
 fn prepare_segment_records(machine_id: &str, raw_records: Vec<Record>) -> Vec<Record> {
     let mut doc_id_base = random_doc_id_base();
     let mut seen_cids = HashSet::with_capacity(raw_records.len());
@@ -411,54 +228,9 @@ fn prepare_segment_records(machine_id: &str, raw_records: Vec<Record>) -> Vec<Re
     out
 }
 
-#[derive(Clone)]
-enum CasObjectBackend {
-    Store(RemoteStore),
-    Cloud(HubClient),
-}
-
-impl CasObjectBackend {
-    fn get_many_concurrent(
-        &self,
-        keys: Vec<String>,
-        concurrency: usize,
-    ) -> Result<Vec<Option<Bytes>>> {
-        match self {
-            Self::Store(store) => store.get_many_concurrent(keys, concurrency),
-            Self::Cloud(client) => keys.into_par_iter().map(|k| client.get_r2(&k)).collect(),
-        }
-    }
-
-    fn get_ranges_concurrent(
-        &self,
-        requests: Vec<(String, Range<u64>)>,
-        concurrency: usize,
-    ) -> Result<Vec<Bytes>> {
-        match self {
-            Self::Store(store) => store.get_ranges_concurrent(requests, concurrency),
-            Self::Cloud(client) => requests
-                .into_par_iter()
-                .map(|(k, r)| client.get_r2_range(&k, r))
-                .collect(),
-        }
-    }
-
-    fn put_many_concurrent(&self, items: Vec<(String, Bytes)>, concurrency: usize) -> Result<()> {
-        match self {
-            Self::Store(store) => store.put_many_concurrent(items, concurrency),
-            Self::Cloud(client) => items
-                .into_par_iter()
-                .try_for_each(|(k, b)| client.put_r2(&k, &b)),
-        }
-    }
-}
-
 /// Build 1 standalone Tantivy segment in a temp dir, record its exact open byte slices via
-/// `RecordingDirectory` into a per-segment hotcache, and upload all immutable files to S3/R2.
-fn build_and_upload_segment(
-    backend: &CasObjectBackend,
-    records: Vec<Record>,
-) -> Result<CasSegmentEntry> {
+/// `RecordingDirectory` into a per-segment hotcache, and upload all immutable files to R2.
+fn build_and_upload_segment(client: &HubClient, records: Vec<Record>) -> Result<CasSegmentEntry> {
     let tmp = tempfile::tempdir()?;
     let Some(built) = SearchIndex::build_single_segment_in_dir(tmp.path(), records)? else {
         bail!("failed to build standalone Tantivy segment from non-empty record batch");
@@ -517,74 +289,21 @@ fn build_and_upload_segment(
     let hc_key = segment_hotcache_key(&seg_id);
     uploads.push((hc_key.clone(), Bytes::from(hc_bytes)));
 
-    backend.put_many_concurrent(uploads, 16)?;
+    uploads
+        .into_par_iter()
+        .try_for_each(|(k, b)| client.put_r2(&k, &b))?;
 
     Ok(CasSegmentEntry {
         segment_id: seg_id,
         segment_meta,
         max_doc,
         total_bytes,
-        added_gen: 0, // stamped inside the CAS commit loop with the exact winning generation
+        added_gen: 0, // stamped inside the DO commit with the winning generation
         added_ms: super::now_ms(),
         files: files_map,
         hotcache_key: hc_key,
         hotcache_bytes: hc_len,
     })
-}
-
-/// Atomically append a newly uploaded segment (and any rewrite tombstones) into
-/// `index/CURRENT.json` via conditional `If-Match` / `If-None-Match` CAS with jittered retry.
-fn cas_commit_segment(
-    store: &RemoteStore,
-    machine_id: &str,
-    segment: Option<CasSegmentEntry>,
-    rewritten_scopes: &[(String, String)],
-) -> Result<CasIndexManifest> {
-    let (_, schema_fp) = SearchIndex::current_schema_and_fingerprint()?;
-
-    for attempt in 0..CAS_MAX_RETRIES {
-        let current = load_cas_manifest(store)?;
-        let (mut manifest, expected) = match current {
-            Some((m, ver)) => {
-                if m.schema_fingerprint != schema_fp {
-                    bail!(
-                        "remote CAS index schema fingerprint mismatch (remote {}, local {})",
-                        m.schema_fingerprint,
-                        schema_fp
-                    );
-                }
-                (m, Some(ver))
-            }
-            None => (CasIndexManifest::new(schema_fp.clone()), None),
-        };
-
-        manifest.generation = manifest.generation.saturating_add(1);
-        manifest.updated_ms = super::now_ms();
-        let next_gen = manifest.generation;
-
-        for (source, session_id) in rewritten_scopes {
-            manifest.tombstones.push(CasTombstone {
-                machine_id: machine_id.to_string(),
-                source: source.clone(),
-                session_id: session_id.clone(),
-                replaced_at_gen: next_gen,
-            });
-        }
-        if let Some(mut seg) = segment.clone() {
-            seg.added_gen = next_gen;
-            manifest.segments.push(seg);
-        }
-
-        let payload = serde_json::to_vec_pretty(&manifest)?;
-        match store.put_cas(CAS_INDEX_KEY, payload, expected.as_ref())? {
-            CasResult::Committed => return Ok(manifest),
-            CasResult::PreconditionFailed => {
-                cas_backoff(attempt);
-            }
-        }
-    }
-
-    bail!("exceeded {CAS_MAX_RETRIES} CAS retries committing to {CAS_INDEX_KEY}")
 }
 
 /// Check whether `manifest` has enough small factor-of-2 byte-size peers to warrant compaction.
@@ -661,338 +380,6 @@ fn select_byte_size_peers<'a>(
     }
 }
 
-/// Lock-free byte-size-tiered compaction + grace-window GC on `index/CURRENT.json`:
-/// 1. Picks a dense factor-of-2 tier of small peer segments (never rewriting the 3 largest!).
-/// 2. Downloads ONLY those small peer segments, filters out tombstoned docs, builds 1 merged
-///    segment + hotcache, and uploads it.
-/// 3. Atomically CAS-swaps `peers -> [merged]` in `index/CURRENT.json` (preserving any segments
-///    concurrently appended by other sandboxes!) and moves old peers to `retired_segments`.
-/// 4. Physically deletes any `retired_segments` older than `gc_grace_ms` (default 15 min) so
-///    in-flight Range-read queries never see a 404.
-pub fn compact_cas(store: &RemoteStore, force: bool, gc_grace_ms: i64) -> Result<CompactReport> {
-    let mut report = CompactReport::default();
-
-    // Up to 4 rebuild rounds if new tombstones arrive while compacting (prevents resurrecting
-    // records deleted/rewritten between reading the manifest and committing the merged segment!).
-    for _rebuild in 0..4 {
-        let Some((manifest, _)) = load_cas_manifest(store)? else {
-            return Ok(CompactReport::default());
-        };
-        let base_generation = manifest.generation;
-        let segments_before = manifest.segments.len();
-        report.generation = manifest.generation;
-        report.segments_before = segments_before;
-        report.segments_after = segments_before;
-
-        let min_peers = if force {
-            2
-        } else {
-            CAS_COMPACTION_MIN_BG_PEERS
-        };
-        let candidates = if force {
-            small_cas_segments(&manifest, 0, true)
-        } else {
-            small_cas_segments(&manifest, CAS_KEEP_LARGEST_SEGMENTS, false)
-        };
-        let mut peers = select_byte_size_peers(&candidates, min_peers);
-        if force && peers.is_empty() && manifest.segments.len() >= 2 {
-            let mut by_size: Vec<&CasSegmentEntry> = manifest.segments.iter().collect();
-            by_size.sort_by_key(|s| s.total_bytes);
-            let mut acc = 0u64;
-            for seg in by_size {
-                if peers.len() >= CAS_COMPACTION_MAX_PEERS {
-                    break;
-                }
-                if !peers.is_empty()
-                    && acc.saturating_add(seg.total_bytes) > CAS_COMPACTION_MAX_MERGE_BYTES
-                {
-                    break;
-                }
-                acc = acc.saturating_add(seg.total_bytes);
-                peers.push(seg);
-            }
-        }
-
-        if peers.len() < 2 {
-            break;
-        }
-
-        let peer_ids: HashSet<String> = peers.iter().map(|s| s.segment_id.clone()).collect();
-        let bytes_merged: u64 = peers.iter().map(|s| s.total_bytes).sum();
-
-        let mut download_plan: Vec<(String, String)> = Vec::new();
-        for seg in &peers {
-            for fname in seg.files.keys() {
-                download_plan.push((segment_file_key(&seg.segment_id, fname), fname.clone()));
-            }
-        }
-        let keys: Vec<String> = download_plan.iter().map(|(k, _)| k.clone()).collect();
-        let payloads = store.get_many_concurrent(keys, 32)?;
-
-        let stage = tempfile::tempdir()?;
-        for ((key, fname), maybe_bytes) in download_plan.into_iter().zip(payloads) {
-            let bytes = maybe_bytes
-                .ok_or_else(|| anyhow!("missing peer segment object {key} during compaction"))?;
-            fs::write(stage.path().join(&fname), &bytes)?;
-        }
-
-        let mut live_records = Vec::new();
-        let mut seen_cids = HashSet::new();
-        let mut dropped = 0usize;
-        let empty_meta = SearchIndex::empty_meta_template()?;
-
-        for seg in &peers {
-            let mut single_meta = empty_meta.clone();
-            single_meta["segments"] = serde_json::Value::Array(vec![seg.segment_meta.clone()]);
-            single_meta["opstamp"] = serde_json::json!(seg.added_gen);
-            fs::write(
-                stage.path().join("meta.json"),
-                serde_json::to_vec(&single_meta)?,
-            )?;
-
-            let mmap = MmapDirectory::open(stage.path())?;
-            let single_index = SearchIndex::open_read_only_directory(
-                Box::new(mmap),
-                format!("cas-peer-{}", seg.segment_id),
-            )?;
-            single_index.for_each_record(|rec| {
-                let (mid, _) = decode_hub_path(&rec.source_path);
-                let src = rec.source.storage_label();
-                if manifest.is_tombstoned(&mid, src, &rec.session_id, seg.added_gen) {
-                    dropped += 1;
-                    return Ok(());
-                }
-                let cid = format!("{}:{}", mid, crate::retrieval::canonical_record_id(&rec));
-                if seen_cids.insert(cid) {
-                    live_records.push(rec);
-                }
-                Ok(())
-            })?;
-        }
-
-        let merged_seg = if !live_records.is_empty() {
-            Some(build_and_upload_segment(
-                &CasObjectBackend::Store(store.clone()),
-                live_records.clone(),
-            )?)
-        } else {
-            None
-        };
-
-        let mut need_rebuild = false;
-        let mut committed = false;
-        for attempt in 0..CAS_MAX_RETRIES {
-            let Some((mut latest, ver)) = load_cas_manifest(store)? else {
-                break;
-            };
-            let all_present = peer_ids
-                .iter()
-                .all(|pid| latest.segments.iter().any(|s| &s.segment_id == pid));
-            let has_newer_tombstone = latest
-                .tombstones
-                .iter()
-                .any(|t| t.replaced_at_gen > base_generation);
-            let schema_changed = latest.schema_fingerprint != manifest.schema_fingerprint;
-
-            if !all_present || has_newer_tombstone || schema_changed {
-                if let Some(seg) = &merged_seg {
-                    delete_segment_objects(
-                        store,
-                        &seg.segment_id,
-                        seg.files.keys().cloned(),
-                        &seg.hotcache_key,
-                    );
-                }
-                if has_newer_tombstone && all_present && !schema_changed {
-                    need_rebuild = true;
-                }
-                break;
-            }
-
-            let now = super::now_ms();
-            let mut retired = Vec::new();
-            latest.segments.retain(|seg| {
-                if peer_ids.contains(&seg.segment_id) {
-                    retired.push(RetiredSegment {
-                        segment_id: seg.segment_id.clone(),
-                        files: seg.files.keys().cloned().collect(),
-                        hotcache_key: seg.hotcache_key.clone(),
-                        retired_ms: now,
-                    });
-                    false
-                } else {
-                    true
-                }
-            });
-            latest.generation = latest.generation.saturating_add(1);
-            latest.updated_ms = now;
-            if let Some(mut seg) = merged_seg.clone() {
-                seg.added_gen = latest.generation;
-                latest.segments.push(seg);
-            }
-            latest.retired_segments.extend(retired);
-            latest.gc_obsolete_tombstones();
-
-            let payload = serde_json::to_vec_pretty(&latest)?;
-            match store.put_cas(CAS_INDEX_KEY, payload, Some(&ver))? {
-                CasResult::Committed => {
-                    report.generation = latest.generation;
-                    report.segments_after = latest.segments.len();
-                    report.peers_merged = peer_ids.len();
-                    report.bytes_merged = bytes_merged;
-                    report.docs_written = live_records.len();
-                    report.docs_dropped_by_tombstones = dropped;
-                    committed = true;
-                    break;
-                }
-                CasResult::PreconditionFailed => cas_backoff(attempt),
-            }
-        }
-        if committed || !need_rebuild {
-            break;
-        }
-    }
-
-    // Grace-window GC: physically delete retired segments older than `gc_grace_ms`!
-    let (retired_segs, retired_objs) = gc_expired_retired_segments(store, gc_grace_ms)?;
-    report.retired_segments_deleted = retired_segs;
-    report.retired_objects_deleted = retired_objs;
-
-    Ok(report)
-}
-
-fn gc_expired_retired_segments(store: &RemoteStore, gc_grace_ms: i64) -> Result<(usize, usize)> {
-    let now = super::now_ms();
-    for attempt in 0..CAS_MAX_RETRIES {
-        let Some((mut latest, ver)) = load_cas_manifest(store)? else {
-            return Ok((0, 0));
-        };
-        let mut expired = Vec::new();
-        latest.retired_segments.retain(|r| {
-            if now.saturating_sub(r.retired_ms) >= gc_grace_ms {
-                expired.push(r.clone());
-                false
-            } else {
-                true
-            }
-        });
-        if expired.is_empty() {
-            return Ok((0, 0));
-        }
-        latest.generation = latest.generation.saturating_add(1);
-        latest.updated_ms = now;
-        let payload = serde_json::to_vec_pretty(&latest)?;
-        match store.put_cas(CAS_INDEX_KEY, payload, Some(&ver))? {
-            CasResult::Committed => {
-                let mut objects_deleted = 0usize;
-                for seg in &expired {
-                    objects_deleted += delete_segment_objects(
-                        store,
-                        &seg.segment_id,
-                        seg.files.iter().cloned(),
-                        &seg.hotcache_key,
-                    );
-                }
-                return Ok((expired.len(), objects_deleted));
-            }
-            CasResult::PreconditionFailed => cas_backoff(attempt),
-        }
-    }
-    Ok((0, 0))
-}
-
-fn delete_segment_objects(
-    store: &RemoteStore,
-    seg_id: &str,
-    files: impl IntoIterator<Item = String>,
-    hotcache_key: &str,
-) -> usize {
-    let mut count = 0usize;
-    for fname in files {
-        if store.delete(&segment_file_key(seg_id, &fname)).is_ok() {
-            count += 1;
-        }
-    }
-    if store.delete(hotcache_key).is_ok() {
-        count += 1;
-    }
-    count
-}
-
-/// Search the single unified S3/R2 CAS Tantivy index directly via HTTP Range requests
-/// (with immutable on-disk per-segment hotcache + bounded in-memory LRU page cache).
-pub fn search_cas(
-    paths: &Paths,
-    store: &RemoteStore,
-    req: &HubSearchRequest,
-) -> Result<(RemoteSearchReport, CasReadStats)> {
-    let Some((manifest, _)) = load_cas_manifest(store)? else {
-        return Ok((
-            RemoteSearchReport {
-                hits: Vec::new(),
-                machines: Vec::new(),
-                warnings: Vec::new(),
-            },
-            CasReadStats::default(),
-        ));
-    };
-    if manifest.segments.is_empty() {
-        return Ok((
-            RemoteSearchReport {
-                hits: Vec::new(),
-                machines: Vec::new(),
-                warnings: Vec::new(),
-            },
-            CasReadStats::default(),
-        ));
-    }
-
-    let (_, schema_fp) = SearchIndex::current_schema_and_fingerprint()?;
-    if manifest.schema_fingerprint != schema_fp {
-        bail!(
-            "remote CAS index schema fingerprint mismatch (remote {}, local {})",
-            manifest.schema_fingerprint,
-            schema_fp
-        );
-    }
-
-    // Load machine metadata (label + group) for hit enrichment and --machine/--group filtering.
-    let machine_manifests = load_all_session_manifests(store)?;
-    let mut machine_meta: HashMap<String, (String, Option<String>)> = HashMap::new();
-    let mut allowed_machines: Option<HashSet<String>> =
-        if !req.machines.is_empty() || req.group.is_some() {
-            Some(HashSet::new())
-        } else {
-            None
-        };
-    for m in &machine_manifests {
-        machine_meta.insert(m.machine_id.clone(), (m.label.clone(), m.group.clone()));
-        if let Some(allowed) = &mut allowed_machines {
-            let group_ok = req
-                .group
-                .as_deref()
-                .is_none_or(|g| m.group.as_deref() == Some(g));
-            let machine_ok = req.machines.is_empty()
-                || req.machines.iter().any(|sel| {
-                    m.machine_id.eq_ignore_ascii_case(sel) || m.label.eq_ignore_ascii_case(sel)
-                });
-            if group_ok && machine_ok {
-                allowed.insert(m.machine_id.clone());
-            }
-        }
-    }
-
-    // Open ONE unified Tantivy index over `CasRemoteDirectory` (HTTP Range GETs + hotcache).
-    search_manifest_with_backend(
-        paths,
-        CasObjectBackend::Store(store.clone()),
-        &manifest,
-        &machine_meta,
-        allowed_machines.as_ref(),
-        req,
-    )
-}
-
 /// Push local delta chunks, 1 standalone Tantivy segment, content-addressed vector shard,
 /// session records, and full SQLite metadata to a Cloudflare Worker + SQLite DO + R2 control plane.
 pub fn push_to_cloud(
@@ -1005,7 +392,7 @@ pub fn push_to_cloud(
     let identity = MachineIdentity::resolve(paths, options.ephemeral, options.label.as_deref())?;
     let mut state = load_push_state(paths);
     let target_key = format!("cloud:{}:{}", client.base_url(), identity.uuid);
-    let target_state = state.targets.entry(target_key).or_default();
+    let target_state = state.targets.entry(target_key.clone()).or_default();
 
     let mut report = PushReport {
         machine_id: identity.uuid.clone(),
@@ -1016,13 +403,14 @@ pub fn push_to_cloud(
         ..Default::default()
     };
 
-    // Check server_epoch before trusting cached local fingerprints/digests: if the remote
-    // DO/workspace was replaced or recreated, invalidate cached push state automatically.
-    let remote_epoch = client.health().ok().and_then(|h| h.server_epoch);
+    // Always verify remote `server_epoch` before trusting cached local fingerprints/digests:
+    // if the remote DO/workspace was replaced or recreated, invalidate cached push state.
+    let remote_epoch = client.health()?.server_epoch;
     if let Some(ref ep) = remote_epoch
         && target_state.server_epoch.as_deref() != Some(ep.as_str())
     {
         target_state.last_hub_corpus_digest = None;
+        target_state.pending_op = None;
         target_state.hub_session_fingerprints.clear();
         target_state.hub_session_pushed_ids.clear();
         target_state.server_epoch = Some(ep.clone());
@@ -1058,7 +446,7 @@ pub fn push_to_cloud(
     }
 
     let sessions = upload_and_record_files(
-        BlobSink::Hub(client),
+        client,
         collected_files,
         sessions_by_key,
         target_state,
@@ -1076,9 +464,8 @@ pub fn push_to_cloud(
 
     if !options.dry_run {
         let (_, schema_fp) = SearchIndex::current_schema_and_fingerprint()?;
-        let backend = CasObjectBackend::Cloud(client.clone());
         let uploaded_seg = if !records_for_segment.is_empty() {
-            Some(build_and_upload_segment(&backend, records_for_segment)?)
+            Some(build_and_upload_segment(client, records_for_segment)?)
         } else {
             None
         };
@@ -1086,7 +473,7 @@ pub fn push_to_cloud(
             if let Some(shard) = export_shard_for_records(paths, &raw_records_for_vectors)? {
                 let (zst, shard_sha) = shard.encode_zst()?;
                 let r2_key = vector_shard_key(&shard_sha);
-                client.put_r2(&r2_key, &zst)?;
+                client.put_vector_shard(&shard_sha, &zst)?;
                 Some(VectorShardRef {
                     shard_sha,
                     model: shard.model,
@@ -1099,7 +486,10 @@ pub fn push_to_cloud(
                 None
             };
 
-        let op_id = format!("op_{}", &corpus_digest[..32.min(corpus_digest.len())]);
+        let op_id = next_or_reuse_op_id(target_state, &corpus_digest);
+        // Persist `pending_op` before sending so an interrupted retry reuses the exact op_id.
+        save_push_state(paths, &state)?;
+
         let resp = client.cloud_push(&CloudPushRequest {
             op_id: Some(op_id),
             memex_version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -1119,22 +509,25 @@ pub fn push_to_cloud(
         report.index_published = resp.records_indexed > 0;
         report.index_unchanged = resp.records_indexed == 0;
 
-        if !options.raw_only {
+        let target_state = state.targets.entry(target_key).or_default();
+        if !options.raw_only && !options.skip_fingerprint_advance {
             for (k, fp, ids) in extracted.new_fingerprints {
                 target_state.hub_session_fingerprints.insert(k.clone(), fp);
                 target_state.hub_session_pushed_ids.insert(k, ids);
             }
         }
+        target_state.pending_op = None;
         target_state.last_hub_corpus_digest = Some(corpus_digest);
-        save_push_state(paths, &state);
+        save_push_state(paths, &state)?;
     }
 
     Ok(report)
 }
 
 /// Export all local embeddings in `paths.vectors` for indexed records (including pulled replica
-/// records, e.g. on a Modal GPU/CPU worker), upload the content-addressed zstd shard to
-/// `/v1/r2/vectors/<sha>.zst`, and register it via `POST /v1/vectors/register`.
+/// records, e.g. on a Modal GPU/CPU worker), upload the content-addressed zstd shard via
+/// `PUT /v1/vectors/shards/<sha>`, and register it via `POST /v1/vectors/register`.
+/// Works identically against both Cloudflare DO+R2 and self-hosted `memex sync serve` hubs!
 /// Skips uploading if that exact `shard_sha` is already registered remotely.
 pub fn push_vectors_to_cloud(paths: &Paths, client: &HubClient) -> Result<Option<VectorShardRef>> {
     if !SearchIndex::exists(&paths.index) {
@@ -1155,7 +548,7 @@ pub fn push_vectors_to_cloud(paths: &Paths, client: &HubClient) -> Result<Option
         return Ok(Some(found));
     }
     let r2_key = vector_shard_key(&shard_sha);
-    client.put_r2(&r2_key, &zst)?;
+    client.put_vector_shard(&shard_sha, &zst)?;
     let shard_ref = VectorShardRef {
         shard_sha,
         model: shard.model,
@@ -1188,12 +581,7 @@ pub fn open_cloud_index(
         );
     }
     let counters = Arc::new(CasCounters::default());
-    let cas_dir = CasRemoteDirectory::open(
-        paths,
-        CasObjectBackend::Cloud(client.clone()),
-        &manifest,
-        counters,
-    )?;
+    let cas_dir = CasRemoteDirectory::open(paths, client.clone(), &manifest, counters)?;
     let index = SearchIndex::open_read_only_directory(
         Box::new(cas_dir),
         format!("cloud-gen-{}", manifest.generation),
@@ -1253,9 +641,9 @@ pub fn search_cloud(
         }
     }
 
-    search_manifest_with_backend(
+    search_manifest_with_client(
         paths,
-        CasObjectBackend::Cloud(client.clone()),
+        client.clone(),
         &manifest,
         &machine_meta,
         allowed_machines.as_ref(),
@@ -1265,12 +653,22 @@ pub fn search_cloud(
 
 /// Compact small factor-of-2 peer segments on a Cloudflare DO + R2 control plane (downloading
 /// only small peers via `/v1/r2/*`, merging + dropping tombstones, uploading 1 merged segment,
-/// and committing atomically via `POST /v1/cloud/compact/commit`). Retries cleanly on `409 Conflict`
-/// if new tombstones arrived while compacting so rewritten/pruned docs are never resurrected.
+/// and committing atomically via `POST /v1/cloud/compact/commit`). Validates local Tantivy schema
+/// fingerprint BEFORE merging and retries cleanly on `409 Conflict` if new tombstones arrived.
 pub fn compact_cloud(client: &HubClient, force: bool, gc_grace_ms: i64) -> Result<CompactReport> {
-    let backend = CasObjectBackend::Cloud(client.clone());
+    let (_, local_schema_fp) = SearchIndex::current_schema_and_fingerprint()?;
     for _rebuild in 0..4 {
         let manifest = client.cloud_index()?;
+        if !manifest.schema_fingerprint.is_empty()
+            && !manifest.segments.is_empty()
+            && manifest.schema_fingerprint != local_schema_fp
+        {
+            bail!(
+                "refusing to compact cloud index with schema fingerprint {} using local schema {}",
+                manifest.schema_fingerprint,
+                local_schema_fp
+            );
+        }
         let segments_before = manifest.segments.len();
         let min_peers = if force {
             2
@@ -1317,7 +715,9 @@ pub fn compact_cloud(client: &HubClient, force: bool, gc_grace_ms: i64) -> Resul
                 }
             }
             let keys: Vec<String> = download_plan.iter().map(|(k, _)| k.clone()).collect();
-            let payloads = backend.get_many_concurrent(keys, 32)?;
+            let payloads: Result<Vec<Option<Bytes>>> =
+                keys.into_par_iter().map(|k| client.get_r2(&k)).collect();
+            let payloads = payloads?;
 
             let stage = tempfile::tempdir()?;
             for ((key, fname), maybe_bytes) in download_plan.into_iter().zip(payloads) {
@@ -1362,7 +762,7 @@ pub fn compact_cloud(client: &HubClient, force: bool, gc_grace_ms: i64) -> Resul
 
             let docs_written = live_records.len();
             let merged = if !live_records.is_empty() {
-                Some(build_and_upload_segment(&backend, live_records)?)
+                Some(build_and_upload_segment(client, live_records)?)
             } else {
                 None
             };
@@ -1374,8 +774,7 @@ pub fn compact_cloud(client: &HubClient, force: bool, gc_grace_ms: i64) -> Resul
 
         let Some(commit_resp) = client.cloud_compact_commit(&CloudCompactCommitRequest {
             base_generation: Some(manifest.generation),
-            schema_fingerprint: (!manifest.schema_fingerprint.is_empty())
-                .then_some(manifest.schema_fingerprint.clone()),
+            schema_fingerprint: Some(local_schema_fp.clone()),
             peer_ids,
             merged_segment: merged_seg,
             gc_grace_ms: Some(gc_grace_ms),
@@ -1404,19 +803,19 @@ pub fn compact_cloud(client: &HubClient, force: bool, gc_grace_ms: i64) -> Resul
     bail!("cloud compaction exceeded rebuild retries due to concurrent tombstones/compactions")
 }
 
-fn search_manifest_with_backend(
+fn search_manifest_with_client(
     paths: &Paths,
-    backend: CasObjectBackend,
+    client: HubClient,
     manifest: &CasIndexManifest,
     machine_meta: &HashMap<String, (String, Option<String>)>,
     allowed_machines: Option<&HashSet<String>>,
     req: &HubSearchRequest,
 ) -> Result<(RemoteSearchReport, CasReadStats)> {
     let counters = Arc::new(CasCounters::default());
-    let cas_dir = CasRemoteDirectory::open(paths, backend, manifest, Arc::clone(&counters))?;
+    let cas_dir = CasRemoteDirectory::open(paths, client, manifest, Arc::clone(&counters))?;
     let index = SearchIndex::open_read_only_directory(
         Box::new(cas_dir),
-        format!("cas-gen-{}", manifest.generation),
+        format!("cloud-gen-{}", manifest.generation),
     )?;
 
     let seg_gen_map: HashMap<String, u64> = manifest
@@ -1519,373 +918,6 @@ fn search_manifest_with_backend(
         },
         counters.snapshot(),
     ))
-}
-
-/// Load all per-machine session catalogs (`sessions/<machine_id>.json`) concurrently.
-pub fn load_all_session_manifests(store: &RemoteStore) -> Result<Vec<MachineManifest>> {
-    let listing = store.list_all("sessions")?;
-    let keys: Vec<String> = listing
-        .into_iter()
-        .filter(|o| o.key.ends_with(".json"))
-        .map(|o| o.key)
-        .collect();
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let payloads = store.get_many_concurrent(keys.clone(), 32)?;
-    let mut manifests = Vec::new();
-    for (key, maybe_bytes) in keys.into_iter().zip(payloads) {
-        let Some(bytes) = maybe_bytes else {
-            continue;
-        };
-        let manifest: MachineManifest =
-            serde_json::from_slice(&bytes).with_context(|| format!("parse {key}"))?;
-        manifest.validate()?;
-        manifests.push(manifest);
-    }
-    manifests.sort_by_key(|m| std::cmp::Reverse(m.updated_ms));
-    Ok(manifests)
-}
-
-pub fn list_cas_machines(
-    store: &RemoteStore,
-    group: Option<&str>,
-    expand: bool,
-) -> Result<MachinesReport> {
-    let manifests = load_all_session_manifests(store)?;
-    let mut machines = Vec::new();
-    let mut grouped: BTreeMap<String, GroupRow> = BTreeMap::new();
-
-    for m in manifests {
-        if let Some(g) = group
-            && m.group.as_deref() != Some(g)
-        {
-            continue;
-        }
-        let raw_bytes: u64 = m
-            .sessions
-            .iter()
-            .flat_map(|s| &s.files)
-            .map(|f| f.raw_size)
-            .sum();
-        if m.ephemeral && !expand {
-            let gname = m.group.clone().unwrap_or_else(|| "ephemeral".to_string());
-            let entry = grouped.entry(gname.clone()).or_insert(GroupRow {
-                group: gname,
-                machines: 0,
-                sessions: 0,
-                raw_bytes: 0,
-                newest_updated_ms: 0,
-            });
-            entry.machines += 1;
-            entry.sessions += m.sessions.len();
-            entry.raw_bytes += raw_bytes;
-            entry.newest_updated_ms = entry.newest_updated_ms.max(m.updated_ms);
-        } else {
-            machines.push(MachineRow {
-                machine_id: m.machine_id,
-                label: m.label,
-                group: m.group,
-                ephemeral: m.ephemeral,
-                updated_ms: m.updated_ms,
-                sessions: m.sessions.len(),
-                raw_bytes,
-            });
-        }
-    }
-
-    Ok(MachinesReport {
-        machines,
-        ephemeral_groups: grouped.into_values().collect(),
-    })
-}
-
-pub fn list_cas_sessions(
-    store: &RemoteStore,
-    machines_filter: &[String],
-    group: Option<&str>,
-    source: Option<SourceFilter>,
-    project: Option<&str>,
-    limit: usize,
-) -> Result<Vec<RemoteSessionEntry>> {
-    let manifests = load_all_session_manifests(store)?;
-    let project_needle = project.map(str::to_ascii_lowercase);
-    let mut rows = Vec::new();
-    for m in manifests {
-        if let Some(g) = group
-            && m.group.as_deref() != Some(g)
-        {
-            continue;
-        }
-        if !machines_filter.is_empty()
-            && !machines_filter.iter().any(|sel| {
-                m.machine_id.eq_ignore_ascii_case(sel) || m.label.eq_ignore_ascii_case(sel)
-            })
-        {
-            continue;
-        }
-        for s in m.sessions {
-            if let Some(sf) = source
-                && !sf
-                    .storage_labels()
-                    .iter()
-                    .any(|lbl| lbl.eq_ignore_ascii_case(&s.source))
-            {
-                continue;
-            }
-            if let Some(needle) = &project_needle
-                && !s
-                    .project
-                    .as_deref()
-                    .is_some_and(|p| p.to_ascii_lowercase().contains(needle))
-            {
-                continue;
-            }
-            let raw_bytes: u64 = s.files.iter().map(|f| f.raw_size).sum();
-            rows.push(RemoteSessionEntry {
-                machine_id: m.machine_id.clone(),
-                machine_label: m.label.clone(),
-                group: m.group.clone(),
-                ephemeral: m.ephemeral,
-                source: s.source,
-                session_id: s.session_id,
-                title: s.title,
-                project: s.project,
-                cwd: s.cwd,
-                started_at: s.started_at,
-                last_at: s.last_at,
-                message_count: s.message_count,
-                files: s.files.len(),
-                raw_bytes,
-            });
-        }
-    }
-    rows.sort_by(|a, b| {
-        b.last_at
-            .cmp(&a.last_at)
-            .then_with(|| a.session_id.cmp(&b.session_id))
-    });
-    rows.truncate(limit);
-    Ok(rows)
-}
-
-pub fn restore_from_cas(
-    paths: &Paths,
-    store: &RemoteStore,
-    options: &RestoreOptions<'_>,
-) -> Result<RestoreReport> {
-    let manifests = load_all_session_manifests(store)?;
-    let mut items = Vec::new();
-    for m in manifests {
-        if let Some(g) = options.group
-            && m.group.as_deref() != Some(g)
-        {
-            continue;
-        }
-        if let Some(sel) = options.machine
-            && !m.machine_id.eq_ignore_ascii_case(sel)
-            && !m.label.eq_ignore_ascii_case(sel)
-        {
-            continue;
-        }
-        for s in m.sessions {
-            if let Some(sid) = options.session_id
-                && s.session_id != sid
-            {
-                continue;
-            }
-            items.push((m.machine_id.clone(), s));
-        }
-    }
-    restore_items_with(paths, options, items, &|sha| {
-        let key = blob_key(sha);
-        store
-            .get(&key)?
-            .map(|b| b.to_vec())
-            .ok_or_else(|| anyhow!("missing remote blob {key}"))
-    })
-}
-
-pub fn pull_from_cas(
-    config: &UserConfig,
-    store: &RemoteStore,
-    options: &PullOptions,
-) -> Result<PullReport> {
-    let manifests = load_all_session_manifests(store)?;
-    let mut matches = Vec::new();
-    for m in manifests {
-        if let Some(g) = options.group.as_deref()
-            && m.group.as_deref() != Some(g)
-        {
-            continue;
-        }
-        if let Some(sel) = options.machine.as_deref()
-            && !m.machine_id.eq_ignore_ascii_case(sel)
-            && !m.label.eq_ignore_ascii_case(sel)
-        {
-            continue;
-        }
-        for s in m.sessions {
-            if s.session_id != options.session_id {
-                continue;
-            }
-            if let Some(src) = options.source.as_deref()
-                && !s.source.eq_ignore_ascii_case(src)
-            {
-                continue;
-            }
-            matches.push((m.machine_id.clone(), m.label.clone(), s));
-        }
-    }
-    pull_matched_with(config, options, matches, &|sha| {
-        let key = blob_key(sha);
-        store
-            .get(&key)?
-            .map(|b| b.to_vec())
-            .ok_or_else(|| anyhow!("missing remote blob {key}"))
-    })
-}
-
-pub fn prune_cas(store: &RemoteStore, req: &HubPruneRequest) -> Result<PruneReport> {
-    if req.machine.as_deref().is_some_and(|m| m.trim().is_empty()) {
-        bail!("machine selector cannot be empty");
-    }
-    if req.group.as_deref().is_some_and(|g| g.trim().is_empty()) {
-        bail!("group selector cannot be empty");
-    }
-
-    let mut report = PruneReport {
-        dry_run: req.dry_run,
-        ..Default::default()
-    };
-
-    if req.sweep_orphans {
-        let now = super::now_ms();
-        let grace_ms = if req.force_sweep {
-            0
-        } else {
-            DEFAULT_GC_GRACE_MS
-        };
-        let manifests = load_all_session_manifests(store)?;
-        let live_shas: HashSet<String> = manifests
-            .iter()
-            .flat_map(|m| &m.sessions)
-            .flat_map(|s| &s.files)
-            .flat_map(ArchivedFile::referenced_shas)
-            .map(ToString::to_string)
-            .collect();
-        for obj in store.list_all("blobs")? {
-            if let Some(sha) = obj
-                .key
-                .strip_prefix("blobs/")
-                .and_then(|s| s.strip_suffix(".zst"))
-                && !live_shas.contains(sha)
-            {
-                if grace_ms > 0
-                    && obj.last_modified_ms > 0
-                    && now.saturating_sub(obj.last_modified_ms) < grace_ms
-                {
-                    continue;
-                }
-                if !req.dry_run {
-                    store.delete(&obj.key)?;
-                }
-                report.objects_deleted += 1;
-            }
-        }
-        if !req.dry_run {
-            let (_, deleted) = gc_expired_retired_segments(store, DEFAULT_GC_GRACE_MS)?;
-            report.objects_deleted += deleted;
-        }
-        return Ok(report);
-    }
-
-    let has_selector = req.machine.is_some()
-        || req.group.is_some()
-        || req.older_than_days.is_some()
-        || req.ephemeral_only;
-    if !has_selector {
-        bail!(
-            "prune requires at least one selector (--machine, --group, --older-than-days, --ephemeral-only, or --sweep-orphans)"
-        );
-    }
-
-    let cutoff_ms = req
-        .older_than_days
-        .map(|days| super::now_ms().saturating_sub((days as i64).saturating_mul(86_400_000)));
-    let manifests = load_all_session_manifests(store)?;
-    let mut deleted_ids = Vec::new();
-    for m in manifests {
-        if req.ephemeral_only && !m.ephemeral {
-            continue;
-        }
-        if let Some(sel) = &req.machine
-            && !m.machine_id.eq_ignore_ascii_case(sel)
-            && !m.label.eq_ignore_ascii_case(sel)
-        {
-            continue;
-        }
-        if let Some(g) = &req.group
-            && m.group.as_deref() != Some(g.as_str())
-        {
-            continue;
-        }
-        if let Some(cutoff) = cutoff_ms
-            && m.updated_ms > cutoff
-        {
-            continue;
-        }
-        deleted_ids.push(m.machine_id);
-    }
-
-    if deleted_ids.is_empty() {
-        return Ok(report);
-    }
-
-    if !req.dry_run {
-        // Publish finite tombstones into `index/CURRENT.json` FIRST (fail-closed if CAS retries
-        // exhaust), THEN delete session catalogs! Using finite `replaced_at_gen = next_gen` hides
-        // all prior segments (`added_gen < next_gen`) while allowing a future push from the same
-        // machine ID (`added_gen > next_gen`) to remain visible!
-        if load_cas_manifest(store)?.is_some() {
-            let mut committed = false;
-            for attempt in 0..CAS_MAX_RETRIES {
-                let Some((mut latest, ver)) = load_cas_manifest(store)? else {
-                    committed = true;
-                    break;
-                };
-                latest.generation = latest.generation.saturating_add(1);
-                let next_gen = latest.generation;
-                latest.updated_ms = super::now_ms();
-                for mid in &deleted_ids {
-                    latest.tombstones.push(CasTombstone {
-                        machine_id: mid.clone(),
-                        source: String::new(),
-                        session_id: String::new(),
-                        replaced_at_gen: next_gen,
-                    });
-                }
-                let payload = serde_json::to_vec_pretty(&latest)?;
-                match store.put_cas(CAS_INDEX_KEY, payload, Some(&ver))? {
-                    CasResult::Committed => {
-                        committed = true;
-                        break;
-                    }
-                    CasResult::PreconditionFailed => cas_backoff(attempt),
-                }
-            }
-            if !committed {
-                bail!("exceeded {CAS_MAX_RETRIES} CAS retries publishing prune tombstones");
-            }
-        }
-        for mid in &deleted_ids {
-            store.delete(&session_catalog_key(mid))?;
-        }
-    }
-
-    report.objects_deleted = deleted_ids.len();
-    report.machines_deleted = deleted_ids;
-    Ok(report)
 }
 
 // ---------------------------------------------------------------------------
@@ -2030,7 +1062,7 @@ fn record_dir_open_slices(dir: &Path) -> Result<BTreeMap<String, Vec<Range<u64>>
 }
 
 // ---------------------------------------------------------------------------
-// CasRemoteDirectory (1 unified Tantivy index over S3/R2 HTTP Range GETs)
+// CasRemoteDirectory (1 unified Tantivy index over R2 HTTP Range GETs)
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -2091,7 +1123,7 @@ impl PageCache {
 
 #[derive(Clone)]
 struct CasRemoteDirectory {
-    backend: CasObjectBackend,
+    client: HubClient,
     meta_json: Vec<u8>,
     /// Map from filename (`<seg_id>.store`) -> `(remote_key, byte_size)`.
     files: Arc<HashMap<String, (String, u64)>>,
@@ -2112,7 +1144,7 @@ impl std::fmt::Debug for CasRemoteDirectory {
 impl CasRemoteDirectory {
     fn open(
         paths: &Paths,
-        backend: CasObjectBackend,
+        client: HubClient,
         manifest: &CasIndexManifest,
         counters: Arc<CasCounters>,
     ) -> Result<Self> {
@@ -2162,7 +1194,9 @@ impl CasRemoteDirectory {
             counters
                 .hotcaches_fetched
                 .fetch_add(keys.len() as u64, Ordering::Relaxed);
-            let fetched = backend.get_many_concurrent(keys, 32)?;
+            let fetched: Result<Vec<Option<Bytes>>> =
+                keys.into_par_iter().map(|k| client.get_r2(&k)).collect();
+            let fetched = fetched?;
             for ((_seg_id, _key, local_hc), maybe_bytes) in to_fetch.into_iter().zip(fetched) {
                 let Some(compressed) = maybe_bytes else {
                     continue;
@@ -2180,7 +1214,7 @@ impl CasRemoteDirectory {
         }
 
         Ok(Self {
-            backend,
+            client,
             meta_json,
             files: Arc::new(files),
             whole_files: Arc::new(whole_files),
@@ -2255,7 +1289,7 @@ impl FileHandle for CasRemoteFileHandle {
             }
         }
 
-        // 3. Aligned 128 KiB paged reads via bounded LRU PageCache + concurrent S3 Range GETs.
+        // 3. Aligned 128 KiB paged reads via bounded LRU PageCache + concurrent Range GETs.
         let first_page = start / PAGE_SIZE;
         let last_page = (end - 1) / PAGE_SIZE;
         let mut page_data: HashMap<u64, Bytes> = HashMap::new();
@@ -2279,16 +1313,17 @@ impl FileHandle for CasRemoteFileHandle {
         }
 
         if !missing_pages.is_empty() {
+            let _ = DEFAULT_RANGE_CONCURRENCY;
             let requests: Vec<(String, Range<u64>)> = missing_pages
                 .iter()
                 .map(|(_, r)| (self.key.clone(), r.clone()))
                 .collect();
             let req_count = requests.len() as u64;
-            let fetched = self
-                .dir
-                .backend
-                .get_ranges_concurrent(requests, DEFAULT_RANGE_CONCURRENCY)
-                .map_err(std::io::Error::other)?;
+            let fetched: Result<Vec<Bytes>> = requests
+                .into_par_iter()
+                .map(|(k, r)| self.dir.client.get_r2_range(&k, r))
+                .collect();
+            let fetched = fetched.map_err(std::io::Error::other)?;
             self.dir
                 .counters
                 .range_requests
@@ -2341,7 +1376,7 @@ impl Directory for CasRemoteDirectory {
         Err(DeleteError::IoError {
             io_error: Arc::new(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "read-only CAS remote directory",
+                "read-only cloud remote directory",
             )),
             filepath: path.to_path_buf(),
         })
@@ -2358,7 +1393,7 @@ impl Directory for CasRemoteDirectory {
         Err(OpenWriteError::IoError {
             io_error: Arc::new(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "read-only CAS remote directory",
+                "read-only cloud remote directory",
             )),
             filepath: path.to_path_buf(),
         })
@@ -2386,7 +1421,7 @@ impl Directory for CasRemoteDirectory {
     fn atomic_write(&self, _path: &Path, _data: &[u8]) -> std::io::Result<()> {
         Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "read-only CAS remote directory",
+            "read-only cloud remote directory",
         ))
     }
 
@@ -2412,115 +1447,6 @@ fn random_doc_id_base() -> u64 {
     (mixed & 0x3FFF_FFFF_FF00_0000).max(1 << 24)
 }
 
-fn cas_backoff(attempt: usize) {
-    let jitter = (uuid::Uuid::now_v7().as_u128() % 25) as u64;
-    let delay_ms = (15u64 * (attempt as u64 + 1)).min(250) + jitter;
-    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-}
-
-pub const CAS_SESSION_META_KEY: &str = "metadata/session-meta.json";
-
-/// Merge `session-metadata.sqlite` (`session_projects` LWW + `session_tags` union) into
-/// `metadata/session-meta.json` via S3/R2 `If-Match` CAS, and write per-machine usage/memory/dream
-/// metadata to `metadata/machines/<machine_id>.json`.
-fn sync_cas_metadata(
-    store: &RemoteStore,
-    machine_id: &str,
-    meta: &super::meta::MetadataSyncPayload,
-) -> Result<()> {
-    if !meta.session_meta.is_empty() {
-        let mut committed = false;
-        for attempt in 0..CAS_MAX_RETRIES {
-            let current = store.get_with_version(CAS_SESSION_META_KEY)?;
-            // Fail closed if existing metadata is undecodable (never silently wipe it!).
-            let mut merged: super::meta::SessionMetaBundle = match &current {
-                Some(v) => serde_json::from_slice(&v.bytes)
-                    .with_context(|| format!("parse existing {CAS_SESSION_META_KEY}"))?,
-                None => super::meta::SessionMetaBundle::default(),
-            };
-
-            let mut proj_map: BTreeMap<(String, String), super::meta::SyncedProjectOverride> =
-                merged
-                    .projects
-                    .into_iter()
-                    .map(|p| ((p.source.clone(), p.session_id.clone()), p))
-                    .collect();
-            for p in &meta.session_meta.projects {
-                let k = (p.source.clone(), p.session_id.clone());
-                let replace = match proj_map.get(&k) {
-                    None => true,
-                    Some(existing) => {
-                        (p.updated_at, p.deleted, &p.project)
-                            > (existing.updated_at, existing.deleted, &existing.project)
-                    }
-                };
-                if replace {
-                    proj_map.insert(k, p.clone());
-                }
-            }
-            merged.projects = proj_map.into_values().collect();
-
-            let mut tag_map: BTreeMap<(String, String, String), super::meta::SyncedSessionTag> =
-                merged
-                    .tags
-                    .into_iter()
-                    .map(|t| ((t.source.clone(), t.session_id.clone(), t.tag.clone()), t))
-                    .collect();
-            for t in &meta.session_meta.tags {
-                let k = (t.source.clone(), t.session_id.clone(), t.tag.clone());
-                let replace = match tag_map.get(&k) {
-                    None => true,
-                    Some(existing) => {
-                        (t.created_at, t.deleted) > (existing.created_at, existing.deleted)
-                    }
-                };
-                if replace {
-                    tag_map.insert(k, t.clone());
-                }
-            }
-            merged.tags = tag_map.into_values().collect();
-
-            let payload = serde_json::to_vec_pretty(&merged)?;
-            match store.put_cas(CAS_SESSION_META_KEY, payload, current.as_ref())? {
-                CasResult::Committed => {
-                    committed = true;
-                    break;
-                }
-                CasResult::PreconditionFailed => cas_backoff(attempt),
-            }
-        }
-        if !committed {
-            bail!("exceeded {CAS_MAX_RETRIES} CAS retries syncing {CAS_SESSION_META_KEY}");
-        }
-    }
-
-    if !meta.usage_rollups.is_empty()
-        || meta.memory_snapshot.is_some()
-        || meta.dream_snapshot.is_some()
-    {
-        let key = format!("metadata/machines/{machine_id}.json");
-        let per_machine = serde_json::json!({
-            "machine_id": machine_id,
-            "updated_ms": super::now_ms(),
-            "usage_rollups": meta.usage_rollups,
-            "memory_snapshot": meta.memory_snapshot,
-            "dream_snapshot": meta.dream_snapshot,
-        });
-        store.put(&key, serde_json::to_vec_pretty(&per_machine)?)?;
-    }
-    Ok(())
-}
-
-/// Pull and LWW-merge remote `metadata/session-meta.json` into local `state/session-metadata.sqlite`.
-pub fn pull_cas_session_meta(paths: &Paths, store: &RemoteStore) -> Result<(usize, usize)> {
-    let Some(bytes) = store.get(CAS_SESSION_META_KEY)? else {
-        return Ok((0, 0));
-    };
-    let bundle: super::meta::SessionMetaBundle =
-        serde_json::from_slice(&bytes).context("parse metadata/session-meta.json")?;
-    super::meta::merge_session_meta(paths, &bundle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2541,7 +1467,17 @@ mod tests {
 
     #[test]
     fn byte_size_tiered_compaction_protects_three_largest_and_picks_factor_of_two_peers() {
-        let mut manifest = CasIndexManifest::new("fp".to_string());
+        let mut manifest = CasIndexManifest {
+            format: 1,
+            generation: 0,
+            memex_version: env!("CARGO_PKG_VERSION").to_string(),
+            schema_fingerprint: "fp".to_string(),
+            server_epoch: Some("ep_test".to_string()),
+            updated_ms: 0,
+            segments: Vec::new(),
+            tombstones: Vec::new(),
+            retired_segments: Vec::new(),
+        };
         // 3 huge segments that must NEVER be touched by background compaction:
         manifest.segments.push(fake_seg("big1", 500_000_000, 1));
         manifest.segments.push(fake_seg("big2", 400_000_000, 2));
@@ -2549,7 +1485,7 @@ mod tests {
         // 2 medium segments (not enough peers yet)
         manifest.segments.push(fake_seg("med1", 10_000_000, 4));
         manifest.segments.push(fake_seg("med2", 12_000_000, 5));
-        // 7 tiny factor-of-2 peers (50–90 KB) -> total small = 9 (> 8 trigger), peer window = 7 (>= 4)!
+        // 7 tiny factor-of-2 peers (50-90 KB) -> total small = 9 (> 8 trigger), peer window = 7 (>= 4)!
         for i in 0..7 {
             manifest
                 .segments
