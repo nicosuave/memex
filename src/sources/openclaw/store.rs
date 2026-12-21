@@ -3,7 +3,7 @@
 use super::{DELIVERY_MIRROR_MODEL, cold, split_virtual_path};
 use crate::sources::{UsageDependency, UsageParseOutput, pi};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -21,8 +21,7 @@ struct Store<'a> {
 
 impl<'a> Store<'a> {
     fn open(path: &'a Path) -> Result<Self> {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(std::time::Duration::from_millis(500))?;
+        let db = crate::sqlite::open_read_only(path, Some(std::time::Duration::from_millis(500)))?;
         // Pin one read snapshot for the inventory, index state and payloads.
         db.execute_batch("begin")?;
         let columns = db

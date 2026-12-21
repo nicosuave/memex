@@ -3,7 +3,8 @@ use crate::types::{Record, RecordLinks, SourceKind};
 use crate::usage::{TokenBuckets, UsageEvent};
 use anyhow::Result;
 use memchr::memchr;
-use rusqlite::{Connection, OpenFlags};
+#[cfg(test)]
+use rusqlite::Connection;
 use simd_json::BorrowedValue;
 use simd_json::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -469,11 +470,7 @@ pub(crate) fn apply_projects(
 }
 
 pub(crate) fn parse_usage_database(path: &Path) -> Result<Vec<UsageEvent>> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    connection.busy_timeout(Duration::from_secs(1))?;
+    let connection = crate::sqlite::open_read_only(path, Some(Duration::from_secs(1)))?;
     let source_path: Arc<str> = Arc::from(path.to_string_lossy());
     let mut events = Vec::new();
     let mut seen = HashSet::new();

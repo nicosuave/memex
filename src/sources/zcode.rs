@@ -21,7 +21,7 @@ use super::{
 use crate::types::{Record, RecordLinks, SourceKind};
 use crate::usage::{TokenBuckets, UsageEvent};
 use anyhow::{Context, Result, anyhow};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -213,11 +213,9 @@ pub fn db_dirs() -> Vec<PathBuf> {
 }
 
 fn open_readonly(path: &Path) -> Result<Connection> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("open ZCode database {}", path.display()))?;
     // The live store is written while we read; never block it or race it long.
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
-    Ok(conn)
+    crate::sqlite::open_read_only(path, Some(std::time::Duration::from_millis(500)))
+        .with_context(|| format!("open ZCode database {}", path.display()))
 }
 
 fn table_names(conn: &Connection) -> Result<std::collections::HashSet<String>> {

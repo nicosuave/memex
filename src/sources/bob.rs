@@ -33,7 +33,7 @@ use crate::state::PendingToolCall;
 use crate::types::{Record, RecordLinks, SourceKind};
 use crate::usage::{TokenBuckets, UsageEvent};
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -219,18 +219,8 @@ fn percent_decode(value: &str) -> String {
 }
 
 pub(crate) fn open_read_only(path: &Path) -> Result<Connection> {
-    let connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| format!("open Bob database read-only: {}", path.display()))?;
-    connection
-        .busy_timeout(Duration::from_millis(2_000))
-        .with_context(|| format!("set Bob database busy timeout: {}", path.display()))?;
-    connection
-        .execute_batch("PRAGMA query_only = ON")
-        .with_context(|| format!("enable SQLite query_only for {}", path.display()))?;
-    Ok(connection)
+    crate::sqlite::open_read_only(path, Some(Duration::from_millis(2_000)))
+        .with_context(|| format!("open Bob database read-only: {}", path.display()))
 }
 
 /// Every task that has at least one message, with the aggregates discovery fingerprints.

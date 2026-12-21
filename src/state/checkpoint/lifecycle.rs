@@ -194,16 +194,16 @@ fn lifecycle_lock(state_path: &Path, exclusive: bool, create: bool) -> Result<Fi
 }
 
 fn open_connection(state_path: &Path, writable: bool, create: bool) -> Result<Connection> {
-    let mut flags = if writable {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-    };
-    flags |= OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let path = location(state_path, DATABASE)?;
+    if !writable {
+        return crate::sqlite::open_read_only(&path, Some(Duration::from_millis(500)))
+            .context("cannot open authoritative checkpoint database");
+    }
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     if create {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
-    let connection = Connection::open_with_flags(location(state_path, DATABASE)?, flags)
+    let connection = Connection::open_with_flags(path, flags)
         .context("cannot open authoritative checkpoint database")?;
     connection.busy_timeout(Duration::from_millis(500))?;
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;

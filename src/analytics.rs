@@ -5,7 +5,7 @@ use crate::types::{
     jcode_tmp_cwd_is_worker_sandbox,
 };
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -366,7 +366,7 @@ impl AnalyticsStore {
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(2))?;
-        crate::session_meta::attach(&conn, state_dir_of(path), false)?;
+        crate::session_meta::attach(&conn, state_dir_of(path))?;
         let store = Self {
             conn,
             tags: Vec::new(),
@@ -380,21 +380,53 @@ impl AnalyticsStore {
 
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        conn.busy_timeout(Duration::from_secs(2))?;
-        crate::session_meta::attach(&conn, state_dir_of(path), true)?;
+        let state_dir = state_dir_of(path);
+        let meta_path = crate::session_meta::session_meta_path(state_dir);
+        let meta_exists = match std::fs::metadata(&meta_path) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        };
+        let (conn, attached) = if meta_exists {
+            match crate::sqlite::open_read_only_with_attach(
+                path,
+                Some((&meta_path, crate::session_meta::ATTACHED_SCHEMA)),
+                Some(Duration::from_secs(2)),
+                false,
+            ) {
+                Ok(conn) => (conn, true),
+                Err(err) => match std::fs::metadata(&meta_path) {
+                    Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => (
+                        crate::sqlite::open_read_only_with_attach(
+                            path,
+                            None,
+                            Some(Duration::from_secs(2)),
+                            false,
+                        )?,
+                        false,
+                    ),
+                    _ => return Err(err.into()),
+                },
+            }
+        } else {
+            (
+                crate::sqlite::open_read_only_with_attach(
+                    path,
+                    None,
+                    Some(Duration::from_secs(2)),
+                    false,
+                )?,
+                false,
+            )
+        };
+        crate::session_meta::finalize_read_only_attach(&conn, attached)?;
         conn.pragma_update(None, "query_only", true)?;
         Ok(Self {
             conn,
             tags: Vec::new(),
             selection_grouping: ProjectGrouping::Repository,
             resolve_titles: true,
-            state_dir: state_dir_of(path).to_path_buf(),
+            state_dir: state_dir.to_path_buf(),
         })
     }
 
@@ -2405,12 +2437,7 @@ fn opencode_title_for_session(db_path: &str, session_id: &str) -> Option<String>
     if !path.is_file() {
         return None;
     }
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    conn.busy_timeout(Duration::from_secs(1)).ok()?;
+    let conn = crate::sqlite::open_read_only(path, Some(Duration::from_secs(1))).ok()?;
     let mut stmt = conn
         .prepare("SELECT title FROM session WHERE id = ?1")
         .ok()?;
@@ -2510,14 +2537,10 @@ fn opencode_session_has_parent(db_path: &str, session_id: &str) -> bool {
     if !path.is_file() {
         return false;
     }
-    let conn = match Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
+    let conn = match crate::sqlite::open_read_only(path, Some(Duration::from_secs(1))) {
         Ok(c) => c,
         Err(_) => return false,
     };
-    let _ = conn.busy_timeout(Duration::from_secs(1));
     let check = || -> Option<bool> {
         let mut stmt = conn
             .prepare("SELECT parent_id FROM session WHERE id = ?1")
@@ -3710,6 +3733,98 @@ mod tests {
         let store = AnalyticsStore::open_read_only(&db).expect("open read only");
 
         assert!(store.mark_complete().is_err());
+    }
+
+    #[test]
+    fn read_only_store_reads_checkpointed_wal_without_sidecars() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let source = tmp.path().join("session.jsonl");
+        fs::write(&source, "").expect("source");
+        let db = tmp.path().join("analytics.sqlite");
+        rebuild_from_records(&db, [record("alpha", "s1", &source, 10)]).expect("rebuild");
+
+        let meta_store = crate::session_meta::SessionMetaStore::open(tmp.path()).expect("meta");
+        meta_store
+            .set_project(SourceKind::Codex, "s1", "override-proj")
+            .expect("set project");
+        meta_store
+            .add_tags(SourceKind::Codex, "s1", &["pinned".to_string()])
+            .expect("add tag");
+        drop(meta_store);
+
+        // Open and close AnalyticsStore so both analytics.sqlite and attached
+        // session-metadata.sqlite are in WAL mode, then strip any sidecars so
+        // Apple's system SQLite exercises the sidecarless-WAL path.
+        drop(AnalyticsStore::open(&db).expect("ensure wal"));
+        for file in [&db, &crate::session_meta::session_meta_path(tmp.path())] {
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = file.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let _ = fs::remove_file(Path::new(&sidecar));
+                assert!(!Path::new(&sidecar).exists());
+            }
+        }
+
+        let store = AnalyticsStore::open_read_only(&db).expect("open read only");
+        assert_eq!(store.session_count().expect("count"), 1);
+        assert!(store.has_project_assignments().expect("assignments"));
+        assert_eq!(
+            store.query_tags().expect("tags"),
+            vec![("pinned".to_string(), 1)]
+        );
+        assert!(
+            store.mark_complete().is_err(),
+            "read-only analytics store must reject writes"
+        );
+    }
+
+    #[test]
+    fn read_only_store_mixed_sidecars_observes_subsequent_metadata_commits() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let source = tmp.path().join("session.jsonl");
+        fs::write(&source, "").expect("source");
+        let db = tmp.path().join("analytics.sqlite");
+        rebuild_from_records(&db, [record("alpha", "s1", &source, 10)]).expect("rebuild");
+
+        let meta_store = crate::session_meta::SessionMetaStore::open(tmp.path()).expect("meta");
+        meta_store
+            .add_tags(SourceKind::Codex, "s1", &["first".to_string()])
+            .expect("add first tag");
+        drop(meta_store);
+
+        // Ensure both databases are in WAL mode, then strip metadata sidecars
+        // while keeping analytics sidecars active via an open writer.
+        drop(AnalyticsStore::open(&db).expect("ensure wal"));
+        let meta_path = crate::session_meta::session_meta_path(tmp.path());
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = meta_path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            let _ = fs::remove_file(Path::new(&sidecar));
+        }
+        let active_writer = Connection::open(&db).expect("open analytics writer");
+        active_writer
+            .execute_batch("PRAGMA wal_autocheckpoint = 0; UPDATE meta SET value = value;")
+            .expect("create analytics wal sidecars");
+
+        let store =
+            AnalyticsStore::open_read_only(&db).expect("open read only with mixed sidecars");
+        assert_eq!(
+            store.query_tags().expect("initial tags"),
+            vec![("first".to_string(), 1)]
+        );
+
+        let meta_writer = crate::session_meta::SessionMetaStore::open(tmp.path()).expect("meta");
+        meta_writer
+            .add_tags(SourceKind::Codex, "s1", &["second".to_string()])
+            .expect("add second tag");
+        drop(meta_writer);
+
+        assert_eq!(
+            store.query_tags().expect("updated tags"),
+            vec![("first".to_string(), 1), ("second".to_string(), 1)]
+        );
+        assert!(store.mark_complete().is_err());
+        drop(active_writer);
     }
 
     #[test]
