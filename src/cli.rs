@@ -246,6 +246,38 @@ struct IndexArgs {
     exclude: Vec<String>,
 }
 
+/// `memex activity` arguments, separate for the same reason as [`SessionsArgs`].
+#[derive(Args)]
+struct ActivityArgs {
+    #[arg(long, default_value = "sessions", value_parser = ["sessions", "tokens"])]
+    metric: String,
+    #[arg(long, default_value = "30d", value_parser = ["24h", "7d", "30d", "all"])]
+    range: String,
+    #[arg(long, default_value = "local")]
+    machine: String,
+    /// Return uncompressed time buckets for one machine
+    #[arg(long)]
+    raw: bool,
+    /// Emit advancing usage-cache progress on stderr
+    #[arg(long, hide = true)]
+    progress: bool,
+    /// Common clock for native requests across several machines
+    #[arg(long, hide = true, requires = "raw")]
+    now_ms: Option<u64>,
+    #[arg(long)]
+    query: Option<String>,
+    #[arg(long)]
+    source: Option<SourceFilter>,
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long, value_enum, default_value_t = SessionOrigin::Regular)]
+    origin: SessionOrigin,
+    #[arg(long)]
+    root: Option<PathBuf>,
+    #[command(flatten)]
+    output: OutputArgs,
+}
+
 /// `memex sessions` arguments. A separate struct keeps their parser builders out of the
 /// stack frame that builds every subcommand, which debug test threads can barely hold.
 #[derive(Args)]
@@ -740,35 +772,7 @@ Opt-in: set `[dream] enabled = true` in config.toml first. A dream run sends red
         output: OutputArgs,
     },
     /// Aggregate conversation or token activity over time
-    Activity {
-        #[arg(long, default_value = "sessions", value_parser = ["sessions", "tokens"])]
-        metric: String,
-        #[arg(long, default_value = "30d", value_parser = ["24h", "7d", "30d", "all"])]
-        range: String,
-        #[arg(long, default_value = "local")]
-        machine: String,
-        /// Return uncompressed time buckets for one machine
-        #[arg(long)]
-        raw: bool,
-        /// Emit advancing usage-cache progress on stderr
-        #[arg(long, hide = true)]
-        progress: bool,
-        /// Common clock for native requests across several machines
-        #[arg(long, hide = true, requires = "raw")]
-        now_ms: Option<u64>,
-        #[arg(long)]
-        query: Option<String>,
-        #[arg(long)]
-        source: Option<SourceFilter>,
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long, value_enum, default_value_t = SessionOrigin::Regular)]
-        origin: SessionOrigin,
-        #[arg(long)]
-        root: Option<PathBuf>,
-        #[command(flatten)]
-        output: OutputArgs,
-    },
+    Activity(ActivityArgs),
     /// List every indexed project with session count and latest activity
     Projects {
         /// Filter by source
@@ -1959,7 +1963,7 @@ pub fn run() -> Result<()> {
                 .resolve(OutputFormat::Jsonl, None, false)?
                 .print_values(crate::machine::configured_machine_summaries(&config)?)?;
         }
-        Commands::Activity {
+        Commands::Activity(ActivityArgs {
             metric,
             range,
             machine,
@@ -1972,7 +1976,7 @@ pub fn run() -> Result<()> {
             origin,
             root,
             output,
-        } => {
+        }) => {
             let paths = Paths::new(root)?;
             let request = crate::web::ActivityRequest {
                 metric: if metric == "tokens" {
