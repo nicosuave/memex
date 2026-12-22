@@ -15,7 +15,7 @@ pub(crate) use compaction::MIN_RECLAIM_BYTES;
 pub(crate) use filtered::{PublishedSegment, RewrittenSegment, StoredTexts};
 pub use published::PublishedFiles;
 pub(crate) use published::{HotRanges, hot_ranges_in};
-pub(crate) use remote::{deletion_list, in_parallel, merge_all};
+pub(crate) use remote::{RemoteDirectory, deletion_list, in_parallel, merge_all, stub_store};
 
 use crate::state::SessionScope;
 use crate::types::{Record, RecordLinks, SourceFilter};
@@ -99,8 +99,8 @@ pub struct SearchIndex {
     defer_merges: bool,
     bulk_rebuild: bool,
     shared_reader: Arc<OnceLock<IndexReader>>,
-    /// Reads go over the network, so queries fetch what they need in parallel first.
-    remote: bool,
+    /// Set if reads go over the network.
+    remote: Option<Arc<remote::Remote>>,
 }
 
 const GENERATIONS_DIR: &str = "generations";
@@ -880,7 +880,7 @@ impl SearchIndex {
             defer_merges: false,
             bulk_rebuild: false,
             shared_reader: Arc::new(OnceLock::new()),
-            remote: false,
+            remote: None,
         })
     }
 
@@ -911,7 +911,7 @@ impl SearchIndex {
             defer_merges: false,
             bulk_rebuild: false,
             shared_reader: Arc::new(OnceLock::new()),
-            remote: false,
+            remote: None,
         })
     }
 
@@ -983,6 +983,9 @@ impl SearchIndex {
             return Ok(reader.clone());
         }
         crate::profiling::span!("lexical.reader_open");
+        if let Some(remote) = &self.remote {
+            remote.fetch_hot()?;
+        }
         let reader: IndexReader = self
             .index
             .reader_builder()
@@ -993,17 +996,19 @@ impl SearchIndex {
         Ok(reader)
     }
 
-    /// Open an index whose files are read over the network.
-    pub fn open_read_only_directory(
-        directory: Box<dyn Directory>,
+    /// Open an index whose files are read over the network. `ranking` is the same directory with
+    /// [`stub_store`] for its stored records.
+    pub(crate) fn open_remote<D: RemoteDirectory + Clone>(
+        directory: D,
+        ranking: Box<dyn Directory>,
         snapshot_version: String,
     ) -> Result<Self> {
-        let index = Index::open(directory)?;
+        let index = Index::open(directory.clone())?;
         if !schema_is_current(&index.schema()) {
             bail!("this index was written by an incompatible Memex version; update Memex");
         }
         let fields = load_fields(index.schema())?;
-        check_term_dictionary_format(&index, &fields, Path::new(&snapshot_version))?;
+        let remote = remote::Remote::new(Arc::new(directory), &index, Index::open(ranking)?)?;
         Ok(SearchIndex {
             index,
             fields,
@@ -1014,7 +1019,7 @@ impl SearchIndex {
             defer_merges: false,
             bulk_rebuild: false,
             shared_reader: Arc::new(OnceLock::new()),
-            remote: true,
+            remote: Some(Arc::new(remote)),
         })
     }
 
@@ -1303,11 +1308,9 @@ impl SearchIndex {
 
     /// Segment names, in the order that [`DocAddress::segment_ord`] counts them.
     pub(crate) fn segment_names(&self) -> Result<Vec<String>> {
-        let searcher = self.reader()?.searcher();
-        let segments = searcher.segment_readers().iter();
-        Ok(segments
-            .map(|segment| segment.segment_id().uuid_string())
-            .collect())
+        let segments = self.index.searchable_segment_metas()?;
+        let name = |segment: &tantivy::SegmentMeta| segment.id().uuid_string();
+        Ok(segments.iter().map(name).collect())
     }
 
     pub(crate) fn records_by_event_id(&self, event_id: &str) -> Result<Vec<Record>> {
@@ -1451,8 +1454,31 @@ impl SearchIndex {
         if options.limit == 0 || options.session_scope.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Vec::new());
         }
-        let reader = self.reader()?;
-        let searcher = reader.searcher();
+        let has_words = !options.query.trim().is_empty();
+        let rank_passages = has_words
+            && (options.roles.is_empty() || options.roles.iter().any(|role| role == "tool_result"));
+        let searcher = match &self.remote {
+            Some(remote) => {
+                remote.prepare(
+                    &self.remote_terms(options, multi_query_origin)?,
+                    Some(self.fields.text),
+                )?;
+                let searcher = remote.searcher()?;
+                let mut columns = Vec::new();
+                if options.session_scope.is_some() {
+                    columns.extend(["source", "session_id", "source_path"]);
+                }
+                if options.since.is_some() || options.until.is_some() {
+                    columns.push("ts");
+                }
+                if multi_query_origin.is_some() {
+                    columns.push("doc_id");
+                }
+                remote.start_columns(searcher.segment_readers(), &columns)?;
+                searcher
+            }
+            None => self.reader()?.searcher(),
+        };
         let schema = self.index.schema();
         let mut fast_identity = self.fields.source.is_some_and(|source| {
             [source, self.fields.session_id, self.fields.source_path]
@@ -1494,59 +1520,54 @@ impl SearchIndex {
             } else {
                 searcher.search(&query, &collector)?
             };
+            let documents = self.fetch_documents(hits.iter().map(|(_, addr)| *addr))?;
             return hits
                 .into_iter()
                 .map(|((score, _), addr)| {
-                    let doc = searcher.doc::<TantivyDocument>(addr)?;
+                    let doc = read_document(&searcher, &documents, addr)?;
                     Ok((score, addr, record_from_doc(&self.fields, &doc)))
                 })
                 .collect();
         }
-        if self.remote {
-            // Term statistics decide the query's shape, so they are read before it is built.
-            let base = build_query(&self.fields, &query_options, &self.index)?;
-            remote::warm_query(&searcher, &[base.as_ref()])?;
-        }
         let queries =
             build_relevance_queries(&self.fields, &query_options, &self.index, &searcher)?;
-        if self.remote {
-            let mut parts = vec![queries.fallback.as_ref()];
-            parts.extend(queries.phrase.as_deref());
-            remote::warm_query(&searcher, &parts)?;
-        }
         let retrieve = |query: &dyn Query, limit| {
             let collector = TopDocs::with_limit(limit).tweak_score(RelevanceScorerFactory);
-            if let Some(scopes) = scope {
-                searcher.search(
-                    query,
-                    &ScopedCollector {
-                        inner: collector,
-                        scopes,
-                    },
-                )
-            } else {
-                searcher.search(query, &collector)
-            }
+            search_in(&searcher, query, scope, collector)
         };
-        let passage_pool = if (options.roles.is_empty()
-            || options.roles.iter().any(|role| role == "tool_result"))
-            && !options.query.trim().is_empty()
-        {
+        let passage_pool = if rank_passages {
             passage::CANDIDATES
         } else {
             0
         };
         let limit = options.limit.max(passage_pool);
-        let mut top_docs = if let Some(phrase) = queries.phrase {
-            retrieve(phrase.as_ref(), limit)?
-        } else {
-            Vec::new()
+        let ranked = match &self.remote {
+            Some(remote) => remote.rank(
+                &self.fields,
+                &searcher,
+                &queries,
+                scope,
+                limit,
+                rank_passages,
+            )?,
+            None => None,
+        };
+        let (mut top_docs, mut fallback_docs, documents) = match ranked {
+            Some(found) => (found.exact, found.fallback, found.documents),
+            None => {
+                let top_docs = match &queries.phrase {
+                    Some(phrase) => retrieve(phrase.as_ref(), limit)?,
+                    None => Vec::new(),
+                };
+                // Even when phrases fill the limit, read the strongest fallback to give
+                // phrase scores the same promotion regardless of the requested limit.
+                let wanted = (limit - top_docs.len()).max(1);
+                let fallback_docs = retrieve(queries.fallback.as_ref(), wanted)?;
+                (top_docs, fallback_docs, remote::Documents::new())
+            }
         };
         let exact = top_docs.len();
         let remaining = limit - exact;
-        // Even when phrases fill the limit, read the strongest fallback to give
-        // phrase scores the same promotion regardless of the requested limit.
-        let mut fallback_docs = retrieve(queries.fallback.as_ref(), remaining.max(1))?;
         let candidates = passage_pool.saturating_sub(exact).min(fallback_docs.len());
         if candidates > 0 {
             passage::rerank(
@@ -1564,15 +1585,66 @@ impl SearchIndex {
         }
         top_docs.extend(fallback_docs.into_iter().take(remaining));
         top_docs.truncate(options.limit);
-        if self.remote {
-            remote::warm_documents(&searcher, top_docs.iter().map(|(_, addr)| *addr))?;
-        }
+        let documents = if documents.is_empty() {
+            self.fetch_documents(top_docs.iter().map(|(_, addr)| *addr))?
+        } else {
+            documents
+        };
         let mut results = Vec::with_capacity(top_docs.len());
         for (score, addr) in top_docs {
-            let doc = searcher.doc::<TantivyDocument>(addr)?;
+            let doc = read_document(&searcher, &documents, addr)?;
             results.push((score.0, addr, record_from_doc(&self.fields, &doc)));
         }
         Ok(results)
+    }
+
+    /// What to fetch for a search of a remote index: the terms, and whether their positions.
+    fn remote_terms(
+        &self,
+        options: &QueryOptions,
+        multi_query_origin: Option<crate::analytics::SessionKindFilter>,
+    ) -> Result<std::collections::BTreeMap<Term, bool>> {
+        // Scopes are compared with columns.
+        let options = QueryOptions {
+            session_scope: None,
+            ..options.clone()
+        };
+        let query = build_query(&self.fields, &options, &self.index)?;
+        let mut terms = remote::terms_of(query.as_ref());
+        if multi_query_origin.is_some() {
+            let kind = Term::from_field_text(self.fields.conversation_kind, "guardian_review");
+            terms.insert(kind, false);
+        } else if options.roles.is_empty() && !options.query.trim().is_empty() {
+            let role = |role| Term::from_field_text(self.fields.role, role);
+            let roles = ["user", "assistant", "tool_result"].map(role);
+            terms.extend(roles.map(|role| (role, false)));
+        }
+        // How close words are decides here, see `proximity`, and in long queries as a phrase.
+        let words = options.query.split_whitespace().count();
+        let close = multi_query_origin.is_some() || words >= MIN_PHRASE_PRIORITY_TERMS;
+        for (term, positions) in &mut terms {
+            *positions |= close && term.field() == self.fields.text;
+        }
+        Ok(terms)
+    }
+
+    /// The records at `addresses`, if this index is remote.
+    fn fetch_documents(
+        &self,
+        addresses: impl Iterator<Item = DocAddress>,
+    ) -> Result<remote::Documents> {
+        match &self.remote {
+            Some(remote) => remote.documents(addresses, Vec::new()),
+            None => Ok(remote::Documents::new()),
+        }
+    }
+
+    /// If this index is remote, fetch what finding the matches of `query` reads.
+    fn warm(&self, query: &dyn Query) -> Result<()> {
+        match &self.remote {
+            Some(remote) => remote.prepare(&remote::terms_of(query), None),
+            None => Ok(()),
+        }
     }
 
     /// Search matching records in timestamp order without changing the relevance-ordered search
@@ -1682,6 +1754,7 @@ impl SearchIndex {
     ) -> Result<Option<HashMap<&'a str, HashSet<SessionScopeIdentity>>>> {
         let searcher = self.reader()?.searcher();
         let query = build_query(&self.fields, options, &self.index)?;
+        self.warm(query.as_ref())?;
         let collector = SessionScopeCollector {
             fields: self.fields.clone(),
             fast_session_identity: self.fields.source.is_some_and(|source| {
@@ -1771,9 +1844,7 @@ impl SearchIndex {
         }
         let scope = filters.session_scope.take_if(|_| columns);
         let query = build_query(&self.fields, &filters, &self.index)?;
-        if self.remote {
-            remote::warm_query(&searcher, &[query.as_ref()])?;
-        }
+        self.warm(query.as_ref())?;
         let inner = tantivy::collector::DocSetCollector;
         Ok(match scope.as_deref() {
             Some(scopes) => searcher.search(query.as_ref(), &ScopedCollector { inner, scopes })?,
@@ -2724,7 +2795,7 @@ fn create_index_in_dir(dir: &Path) -> Result<SearchIndex> {
         defer_merges: false,
         bulk_rebuild: false,
         shared_reader: Arc::new(OnceLock::new()),
-        remote: false,
+        remote: None,
     })
 }
 
@@ -2775,7 +2846,7 @@ fn open_sealed_generation(dir: &Path) -> Result<SearchIndex> {
         defer_merges: false,
         bulk_rebuild: false,
         shared_reader: Arc::new(OnceLock::new()),
-        remote: false,
+        remote: None,
     })
 }
 
@@ -3318,6 +3389,11 @@ fn quoted_words(words: &[&str]) -> String {
         .join(" ")
 }
 
+/// Two or three words are commonly topic keywords, where an answer using
+/// different phrasing can be better than a verbatim echo of the question.
+/// Reserve strict phrase priority for longer remembered passages.
+const MIN_PHRASE_PRIORITY_TERMS: usize = 4;
+
 fn build_relevance_queries(
     fields: &IndexFields,
     options: &QueryOptions,
@@ -3346,8 +3422,10 @@ fn build_relevance_queries(
             })
             .collect(),
     );
-    let role_filter: Box<dyn Query> =
-        Box::new(ConstScoreQuery::new(Box::new(conversation_roles), 0.0));
+    let role_filter: Box<dyn Query> = Box::new(ConstScoreQuery::new(
+        Box::new(UnscoredQuery(Arc::new(conversation_roles))),
+        0.0,
+    ));
     // Weight conversational text above tool echoes without imposing a hard tier.
     // Strong tool evidence remains eligible to outrank weak conversation matches. Role terms
     // contribute no score, so rare roles cannot dominate the text's relevance.
@@ -3419,10 +3497,6 @@ fn build_relevance_queries(
         (Occur::Must, role_filter.box_clone()),
     ]));
     clauses.push((Occur::Should, Box::new(BoostQuery::new(all_terms, 2.0))));
-    // Two or three words are commonly topic keywords, where an answer using
-    // different phrasing can be better than a verbatim echo of the question.
-    // Reserve strict phrase priority for longer remembered passages.
-    const MIN_PHRASE_PRIORITY_TERMS: usize = 4;
     if children.len() < MIN_PHRASE_PRIORITY_TERMS {
         return Ok(RelevanceQueries {
             fallback: Box::new(BooleanQuery::new(clauses)),
@@ -3456,6 +3530,36 @@ fn build_relevance_queries(
         fallback: Box::new(fallback),
         phrase: Some(Box::new(exact)),
     })
+}
+
+/// Search among the records of some sessions, or all of them.
+fn search_in<C: Collector>(
+    searcher: &Searcher,
+    query: &dyn Query,
+    scope: Option<&[SessionScopeKey]>,
+    collector: C,
+) -> tantivy::Result<C::Fruit> {
+    match scope {
+        Some(scopes) => searcher.search(
+            query,
+            &ScopedCollector {
+                inner: collector,
+                scopes,
+            },
+        ),
+        None => searcher.search(query, &collector),
+    }
+}
+
+fn read_document(
+    searcher: &Searcher,
+    fetched: &remote::Documents,
+    address: DocAddress,
+) -> Result<TantivyDocument> {
+    match fetched.get(&address) {
+        Some(document) => Ok(document.clone()),
+        None => Ok(searcher.doc(address)?),
+    }
 }
 
 /// Tantivy's constant-score wrapper still builds BM25 weights for its children.

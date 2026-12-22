@@ -228,9 +228,16 @@ as one of them asked for it.
 more for large requests. A newer price list on the reading machine does not change it.
 
 The depot never opens an index. It checks tokens, stores objects, and serves byte ranges.
-Searches run on the machine that asks. It reads the ranges it needs in parallel, then uses the
-same ranking as a local search. Columns that every query reads are cached on its disk; they never
-go stale, because blobs never change.
+Searches run on the machine that asks, with the same ranking as a local search. A search reads
+only the parts of the index that its words need, in few rounds of parallel requests: where things
+are, the words' dictionary entries, where the words occur, and the records it found. This is also
+true of the first search on a new machine, which does not download whole columns first.
+
+What a search read is kept in `sync/cache/pages`, so repeating it only asks the depot what is
+published. It never goes stale, because blobs never change. Up to 512 MB are kept. After that, new
+pages take the place of those not used for the longest time, and pages of blobs that no machine
+publishes any more are dropped. Reading sessions and records, and searching by meaning, first
+download the columns that they read and keep them in `sync/cache` too.
 
 **Searching by meaning** compares the query with every published embedding, so it needs all of
 them: about 390 MB for a million embeddings of 384 dimensions. The first such search downloads

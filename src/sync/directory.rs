@@ -1,16 +1,21 @@
 //! A read-only Tantivy directory over blobs in a depot.
 //!
-//! Ranges every search reads ("hot") are kept on disk and memory-mapped. They never go stale,
-//! because blobs are immutable. Everything else is fetched per query in pages.
+//! A search fetches what it reads in [`Pages`]. Other questions first download the ranges that
+//! opening an index and scoring any query read ("hot"), which are then memory-mapped. Neither
+//! goes stale, because blobs are immutable.
 
-use super::client::{DepotClient, PARALLEL_REQUESTS};
+use super::client::{DepotClient, GAP_BYTES, PARALLEL_REQUESTS};
+use super::pages::{Pages, StoredBlob};
+use crate::index::RemoteDirectory;
 use anyhow::Result;
 use memex_depot::{FileSpan, Head, PART_BYTES};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::task::Poll;
 use std::time::Duration;
 use tantivy::HasLen;
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
@@ -19,35 +24,38 @@ use tantivy::directory::{
     WatchHandle, WritePtr,
 };
 
-const PAGE_BYTES: u64 = 64 * 1024;
 /// Blobs up to this size are cached whole: one request instead of several.
 const WHOLE_BLOB_BYTES: u64 = 1024 * 1024;
 /// Longer than any request can take.
 const IN_USE: Duration = Duration::from_secs(15 * 60);
 
-type Page = (Arc<str>, u64);
 type CachedSpan = (Range<u64>, Arc<dyn FileHandle>);
 
 #[derive(Clone)]
-pub(super) struct DepotDirectory(Arc<Shared>);
+pub(super) struct DepotDirectory {
+    shared: Arc<Shared>,
+    /// Stands for the stored records of every segment, for a reader that only ranks.
+    stub_store: Option<OwnedBytes>,
+}
 
 struct Shared {
     client: DepotClient,
+    cache: PathBuf,
     meta: Vec<u8>,
     files: HashMap<String, Location>,
     synthetic: HashMap<String, OwnedBytes>,
-    /// Cached ranges of each blob, by blob key.
-    hot: HashMap<Arc<str>, Vec<CachedSpan>>,
-    pages: Mutex<HashMap<Page, Arc<[u8]>>>,
+    /// Ranges on disk of each blob, by blob key.
+    hot: RwLock<HashMap<Arc<str>, Vec<CachedSpan>>>,
+    pages: Arc<Pages>,
 }
 
 #[derive(Clone)]
 struct Location {
-    machine: Arc<str>,
-    blob: Arc<str>,
+    blob: Arc<StoredBlob>,
     offset: u64,
     bytes: u64,
-    blob_bytes: u64,
+    /// Published hot ranges, in the blob.
+    hot: Vec<Range<u64>>,
 }
 
 /// The files of one index, wherever they are stored.
@@ -76,53 +84,111 @@ impl Contents {
 }
 
 impl DepotDirectory {
-    pub fn open(client: DepotClient, cache: &Path, contents: Contents) -> Result<Self> {
+    pub fn open(
+        client: &DepotClient,
+        cache: &Path,
+        pages: Arc<Pages>,
+        contents: Contents,
+    ) -> Result<Self> {
         let meta = contents.meta_json()?;
         let mut files = HashMap::new();
-        let mut wanted: BTreeSet<Wanted> = BTreeSet::new();
         for (name, placed) in contents.files {
             let Placed {
                 machine,
                 span,
                 blob_bytes,
             } = placed;
-            let blob: Arc<str> = span.blob.as_str().into();
-            if blob_bytes <= WHOLE_BLOB_BYTES {
-                wanted.insert((machine.clone(), blob.clone(), 0, blob_bytes));
-            } else {
-                for (start, end) in &span.hot {
-                    let end = *end.min(&span.bytes);
-                    if *start < end {
-                        let at = span.offset;
-                        wanted.insert((machine.clone(), blob.clone(), at + start, at + end));
-                    }
-                }
-            }
+            let hot = span
+                .hot
+                .iter()
+                .map(|(start, end)| span.offset + start..span.offset + (*end).min(span.bytes))
+                .filter(|range| !range.is_empty());
             let location = Location {
-                machine,
-                blob,
+                blob: Arc::new(StoredBlob {
+                    machine,
+                    name: span.blob.as_str().into(),
+                    bytes: blob_bytes,
+                }),
                 offset: span.offset,
                 bytes: span.bytes,
-                blob_bytes,
+                hot: hot.collect(),
             };
             files.insert(name, location);
         }
+        let directory = Self {
+            shared: Arc::new(Shared {
+                client: client.clone(),
+                cache: cache.to_path_buf(),
+                meta,
+                files,
+                synthetic: contents
+                    .synthetic
+                    .into_iter()
+                    .map(|(name, bytes)| (name, OwnedBytes::new(bytes)))
+                    .collect(),
+                hot: RwLock::default(),
+                pages,
+            }),
+            stub_store: None,
+        };
+        let on_disk = directory
+            .hot_ranges()
+            .into_iter()
+            .filter(|(_, blob, start, end)| is_cached(cache, blob, *start, *end))
+            .collect();
+        directory.map_hot(on_disk)?;
+        Ok(directory)
+    }
+
+    pub fn with_stub_store(&self, store: Vec<u8>) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            stub_store: Some(OwnedBytes::new(store)),
+        }
+    }
+
+    fn hot_ranges(&self) -> BTreeSet<Wanted> {
+        let mut wanted = BTreeSet::new();
+        for location in self.shared.files.values() {
+            let blob = &location.blob;
+            let mut want = |start, end| {
+                wanted.insert((blob.machine.clone(), blob.name.clone(), start, end));
+            };
+            if blob.bytes <= WHOLE_BLOB_BYTES {
+                want(0, blob.bytes);
+            } else {
+                location.hot.iter().for_each(|hot| want(hot.start, hot.end));
+            }
+        }
+        wanted
+    }
+
+    /// Download those of the ranges that are not on disk yet.
+    fn map_hot(&self, wanted: BTreeSet<Wanted>) -> Result<()> {
         let mut hot: HashMap<Arc<str>, Vec<_>> = HashMap::new();
-        for (blob, range, handle) in fill_cache(&client, cache, wanted)? {
+        for (blob, range, handle) in fill_cache(&self.shared.client, &self.shared.cache, wanted)? {
             hot.entry(blob).or_default().push((range, handle));
         }
-        Ok(Self(Arc::new(Shared {
-            client,
-            meta,
-            files,
-            synthetic: contents
-                .synthetic
-                .into_iter()
-                .map(|(name, bytes)| (name, OwnedBytes::new(bytes)))
-                .collect(),
-            hot,
-            pages: Mutex::default(),
-        })))
+        *self.shared.hot.write().unwrap_or_else(|e| e.into_inner()) = hot;
+        Ok(())
+    }
+}
+
+impl RemoteDirectory for DepotDirectory {
+    fn start_awaited(&self) {
+        self.shared.pages.start_awaited();
+    }
+
+    fn arrivals(&self) -> u64 {
+        self.shared.pages.arrivals()
+    }
+
+    fn wait(&self, seen: u64) -> Result<()> {
+        self.shared.pages.wait(seen)
+    }
+
+    fn fetch_hot(&self) -> Result<()> {
+        self.map_hot(self.hot_ranges())
     }
 }
 
@@ -161,42 +227,69 @@ pub(super) fn cache_name(blob: &str, start: u64, end: u64) -> String {
     format!("{blob}-{start}-{end}")
 }
 
+fn is_cached(cache: &Path, blob: &str, start: u64, end: u64) -> bool {
+    std::fs::metadata(cache.join(cache_name(blob, start, end)))
+        .is_ok_and(|file| file.len() == end - start)
+}
+
+struct Request<'a> {
+    machine: &'a Arc<str>,
+    blob: &'a Arc<str>,
+    range: Range<u64>,
+    /// Which file each piece of the range goes to, where in the blob that file starts, and the
+    /// piece.
+    pieces: Vec<(usize, u64, Range<u64>)>,
+}
+
 fn fill_cache(
     client: &DepotClient,
     cache: &Path,
     wanted: BTreeSet<Wanted>,
 ) -> Result<Vec<CachedRange>> {
     std::fs::create_dir_all(cache)?;
-    let cached = |blob: &str, start: u64, end: u64| {
-        std::fs::metadata(cache.join(cache_name(blob, start, end)))
-            .is_ok_and(|file| file.len() == end - start)
-    };
-    // Large ranges are split so that they download in parallel too.
+    // Large ranges are split so that they download in parallel too, and near ones share a request.
     let mut missing = Vec::new();
-    let mut chunks = Vec::new();
+    let mut requests: Vec<Request> = Vec::new();
     for (machine, blob, start, end) in &wanted {
-        if cached(blob, *start, *end) {
+        if is_cached(cache, blob, *start, *end) {
             continue;
         }
         let file = tempfile::NamedTempFile::new_in(cache)?;
         file.as_file().set_len(end - start)?;
         let mut at = *start;
         while at < *end {
-            let next = (*end).min((at / PART_BYTES + 1) * PART_BYTES);
-            chunks.push((missing.len(), machine, blob, *start, at..next));
+            let part = at / PART_BYTES;
+            let next = (*end).min((part + 1) * PART_BYTES);
+            let piece = (missing.len(), *start, at..next);
+            match requests.last_mut() {
+                Some(last)
+                    if (last.machine, last.blob) == (machine, blob)
+                        && last.range.start / PART_BYTES == part
+                        && at <= last.range.end + GAP_BYTES =>
+                {
+                    last.range.end = last.range.end.max(next);
+                    last.pieces.push(piece);
+                }
+                _ => requests.push(Request {
+                    machine,
+                    blob,
+                    range: at..next,
+                    pieces: vec![piece],
+                }),
+            }
             at = next;
         }
         missing.push((file, cache_name(blob, *start, *end)));
     }
-    crate::index::in_parallel(
-        PARALLEL_REQUESTS,
-        &chunks,
-        |(file, machine, blob, start, range)| {
-            let bytes = client.read(machine, blob, range.clone())?;
-            write_at(missing[*file].0.as_file(), &bytes, range.start - start)?;
-            Ok(())
-        },
-    )?;
+    crate::index::in_parallel(PARALLEL_REQUESTS, &requests, |request| {
+        let bytes = client.read(request.machine, request.blob, request.range.clone())?;
+        for (file, start, piece) in &request.pieces {
+            let at = |position: u64| (position - request.range.start) as usize;
+            let piece_bytes = &bytes[at(piece.start)..at(piece.end)];
+            write_at(missing[*file].0.as_file(), piece_bytes, piece.start - start)?;
+        }
+        Ok(())
+    })?;
     for (file, name) in missing {
         file.persist(cache.join(name))?;
     }
@@ -211,12 +304,34 @@ fn fill_cache(
 }
 
 #[cfg(unix)]
-fn write_at(file: &std::fs::File, bytes: &[u8], offset: u64) -> io::Result<()> {
+pub(super) fn read_at(file: &std::fs::File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, bytes, offset)
+}
+
+#[cfg(windows)]
+pub(super) fn read_at(
+    file: &std::fs::File,
+    mut bytes: &mut [u8],
+    mut offset: u64,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let read = std::os::windows::fs::FileExt::seek_read(file, bytes, offset)?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        bytes = &mut bytes[read..];
+        offset += read as u64;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn write_at(file: &std::fs::File, bytes: &[u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)
 }
 
 #[cfg(windows)]
-fn write_at(file: &std::fs::File, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
+pub(super) fn write_at(file: &std::fs::File, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
     while !bytes.is_empty() {
         let written = std::os::windows::fs::FileExt::seek_write(file, bytes, offset)?;
         bytes = &bytes[written..];
@@ -262,7 +377,7 @@ pub(super) fn prune(cache: &Path, live: impl Fn(&str) -> bool) -> HashMap<String
 }
 
 struct DepotFile {
-    directory: DepotDirectory,
+    shared: Arc<Shared>,
     location: Location,
 }
 
@@ -271,7 +386,7 @@ impl std::fmt::Debug for DepotFile {
         write!(
             f,
             "DepotFile({}+{})",
-            self.location.blob, self.location.offset
+            self.location.blob.name, self.location.offset
         )
     }
 }
@@ -282,68 +397,84 @@ impl HasLen for DepotFile {
     }
 }
 
-impl FileHandle for DepotFile {
-    fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
-        if range.is_empty() {
-            return Ok(OwnedBytes::empty());
-        }
+impl DepotFile {
+    /// Where `range` is in the blob.
+    fn in_blob(&self, range: &Range<usize>) -> io::Result<Range<u64>> {
         if range.end as u64 > self.location.bytes {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        let start = self.location.offset + range.start as u64;
-        let end = self.location.offset + range.end as u64;
-        let shared = &self.directory.0;
-        for (cached, handle) in shared.hot.get(&self.location.blob).into_iter().flatten() {
-            if cached.start <= start && end <= cached.end {
-                let at = |position: u64| (position - cached.start) as usize;
-                return handle.read_bytes(at(start)..at(end));
-            }
+        let offset = self.location.offset;
+        Ok(offset + range.start as u64..offset + range.end as u64)
+    }
+
+    /// What to fetch when `wanted` is missing. Opening a field reads a hot range in steps.
+    fn around(&self, wanted: &Range<u64>) -> Range<u64> {
+        if self.location.blob.bytes <= WHOLE_BLOB_BYTES {
+            return 0..self.location.blob.bytes;
         }
-        shared.read_pages(&self.location, start, end)
+        let hot = self.location.hot.iter();
+        // These are hot as a whole, but a query needs few of their fields.
+        let whole = |hot: &&Range<u64>| hot.end - hot.start == self.location.bytes;
+        hot.filter(|hot| !whole(hot))
+            .find(|hot| hot.start <= wanted.start && wanted.end <= hot.end)
+            .unwrap_or(wanted)
+            .clone()
     }
 }
 
 impl Shared {
-    fn read_pages(&self, location: &Location, start: u64, end: u64) -> io::Result<OwnedBytes> {
-        let numbers = start / PAGE_BYTES..(end - 1) / PAGE_BYTES + 1;
-        let mut pages: HashMap<u64, Arc<[u8]>> = {
-            let cache = self.pages.lock().unwrap_or_else(|error| error.into_inner());
-            numbers
-                .clone()
-                .filter_map(|page| Some((page, cache.get(&(location.blob.clone(), page))?.clone())))
-                .collect()
-        };
-        let missing: Vec<u64> = numbers.clone().filter(|n| !pages.contains_key(n)).collect();
-        if let (Some(first), Some(last)) = (missing.first(), missing.last()) {
-            // One request for the whole gap beats several smaller ones.
-            let from = first * PAGE_BYTES;
-            let to = ((last + 1) * PAGE_BYTES).min(location.blob_bytes);
-            let bytes = self
-                .client
-                .read(&location.machine, &location.blob, from..to)
-                .map_err(|error| io::Error::other(format!("{error:#}")))?;
-            let mut cache = self.pages.lock().unwrap_or_else(|error| error.into_inner());
-            for (page, chunk) in (*first..).zip(bytes.chunks(PAGE_BYTES as usize)) {
-                let chunk: Arc<[u8]> = chunk.into();
-                cache.insert((location.blob.clone(), page), chunk.clone());
-                pages.insert(page, chunk);
+    fn read_hot(&self, location: &Location, wanted: &Range<u64>) -> Option<io::Result<OwnedBytes>> {
+        if wanted.is_empty() {
+            return Some(Ok(OwnedBytes::empty()));
+        }
+        let hot = self.hot.read().unwrap_or_else(|e| e.into_inner());
+        let (cached, handle) = hot
+            .get(&location.blob.name)?
+            .iter()
+            .find(|(cached, _)| cached.start <= wanted.start && wanted.end <= cached.end)?;
+        let at = |position: u64| (position - cached.start) as usize;
+        Some(handle.read_bytes(at(wanted.start)..at(wanted.end)))
+    }
+}
+
+impl FileHandle for DepotFile {
+    fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+        let wanted = self.in_blob(&range)?;
+        if let Some(bytes) = self.shared.read_hot(&self.location, &wanted) {
+            return bytes;
+        }
+        let around = self.around(&wanted);
+        let pages = &self.shared.pages;
+        pages.read(&self.location.blob, wanted, &around)
+    }
+
+    // Written out as `async_trait` declares it.
+    fn read_bytes_async<'file, 'read>(
+        &'file self,
+        range: Range<usize>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<OwnedBytes>> + Send + 'read>>
+    where
+        'file: 'read,
+        Self: 'read,
+    {
+        Box::pin(std::future::poll_fn(move |_| {
+            let wanted = self.in_blob(&range)?;
+            if let Some(bytes) = self.shared.read_hot(&self.location, &wanted) {
+                return Poll::Ready(bytes);
             }
-        }
-        let mut out = Vec::with_capacity((end - start) as usize);
-        for number in numbers {
-            let page = &pages[&number];
-            let base = number * PAGE_BYTES;
-            let from = start.saturating_sub(base) as usize;
-            let to = ((end - base) as usize).min(page.len());
-            out.extend_from_slice(&page[from..to]);
-        }
-        Ok(OwnedBytes::new(out))
+            let around = self.around(&wanted);
+            let pages = &self.shared.pages;
+            match pages.read_or_await(&self.location.blob, wanted, &around) {
+                Some(bytes) => Poll::Ready(Ok(bytes)),
+                None => Poll::Pending,
+            }
+        }))
     }
 }
 
 impl std::fmt::Debug for DepotDirectory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "DepotDirectory({} files)", self.0.files.len())
+        write!(f, "DepotDirectory({} files)", self.shared.files.len())
     }
 }
 
@@ -356,15 +487,23 @@ fn read_only() -> io::Error {
 
 impl Directory for DepotDirectory {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
-        if let Some(bytes) = path.to_str().and_then(|name| self.0.synthetic.get(name)) {
+        if let Some(bytes) = path
+            .to_str()
+            .and_then(|name| self.shared.synthetic.get(name))
+        {
             return Ok(Arc::new(bytes.clone()));
+        }
+        if let Some(stub) = &self.stub_store
+            && path.extension().is_some_and(|kind| kind == "store")
+        {
+            return Ok(Arc::new(stub.clone()));
         }
         let location = path
             .to_str()
-            .and_then(|name| self.0.files.get(name))
+            .and_then(|name| self.shared.files.get(name))
             .ok_or_else(|| OpenReadError::FileDoesNotExist(path.into()))?;
         Ok(Arc::new(DepotFile {
-            directory: self.clone(),
+            shared: self.shared.clone(),
             location: location.clone(),
         }))
     }
@@ -372,13 +511,13 @@ impl Directory for DepotDirectory {
     fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
         Ok(path == Path::new("meta.json")
             || path.to_str().is_some_and(|name| {
-                self.0.files.contains_key(name) || self.0.synthetic.contains_key(name)
+                self.shared.files.contains_key(name) || self.shared.synthetic.contains_key(name)
             }))
     }
 
     fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
         if path == Path::new("meta.json") {
-            Ok(self.0.meta.clone())
+            Ok(self.shared.meta.clone())
         } else {
             Err(OpenReadError::FileDoesNotExist(path.into()))
         }

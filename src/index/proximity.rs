@@ -95,7 +95,10 @@ impl Wording {
             let review = Term::from_field_text(fields.conversation_kind, "guardian_review");
             clauses.push((
                 Occur::MustNot,
-                Box::new(TermQuery::new(review, IndexRecordOption::Basic)),
+                Box::new(UnscoredQuery(Arc::new(TermQuery::new(
+                    review,
+                    IndexRecordOption::Basic,
+                )))),
             ));
         }
         let query = filtered_text_query(fields, options, Box::new(BooleanQuery::new(clauses)));

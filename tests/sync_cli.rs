@@ -91,6 +91,8 @@ impl Drop for Depot {
 /// returns is the answer. Stops when dropped.
 struct Proxy {
     url: String,
+    /// Bytes of blobs, and of everything else, that it returned.
+    sent: Arc<Mutex<(usize, usize)>>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -102,6 +104,8 @@ impl Proxy {
         use axum::body::Bytes;
         use axum::http::{HeaderMap, Method, StatusCode, Uri};
         let (target, before) = (depot.url.clone(), Arc::new(before));
+        let sent = Arc::new(Mutex::new((0, 0)));
+        let counted = sent.clone();
         let forward = move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| async move {
             let forwarded = tokio::task::spawn_blocking(move || {
                 if let Some(status) = before(method.as_str(), uri.path()) {
@@ -122,7 +126,14 @@ impl Proxy {
                     .into();
                 let mut answer = agent.run(request.body(&body[..]).unwrap()).unwrap();
                 let status = StatusCode::from_u16(answer.status().as_u16()).unwrap();
-                (status, answer.body_mut().read_to_vec().unwrap())
+                let answer = answer.body_mut().read_to_vec().unwrap();
+                let mut counted = counted.lock().unwrap();
+                if uri.path().contains("/blobs/") {
+                    counted.0 += answer.len();
+                } else {
+                    counted.1 += answer.len();
+                }
+                (status, answer)
             });
             forwarded.await.unwrap()
         };
@@ -137,6 +148,7 @@ impl Proxy {
         runtime.spawn(async move { axum::serve(listener, router).await });
         Self {
             url,
+            sent,
             _runtime: runtime,
         }
     }
@@ -1706,49 +1718,6 @@ fn a_search_by_meaning_filters_each_machine_before_it_ranks() {
     }
 }
 
-/// Passes requests on to a depot, and counts the bytes of blobs and of everything else it returns.
-fn counting_proxy(depot: &Depot) -> (Depot, Arc<Mutex<(usize, usize)>>) {
-    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", server.server_addr());
-    let sent = Arc::new(Mutex::new((0, 0)));
-    let (target, counted) = (depot.url.clone(), sent.clone());
-    std::thread::spawn(move || {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .build()
-            .into();
-        for request in server.incoming_requests() {
-            let mut forwarded = agent.get(format!("{target}{}", request.url()));
-            for header in request.headers() {
-                let name = header.field.as_str().as_str();
-                if ["authorization", "range"].contains(&name.to_lowercase().as_str()) {
-                    forwarded = forwarded.header(name, header.value.as_str());
-                }
-            }
-            let mut response = forwarded.call().unwrap();
-            let status = response.status().as_u16();
-            let body = response.body_mut().read_to_vec().unwrap();
-            {
-                let mut sent = counted.lock().unwrap();
-                if request.url().contains("/blobs/") {
-                    sent.0 += body.len();
-                } else {
-                    sent.1 += body.len();
-                }
-            }
-            let answer = tiny_http::Response::from_data(body).with_status_code(status);
-            let _ = request.respond(answer);
-        }
-    });
-    let proxy = Depot {
-        url,
-        secret: depot.secret.clone(),
-        server: None,
-        _turn: None,
-    };
-    (proxy, sent)
-}
-
 #[test]
 fn a_search_by_meaning_finds_what_its_filters_leave_and_downloads_it_once() {
     let depot = Depot::start();
@@ -1756,8 +1725,9 @@ fn a_search_by_meaning_finds_what_its_filters_leave_and_downloads_it_once() {
         "embeddings = \"remote\"\nmodel = \"topics\"\nembedding_base_url = {:?}\n{REDACTED}",
         embedding_server()
     );
-    let (proxy, sent) = counting_proxy(&depot);
-    let reader = Machine::new(&proxy, "reader", "read", &model);
+    let proxy = Proxy::new(&depot, |_, _| None);
+    let reader = Machine::new(&depot, "reader", "read", &model);
+    reader.configure(|config| config.replace(&depot.url, &proxy.url));
     let author = Machine::new(&depot, "author", "push", &model);
     // More records than any fixed number of candidates are nearer than the one asked for.
     for number in 0..2100 {
@@ -1783,9 +1753,9 @@ fn a_search_by_meaning_finds_what_its_filters_leave_and_downloads_it_once() {
     let assistant = [&search[..], &["--role", "assistant"]].concat();
     let expected = [(author.id(), "choosing a palette".to_string())];
     let measure = |args: &[&str]| {
-        *sent.lock().unwrap() = (0, 0);
+        *proxy.sent.lock().unwrap() = (0, 0);
         let hits = reader.hits(args);
-        (hits, *sent.lock().unwrap())
+        (hits, *proxy.sent.lock().unwrap())
     };
     let (_, first) = measure(&search);
     let (_, repeated) = measure(&search);
@@ -1793,6 +1763,62 @@ fn a_search_by_meaning_finds_what_its_filters_leave_and_downloads_it_once() {
     let (found, _) = measure(&assistant);
     assert_eq!((found, repeated.0), (expected.to_vec(), 0));
     assert!(first.0 > 2100 * 3, "{first:?}");
+}
+
+#[test]
+fn searches_download_little_and_find_what_the_author_finds() {
+    let depot = Depot::start();
+    let proxy = Proxy::new(&depot, |_, _| None);
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    reader.configure(|config| config.replace(&depot.url, &proxy.url));
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    // Enough different text that the index is not small enough to be fetched whole.
+    let mut random: u64 = 1;
+    let mut noise = |words: usize| -> String {
+        (0..words)
+            .map(|_| {
+                random = random
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                format!(" {:x}", random >> 24)
+            })
+            .collect()
+    };
+    for number in 0..1500 {
+        // All of these are as good a match, and many are from the same second.
+        let mut text = format!("note {number} on the quokka");
+        text += &noise(150);
+        if number % 100 == 0 {
+            text += " numbat";
+        }
+        author.say(&format!("notes-{}", number / 50), number % 50, &text);
+    }
+    author.output(&["index"]);
+    author.push();
+    let search = |machine: &str, query: &str, limit: &str| {
+        *proxy.sent.lock().unwrap() = (0, 0);
+        let asked = if machine == "sync" { &reader } else { &author };
+        let args = [query, "--machine", machine, "--limit", limit];
+        let hits: Vec<String> = asked.hits(&args).into_iter().map(|hit| hit.1).collect();
+        (hits, proxy.sent.lock().unwrap().0)
+    };
+    for (query, limit, found) in [
+        ("numbat", "20", 15),
+        ("quokka note", "20", 20),
+        ("a note on the quokka", "20", 20),
+        ("quokka numbat", "300", 300),
+        ("note 700", "20", 20),
+    ] {
+        let (expected, _) = search("local", query, limit);
+        assert_eq!(expected.len(), found, "{query}");
+        let (hits, downloaded) = search("sync", query, limit);
+        assert_eq!(hits, expected, "{query}");
+        assert!(
+            downloaded > 0 && downloaded < 1_500_000,
+            "{query}: {downloaded}"
+        );
+        assert_eq!(search("sync", query, limit), (expected, 0), "{query}");
+    }
 }
 
 #[test]

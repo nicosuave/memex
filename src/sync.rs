@@ -10,6 +10,8 @@ mod exclude;
 mod filtered;
 mod fold;
 mod mirror;
+mod page_file;
+mod pages;
 mod preview;
 mod push;
 pub mod schedule;
@@ -167,6 +169,7 @@ const SNAPSHOT_ATTEMPTS: usize = 3;
 pub struct Depot {
     client: DepotClient,
     cache: PathBuf,
+    pages: Arc<pages::Pages>,
     paths: Paths,
     snapshot: Snapshot,
     this_machine: String,
@@ -205,7 +208,11 @@ pub fn with_depot<T>(
     let client = DepotClient::new(&target);
     let mut attempt = 1;
     loop {
-        let result = Depot::open(paths, &target, &client, only).and_then(|depot| read(&depot));
+        let result = Depot::open(paths, &target, &client, only).and_then(|depot| {
+            let result = read(&depot);
+            depot.pages.keep();
+            result
+        });
         if result.is_err() && client.take_missing() && attempt < SNAPSHOT_ATTEMPTS {
             attempt += 1;
             continue;
@@ -224,9 +231,11 @@ impl Depot {
         let snapshot = client.snapshot()?;
         let cache = paths.root.join("sync").join("cache");
         directory::prune_cache(&cache, &snapshot.heads);
+        let pages = pages::Pages::open(client.clone(), &cache, &snapshot.heads);
         let depot = Self {
             client: client.clone(),
             cache,
+            pages: Arc::new(pages),
             paths: paths.clone(),
             snapshot,
             this_machine: target.machine.clone(),
@@ -301,9 +310,11 @@ impl Depot {
             mut owners,
         } in layouts.into_values()
         {
+            let pages = self.pages.clone();
             let directory =
-                directory::DepotDirectory::open(self.client.clone(), &self.cache, contents)?;
-            let index = SearchIndex::open_read_only_directory(Box::new(directory), "depot".into())
+                directory::DepotDirectory::open(&self.client, &self.cache, pages, contents)?;
+            let ranking = directory.with_stub_store(crate::index::stub_store()?);
+            let index = SearchIndex::open_remote(directory, Box::new(ranking), "depot".into())
                 .context("open published history")?;
             let owners = index
                 .segment_names()?
@@ -529,8 +540,13 @@ mod tests {
         runtime.spawn(async move { axum::serve(listener, router).await });
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::new(Some(root.path().to_path_buf())).unwrap();
-        let opened = with_depot(&paths, &config, None, |depot| Ok(depot.indexes()?.len())).unwrap();
-        assert_eq!(opened, 0);
+        let read = |depot: &Depot| {
+            let files = |head: &'_ Head| head.files.clone().into_values();
+            let spans: Vec<_> = depot.snapshot.heads.iter().flat_map(files).collect();
+            let spans: Vec<_> = spans.iter().map(|span| ("removed", span)).collect();
+            Ok(directory::cached_files(&depot.client, &depot.cache, &spans)?.len())
+        };
+        assert_eq!(with_depot(&paths, &config, None, read).unwrap(), 0);
         assert_eq!(snapshots.load(Ordering::SeqCst), 2);
     }
 
