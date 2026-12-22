@@ -2,7 +2,8 @@
 //!
 //! Marking records as deleted would leave their text in the files. A segment that has some to hold
 //! back is therefore written again without them, once, and that copy is published in its place.
-//! Records deleted later are only marked in the copy, as in the original.
+//! Records deleted later are only marked in the copy, as in the original. Records that may be
+//! published after all go to a second copy, so the first need not be written and uploaded again.
 
 use super::SyncTarget;
 use super::data::Selected;
@@ -21,10 +22,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Rewriting more records than this takes long enough to say so.
+/// Copying more records than this takes long enough to say so.
 const MANY_RECORDS: usize = 200_000;
 /// The copy's files, until the depot has them.
 const COPY: &str = "copy";
+/// The second copy of a segment, below the first.
+const LATER: &str = "later";
 const VERSION: &str = "version";
 const CLEARED: &str = "cleared";
 
@@ -65,19 +68,21 @@ struct Version {
 }
 
 impl Version {
-    /// Whether it has every record it should, and none that it must not have.
-    fn fits(&self, judged: &JudgedSegment, rules: &str) -> bool {
-        let JudgedSegment { segment, verdict } = judged;
-        self.records.len() == segment.len()
+    /// Whether it has no record that it must not have.
+    fn is_fine(&self, judged: &JudgedSegment, rules: &str) -> bool {
+        let verdict = &judged.verdict;
+        self.records.len() == judged.segment.len()
             && self.records.iter().enumerate().all(|(record, contained)| {
-                if *contained {
-                    // Under other settings, nobody can tell any more whether one that is gone
-                    // would still be fine.
-                    verdict.publish[record] || (verdict.gone[record] && self.rules == rules)
-                } else {
-                    !verdict.publish[record] || segment.is_deleted(record)
-                }
+                // Under other settings, nobody can tell any more whether one that is gone would
+                // still be fine.
+                !contained
+                    || verdict.publish[record]
+                    || (verdict.gone[record] && self.rules == rules)
             })
+    }
+
+    fn count(&self) -> usize {
+        self.records.iter().filter(|contained| **contained).count()
     }
 }
 
@@ -106,7 +111,7 @@ impl Cleared {
 }
 
 struct Part {
-    judged: JudgedSegment,
+    judged: Rc<JudgedSegment>,
     directory: PathBuf,
     version: Version,
 }
@@ -163,22 +168,53 @@ impl<'a> Filtered<'a> {
         for judged in judged {
             let directory = filtered.directory.join(judged.segment.id().uuid_string());
             let rules = &selection.rules.digest;
-            let known: Option<Version> = load(&directory.join(VERSION));
-            let version = match known.filter(|known| known.fits(&judged, rules)) {
-                Some(mut known) => {
-                    if known.rules != *rules {
-                        known.rules = rules.clone();
-                        save(&directory.join(VERSION), &known)?;
-                    }
-                    known
-                }
-                None => write_version(&judged, &directory, selection)?,
-            };
-            filtered.parts.push(Part {
-                judged,
-                directory,
-                version,
+            let judged = Rc::new(judged);
+            // What may be published and is in none of these copies yet.
+            let mut missing = judged.verdict.publish.clone();
+            for (record, missing) in missing.iter_mut().enumerate() {
+                *missing &= !judged.segment.is_deleted(record);
+            }
+            let first = known_version(&directory, &judged, rules)?.filter(|first| {
+                let left = missing.iter().zip(&first.records);
+                let left = left.filter(|(missing, contained)| **missing && !**contained);
+                // Many small records are better off in one copy again.
+                left.count() <= first.count() / 2
             });
+            let first = match first {
+                Some(first) => first,
+                None => write_version(&judged, &judged.verdict.publish, &directory, selection)?,
+            };
+            for (missing, contained) in missing.iter_mut().zip(&first.records) {
+                *missing &= !contained;
+            }
+            let later = directory.join(LATER);
+            let second = known_version(&later, &judged, rules)?.filter(|second| {
+                let mut both = second.records.iter().zip(&first.records);
+                let mut left = missing.iter().zip(&second.records);
+                !both.any(|(second, first)| *second && *first)
+                    && left.all(|(missing, contained)| !missing || *contained)
+            });
+            let second = match second {
+                Some(second) => Some(second),
+                None if missing.contains(&true) => {
+                    Some(write_version(&judged, &missing, &later, selection)?)
+                }
+                None => {
+                    remove_if_present(&later)?;
+                    None
+                }
+            };
+            let versions = [
+                Some((directory, first)),
+                second.map(|second| (later, second)),
+            ];
+            for (directory, version) in versions.into_iter().flatten() {
+                filtered.parts.push(Part {
+                    judged: judged.clone(),
+                    directory,
+                    version,
+                });
+            }
         }
         Ok(filtered)
     }
@@ -295,7 +331,13 @@ impl<'a> Filtered<'a> {
             if records.all(|(record, kept)| !*kept || part.judged.segment.is_deleted(record)) {
                 continue;
             }
-            part.version = write_version(&part.judged, &part.directory, &self.selected.sessions)?;
+            let records = part.version.records.clone();
+            part.version = write_version(
+                &part.judged,
+                &records,
+                &part.directory,
+                &self.selected.sessions,
+            )?;
             let copy = part.version.copy.as_ref();
             if copy.is_some_and(|copy| !is_complete(copy, &part.directory)) {
                 bail!("the copy in {} is incomplete", part.directory.display());
@@ -311,8 +353,11 @@ impl<'a> Filtered<'a> {
         let selection = &self.selected.sessions;
         let now = Cleared::now(target, selection);
         load(&self.directory.join(CLEARED)).is_some_and(|before: Cleared| {
-            let stays = |id: &String| selection.publishes(id) || selection.is_gone(id);
-            (before.depot, before.machine, before.rules) == (now.depot, now.machine, now.rules)
+            // Under other settings, nobody can tell any more whether one that is gone is fine.
+            let same_rules = before.rules == now.rules;
+            let stays =
+                |id: &String| selection.publishes(id) || (same_rules && selection.is_gone(id));
+            (before.depot, before.machine) == (now.depot, now.machine)
                 && before.sessions.iter().all(stays)
         })
     }
@@ -354,17 +399,33 @@ fn is_complete(copy: &RewrittenSegment, directory: &Path) -> bool {
     })
 }
 
+/// What is known of an earlier copy in `directory`, if all its records may still be published.
+fn known_version(directory: &Path, judged: &JudgedSegment, rules: &str) -> Result<Option<Version>> {
+    let path = directory.join(VERSION);
+    let known: Option<Version> = load(&path);
+    let Some(mut known) = known.filter(|known| known.is_fine(judged, rules)) else {
+        return Ok(None);
+    };
+    if known.rules != rules {
+        known.rules = rules.into();
+        save(&path, &known)?;
+    }
+    Ok(Some(known))
+}
+
+/// Write a copy with those of `records` that are not deleted.
 fn write_version(
     judged: &JudgedSegment,
+    records: &[bool],
     directory: &Path,
     selection: &Selection,
 ) -> Result<Version> {
-    let JudgedSegment { segment, verdict } = judged;
+    let segment = &judged.segment;
     let copy = directory.join(COPY);
     remove_if_present(&copy)?;
     let mut version = Version {
         rules: selection.rules.digest.clone(),
-        records: verdict.publish.clone(),
+        records: records.to_vec(),
         copy: None,
     };
     if version.records.contains(&false) {
@@ -372,11 +433,9 @@ fn write_version(
             *keep &= !segment.is_deleted(record);
         }
         if version.records.contains(&true) {
-            if segment.len() > MANY_RECORDS {
-                eprintln!(
-                    "sync: copying {} records without those held back",
-                    segment.len()
-                );
+            let count = version.count();
+            if count > MANY_RECORDS {
+                eprintln!("sync: copying {count} records, without those held back");
             }
             fs::create_dir_all(&copy)?;
             let (rewritten, written) = segment.rewrite(&version.records, &copy)?;

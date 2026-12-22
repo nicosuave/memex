@@ -5,6 +5,7 @@
 //! `wrangler dev` in deploy/cloudflare.
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -2285,6 +2286,54 @@ fn a_copy_is_neither_written_nor_uploaded_twice() {
         &everything_in_newest(data.path(), &author),
         "bilby note 7 "
     ));
+}
+
+#[test]
+fn allowing_sessions_later_adds_only_those() {
+    let depot = Depot::start();
+    let Some((_, data)) = &depot.server else {
+        return; // Reads the depot's files.
+    };
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.exclude(EXCLUDE);
+    mixed_history(&author);
+    for turn in 1..200 {
+        let digest = Sha256::digest(turn.to_string());
+        author.say("public-many", turn, &format!("bilby {digest:x} ").repeat(3));
+    }
+    let first = author.push();
+    let segments = || author.head(data.path()).0;
+    let [copy] = &segments()[..] else {
+        panic!("{:?}", segments())
+    };
+
+    author.exclude("exclude = [\"~/Code/acme-*\"]");
+    let second = author.push();
+    assert_eq!(reader.find("potorooword").len(), 1);
+    assert!(reader.find("wallabyword").is_empty());
+    assert!(segments().len() == 2 && segments().contains(copy));
+    let sent = |push: &Value| push["uploaded_bytes"].as_u64().unwrap();
+    assert!(sent(&second) < sent(&first) / 2, "{first} {second}");
+    assert_eq!(author.push()["writes"], 0);
+
+    // Now others, and the first of them not any more.
+    author.exclude("exclude = [\"*-tools\"]");
+    author.push();
+    assert_eq!(reader.find("wallabyword").len(), 3);
+    assert!(reader.find("potorooword").is_empty());
+    assert_eq!(segments().len(), 2);
+    let everything = everything_in_newest(data.path(), &author);
+    assert!(says(&everything, "wallabyword") && !says(&everything, "potorooword"));
+
+    author.exclude(EXCLUDE);
+    author.push();
+    assert_eq!(segments().len(), 1);
+    let everything = everything_in_newest(data.path(), &author);
+    assert!(says(&everything, "bilby"));
+    for word in PRIVATE {
+        assert!(!says(&everything, word), "{word}");
+    }
 }
 
 /// Leaves out what the depot keeps only for readers that are not done with it.

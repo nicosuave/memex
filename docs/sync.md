@@ -296,9 +296,9 @@ are deleted but still in the file.
 Each copy is written and uploaded once. It needs as much free disk space as the segment until the
 upload is done, then it is deleted. What stays in `sync/filtered` is which records it contains, and
 what each segment says about each session, so the next push reads only new segments. Records deleted
-later are marked in the copy. A copy is written again only when a session in it has to be held
-back or may be published after all, when the depot lacks it, or when the index itself has merged the
-segment.
+later are marked in the copy. Sessions that may be published after all go to a small second copy, so the
+first stays as it is. A copy is written again only when a session in it has to be held back, when
+the depot lacks it, or when the index itself has merged the segment.
 
 Small files share blobs, so a blob in use can hold files that are not. Once anything that was
 published has to be held back, that push reuses only blobs that are in use down to the last byte.
