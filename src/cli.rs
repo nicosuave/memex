@@ -3319,6 +3319,7 @@ fn run_index_compact(root: Option<PathBuf>, recompress: bool) -> Result<()> {
         return Ok(());
     };
     if recompress {
+        ensure_daemon_reads_zstd(&paths)?;
         return recompress_index(&paths);
     }
     compact_once(
@@ -3382,6 +3383,21 @@ fn stage_compaction(paths: &Paths) -> Result<(SearchIndex, SearchIndex)> {
     let _lease = IngestLease::acquire(paths, "compaction", INGEST_LEASE_TIMEOUT)?;
     let base = SearchIndex::open_existing(&paths.index)?;
     Ok((SearchIndex::open_or_create_for_ingest(&paths.index)?, base))
+}
+
+/// An older daemon would lose the index as soon as the first segment is published. Other
+/// processes and machines that share the index cannot be checked.
+fn ensure_daemon_reads_zstd(paths: &Paths) -> Result<()> {
+    if let Some(daemon) = crate::daemon_runtime::read(paths)? {
+        anyhow::ensure!(
+            !is_newer_version(&daemon.version, env!("CARGO_PKG_VERSION")),
+            "the running daemon is memex {} and may not be able to open the recompressed index; \
+             restart it with this version ({}) first",
+            daemon.version,
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    Ok(())
 }
 
 /// Publish each segment on its own: an interrupted run keeps what it finished, and the index
@@ -9794,6 +9810,32 @@ mod tests {
         let mut later = ReclaimBackoff::default();
         later.start(ids[1], 10_000_000);
         assert!(later.rule(100).waiting.is_empty());
+    }
+
+    #[test]
+    fn recompression_waits_for_an_older_daemon_to_be_restarted() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(Some(temp.path().to_path_buf())).unwrap();
+        SearchIndex::open_or_create_for_ingest(&paths.index)
+            .unwrap()
+            .publish_generation()
+            .unwrap();
+        let recompress = || run_index_compact(Some(paths.root.clone()), true);
+        recompress().unwrap();
+
+        let daemon = crate::daemon_runtime::DaemonRuntime::start(&paths).unwrap();
+        recompress().unwrap();
+
+        let state = paths.state.join("daemon-runtime.json");
+        let mut info: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        info["version"] = "0.37.0".into();
+        std::fs::write(&state, info.to_string()).unwrap();
+        let error = recompress().unwrap_err().to_string();
+        assert!(error.contains("memex 0.37.0"), "{error}");
+
+        drop(daemon);
+        recompress().unwrap();
     }
 
     #[test]
