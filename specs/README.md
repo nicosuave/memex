@@ -145,6 +145,9 @@ after a merge, and eventual drainage when writes stop. It assumes continued
 refresh attempts, fair access to recurring lease windows, bounded faults and
 a mergeable byte tier whenever the modeled count reaches the trigger. The
 model scales down the 4096-segment ceiling and abstracts actual segment sizes.
+It covers tier merges only. Rewrites of a single segment are not modeled: they
+run when no tier is due, and one that was discarded waits before it counts as
+pending work again.
 
 ## Negative controls
 

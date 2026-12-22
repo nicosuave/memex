@@ -1,4 +1,5 @@
 use super::compaction::MIN_RECLAIM_BYTES;
+use super::reclaim_backoff::ReclaimRule;
 use super::*;
 
 fn record(doc_id: u64, text: &str, tool_output: Option<&str>) -> Record {
@@ -152,6 +153,13 @@ fn recompression_keeps_the_new_settings_when_a_refresh_lands_first() {
     assert_outputs(&current, &records);
 }
 
+fn rule(min_bytes: u64) -> ReclaimRule {
+    ReclaimRule {
+        min_bytes,
+        waiting: HashSet::new(),
+    }
+}
+
 fn delete(index: &SearchIndex, ids: std::ops::Range<u64>) {
     let mut writer = index.writer_for_ingest(Some(1024)).unwrap();
     for id in ids {
@@ -189,10 +197,10 @@ fn a_mostly_deleted_segment_is_reclaimed_once_and_the_largest_is_left_alone() {
             .unwrap(),
         0
     );
-    let candidate = base.reclaimable_segment(1).unwrap().unwrap();
+    let candidate = base.reclaimable_segment(&rule(1)).unwrap().unwrap();
     assert_ne!(candidate, largest);
     assert!(
-        base.reclaimable_segment(MIN_RECLAIM_BYTES)
+        base.reclaimable_segment(&rule(MIN_RECLAIM_BYTES))
             .unwrap()
             .is_none()
     );
@@ -212,7 +220,7 @@ fn a_mostly_deleted_segment_is_reclaimed_once_and_the_largest_is_left_alone() {
             .sum::<u32>(),
         299
     );
-    assert!(current.reclaimable_segment(1).unwrap().is_none());
+    assert!(current.reclaimable_segment(&rule(1)).unwrap().is_none());
     assert!(current.get_by_doc_id(1029).unwrap().is_none());
     assert_eq!(
         current.get_by_doc_id(1030).unwrap().unwrap().text,
@@ -221,7 +229,7 @@ fn a_mostly_deleted_segment_is_reclaimed_once_and_the_largest_is_left_alone() {
 
     // The largest is rewritten only after losing the share itself.
     let next = publish(temp.path(), |index| delete(index, 299..300));
-    assert_eq!(next.reclaimable_segment(1).unwrap(), Some(largest));
+    assert_eq!(next.reclaimable_segment(&rule(1)).unwrap(), Some(largest));
 }
 
 #[test]
@@ -246,12 +254,16 @@ fn background_compaction_reclaims_a_large_deleted_segment() {
         append(index, &records);
         delete(index, 0..44);
     });
-    assert!(base.needs_compaction().unwrap());
+    assert!(base.needs_compaction(&rule(MIN_RECLAIM_BYTES)).unwrap());
     let merge = SearchIndex::open_or_create_for_ingest(temp.path()).unwrap();
-    assert_eq!(merge.compact_step().unwrap(), 1);
+    let segment = merge
+        .segment_to_reclaim(&rule(MIN_RECLAIM_BYTES))
+        .unwrap()
+        .unwrap();
+    merge.merge_segments(&[segment]).unwrap();
     assert!(merge.publish_compaction(&base).unwrap());
     let current = SearchIndex::open_existing(temp.path()).unwrap();
-    assert!(!current.needs_compaction().unwrap());
+    assert!(!current.needs_compaction(&rule(MIN_RECLAIM_BYTES)).unwrap());
     assert_eq!(current.doc_count().unwrap(), 4);
     let bytes = |index: &SearchIndex| {
         let segments = index.index.searchable_segment_metas().unwrap();

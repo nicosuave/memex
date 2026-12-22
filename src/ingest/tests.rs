@@ -5176,7 +5176,7 @@ fn eligible_generation_records_compaction_before_the_scheduler_runs() {
     assert!(
         SearchIndex::open_existing(&paths.index)
             .unwrap()
-            .needs_compaction()
+            .needs_compaction(&crate::machine::reclaim_rule(&paths))
             .unwrap()
     );
 }

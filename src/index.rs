@@ -6,9 +6,11 @@ mod docstore_tests;
 mod passage;
 mod proximity;
 mod published;
+pub(crate) mod reclaim_backoff;
 mod remote;
 mod storage;
 
+pub(crate) use compaction::MIN_RECLAIM_BYTES;
 pub use published::PublishedFiles;
 pub(crate) use published::hot_ranges_in;
 pub(crate) use remote::{deletion_list, in_parallel, merge_all};
@@ -3869,7 +3871,10 @@ mod tests {
             .unwrap();
         append.publish_generation().unwrap();
         let base = SearchIndex::open_existing(tmp.path()).unwrap();
-        assert!(base.needs_compaction().unwrap());
+        assert!(
+            base.needs_compaction(&reclaim_backoff::ReclaimBackoff::default().rule(0))
+                .unwrap()
+        );
         let merge = SearchIndex::open_or_create_for_ingest(tmp.path()).unwrap();
         assert_eq!(
             merge
@@ -3887,7 +3892,11 @@ mod tests {
                 .contains(&heavy)
         );
         assert_eq!(current.doc_count().unwrap(), 320);
-        assert!(!current.needs_compaction().unwrap());
+        assert!(
+            !current
+                .needs_compaction(&reclaim_backoff::ReclaimBackoff::default().rule(0))
+                .unwrap()
+        );
     }
 
     #[test]

@@ -3348,6 +3348,18 @@ pub(crate) fn clear_compaction_pending(paths: &Paths) -> Result<()> {
     }
 }
 
+/// Reclaiming a segment that is waiting for its next attempt is not pending work: marking it
+/// would start a process after every refresh that finds nothing to do.
+pub(crate) fn reclaim_rule(paths: &Paths) -> crate::index::reclaim_backoff::ReclaimRule {
+    crate::index::reclaim_backoff::ReclaimBackoff::load(&paths.state).rule(unix_now())
+}
+
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 /// Bring the index up to date for reads of local sessions, given as `(session_id,
 /// source_path)` pairs, so a live session reads back its newest messages. Each entry point
 /// calls this once per operation before reading. The sources a read names, or the ones the
@@ -3465,7 +3477,7 @@ fn schedule_compaction_if_fragmented(paths: &Paths) -> Result<()> {
         return Ok(());
     }
     if !compaction_pending(paths)
-        && !SearchIndex::open_existing(&paths.index)?.needs_compaction()?
+        && !SearchIndex::open_existing(&paths.index)?.needs_compaction(&reclaim_rule(paths))?
     {
         return Ok(());
     }
