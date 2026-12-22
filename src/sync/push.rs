@@ -1,9 +1,11 @@
 //! Publish this machine's index: upload the segment files the depot lacks, then one head.
 
 use super::data::{self, Freshness, Published};
+use super::exclude::Rules;
+use super::filtered::{self, Contents, Filtered};
 use super::{DepotClient, SyncTarget, hex};
 use crate::config::{Paths, UserConfig};
-use crate::index::{PublishedFiles, SearchIndex};
+use crate::index::SearchIndex;
 use anyhow::{Context, Result, bail};
 use memex_depot::{
     Blob, FileSpan, Head, PART_BYTES, RETIRED_GRACE_MS, blob_name, part_count, part_len,
@@ -148,6 +150,7 @@ fn take_turn(directory: &Path) -> Result<File> {
 pub fn push(paths: &Paths, config: &UserConfig, freshness: Freshness) -> Result<PushReport> {
     let target = SyncTarget::resolve(&config.sync)?;
     super::check_redaction(config)?;
+    Rules::read(&config.sync)?;
     let client = DepotClient::new(&target);
     let directory = super::directory_of(paths)?;
     let _turn = take_turn(&directory)?;
@@ -161,17 +164,48 @@ pub fn push(paths: &Paths, config: &UserConfig, freshness: Freshness) -> Result<
         // Read only now, and again after every conflict: a head may replace another only with
         // an index at least as new as the one that was published there.
         let published = SearchIndex::published_files(&paths.index)?;
+        let mut filtered = match Rules::read(&config.sync)? {
+            Some(rules) => Some(Filtered::open(paths, rules, &published, &directory)?),
+            None => {
+                filtered::remove(&directory)?;
+                None
+            }
+        };
         let remembered = memory.clone();
-        let data = data::collect(paths, config, freshness, &mut memory)?;
+        let data = data::collect(
+            paths,
+            config,
+            freshness,
+            &mut memory,
+            &target.machine,
+            filtered.as_ref().map(|filtered| &filtered.selected),
+        )?;
         if memory != remembered {
             memory.save(&directory)?;
+        }
+        let mut contents = match &filtered {
+            Some(filtered) => filtered.contents()?,
+            None => Contents::whole(&published),
+        };
+        let leftovers_are_fine = filtered
+            .as_ref()
+            .is_none_or(|filtered| filtered.leftovers_are_fine(&target));
+        let mut kept = Kept::new(&previous, &contents, &data, leftovers_are_fine)?;
+        if let Some(filtered) = &mut filtered {
+            // Each round restores what the last one found missing, and may leave a shared blob
+            // with too little in use to keep.
+            while filtered.restore(|file| kept.spans.contains_key(file))? {
+                contents = filtered.contents()?;
+                kept = Kept::new(&previous, &contents, &data, leftovers_are_fine)?;
+            }
         }
         let scratch = tempfile::tempdir_in(&directory)?;
         let (head, packed) = plan(
             &target.machine,
             &previous,
-            &published,
+            &contents,
             &data,
+            kept,
             scratch.path(),
         )?;
         let changed = (&head.files, &head.meta, &head.data)
@@ -185,6 +219,9 @@ pub fn push(paths: &Paths, config: &UserConfig, freshness: Freshness) -> Result<
                 continue;
             }
         }
+        if let Some(filtered) = &filtered {
+            filtered.uploaded(&target)?;
+        }
         // What was published stands without this, and the next push tries again.
         let unchanged = (!changed).then_some(&previous);
         if let Err(error) = clean_up(&client, &target, unchanged, &mut memory, &directory) {
@@ -197,7 +234,7 @@ pub fn push(paths: &Paths, config: &UserConfig, freshness: Freshness) -> Result<
             } else {
                 previous.generation
             },
-            segments: published.segments,
+            segments: contents.segments,
             total_bytes: head.blobs.values().map(|blob| blob.bytes).sum(),
             uploaded_bytes,
             writes: writes + u64::from(changed),
@@ -252,60 +289,89 @@ fn suggest_recompression(paths: &Paths) {
     }
 }
 
+/// The files that the depot already has.
+struct Kept<'a> {
+    spans: HashMap<String, &'a FileSpan>,
+    /// Of the deletion lists to publish.
+    digests: HashMap<String, String>,
+}
+
+impl<'a> Kept<'a> {
+    /// Without `leftovers_are_fine`, blobs are kept only if every byte of them is still in use.
+    fn new(
+        previous: &'a Head,
+        contents: &Contents,
+        data: &Published,
+        leftovers_are_fine: bool,
+    ) -> Result<Self> {
+        // A segment file's name is unique to its contents. A deletion list's is not: two rebuilt
+        // generations can delete different records under the same name.
+        let mut digests = HashMap::new();
+        for (name, bytes) in contents
+            .files
+            .iter()
+            .filter(|(name, _)| name.ends_with(".del"))
+        {
+            let list = (contents.read)(name, 0..*bytes)?;
+            digests.insert(name.clone(), hex(&Sha256::digest(list)));
+        }
+        let mut kept: HashMap<String, &FileSpan> = HashMap::new();
+        for (name, bytes) in &contents.files {
+            if let Some(span) = previous.files.get(name)
+                && span.bytes == *bytes
+                && span.digest.as_ref() == digests.get(name)
+            {
+                kept.insert(name.clone(), span);
+            }
+        }
+        for item in &data.items {
+            if let Some(span) = previous.data.get(&item.name)
+                && span.digest.as_ref() == Some(&item.digest)
+            {
+                kept.insert(format!("{DATA}{}", item.name), span);
+            }
+        }
+        // Send small files again rather than keep a blob that is mostly files nobody uses.
+        let mut used: HashMap<&str, u64> = HashMap::new();
+        for span in kept.values() {
+            *used.entry(&span.blob).or_default() += span.bytes;
+        }
+        kept.retain(|_, span| {
+            let bytes = previous
+                .blobs
+                .get(&span.blob)
+                .map_or(u64::MAX, |blob| blob.bytes);
+            let used = used[span.blob.as_str()];
+            (bytes > SHARED_BLOB_BYTES || used * 2 >= bytes)
+                && (leftovers_are_fine || used == bytes)
+        });
+        Ok(Self {
+            spans: kept,
+            digests,
+        })
+    }
+}
+
 /// Keep every file the depot already has, and pack the rest.
 fn plan<'a>(
     machine: &str,
     previous: &Head,
-    published: &'a PublishedFiles,
+    published: &Contents<'a>,
     data: &'a Published,
+    kept: Kept,
     scratch: &Path,
 ) -> Result<(Head, Packed<'a>)> {
-    // A segment file's name is unique to its contents. A deletion list's is not: two rebuilt
-    // generations can delete different records under the same name.
-    let mut digests = HashMap::new();
-    for (name, bytes) in published
-        .files
-        .iter()
-        .filter(|(name, _)| name.ends_with(".del"))
-    {
-        let contents = published.read(name, 0..*bytes)?;
-        digests.insert(name.as_str(), hex(&Sha256::digest(contents)));
-    }
-    let mut kept: HashMap<String, &FileSpan> = HashMap::new();
-    for (name, bytes) in &published.files {
-        if let Some(span) = previous.files.get(name)
-            && span.bytes == *bytes
-            && span.digest.as_ref() == digests.get(name.as_str())
-        {
-            kept.insert(name.clone(), span);
-        }
-    }
-    for item in &data.items {
-        if let Some(span) = previous.data.get(&item.name)
-            && span.digest.as_ref() == Some(&item.digest)
-        {
-            kept.insert(format!("{DATA}{}", item.name), span);
-        }
-    }
-    // Send small files again rather than keep a blob that is mostly files nobody uses.
-    let mut used: HashMap<&str, u64> = HashMap::new();
-    for span in kept.values() {
-        *used.entry(&span.blob).or_default() += span.bytes;
-    }
-    kept.retain(|_, span| {
-        let bytes = previous
-            .blobs
-            .get(&span.blob)
-            .map_or(u64::MAX, |blob| blob.bytes);
-        bytes > SHARED_BLOB_BYTES || used[span.blob.as_str()] * 2 >= bytes
-    });
-
+    let Kept {
+        spans: kept,
+        digests,
+    } = kept;
     let mut new = Vec::new();
     for (name, bytes) in &published.files {
         if kept.contains_key(name) {
             continue;
         }
-        let digest = digests.get(name.as_str()).cloned();
+        let digest = digests.get(name).cloned();
+        let (file, read) = (name.clone(), published.read.clone());
         new.push(NewFile {
             name: name.clone(),
             bytes: *bytes,
@@ -314,7 +380,7 @@ fn plan<'a>(
                 .is_none()
                 .then(|| name.split('.').next().unwrap_or(name).to_string()),
             digest,
-            read: Arc::new(move |range| published.read(name, range)),
+            read: Arc::new(move |range| read(&file, range)),
         });
     }
     for item in &data.items {

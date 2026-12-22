@@ -93,6 +93,43 @@ the next start. With `auto = false`, only `memex sync push` uploads.
 A sandbox usually has no daemon. Run `memex sync push` as its last step, or whenever you want its
 history saved.
 
+### Keep sessions on this machine
+
+Under `[sync]`, name what must never be published, such as work history:
+
+```toml
+exclude = ["~/Code/acme-*", "acme-*"]
+```
+
+- A glob with a `/` matches a folder and everything below it, `~/` being the home directory. It is
+  compared with where a session ran, its repository and its transcript, so `~/Code/acme-*` also
+  covers the worktrees of those repositories, wherever they are. Symbolic links are followed.
+- A glob without a `/` matches a project, or the name of any folder on the way.
+
+Upper and lower case are the same. A session that is held back takes along the ones it was forked
+from or started, and the ones forked from or started by it.
+
+While anything is excluded, Memex also holds back sessions without a known directory, and records
+whose session is not in the session list, because it cannot tell where those belong. An invalid glob
+stops the push.
+
+Older versions of Memex do not know this setting and ignore it, so update every Memex that
+pushes from this machine, and restart its daemon, before you rely on it.
+
+Look at the result before the first push. This uploads nothing, and needs no depot or token:
+
+```bash
+memex sync preview                   # how many sessions, and why the others are held back
+memex sync preview --list held       # one JSON line for each session
+memex sync preview --list published
+```
+
+A change takes effect at the next push, also for sessions that were published before. Searches on
+other machines stop finding those at once. What was already uploaded stays in the depot until its
+next cleanup, at this machine's first push after about an hour. What an upload that was cut off had
+sent before you excluded something goes within the next sixteen pushes, or within a day if this
+machine has a `full` token.
+
 ## Use
 
 ```bash
@@ -250,6 +287,22 @@ likewise checks that the head it read is still the newest.
 The names cost no extra writes. The mark is one small write per removed or merged machine, and the
 check is one more listing per push that publishes something.
 
+**Held-back sessions.** Tantivy, the search library, deletes a record by marking it, which leaves
+its text in the file. So a segment with something to hold back is not uploaded. The machine writes a
+copy of it without those records and publishes that. The copy has new dictionaries too, so no word,
+path or session id is left that only a held-back session contains. This also covers records that
+are deleted but still in the file.
+
+Each copy is written and uploaded once. It needs as much free disk space as the segment until the
+upload is done, then it is deleted. What stays in `sync/filtered` is which records it contains, and
+what each segment says about each session, so the next push reads only new segments. Records deleted
+later are marked in the copy. A copy is written again only when a session in it has to be held
+back or may be published after all, when the depot lacks it, or when the index itself has merged the
+segment.
+
+Small files share blobs, so a blob in use can hold files that are not. Once anything that was
+published has to be held back, that push reuses only blobs that are in use down to the last byte.
+
 **Deleting history.** Deleted records disappear from searches at the next push. Their bytes
 remain in the depot until this machine's index compacts that segment. `memex sync remove`
 deletes everything at once, except for a merged machine: its records disappear at once, and their
@@ -257,6 +310,17 @@ bytes go with the next merge.
 
 ## Limits
 
+- `exclude` goes by the directory Memex recorded for a session, which is one per transcript, and not
+  by what was said. A session that quotes an excluded one, or moves on to an excluded project later,
+  is published.
+- If this machine's index was merged into the shared one before you excluded something, those bytes
+  go with the next merge.
+- Excluding a session later cannot recall what others have already read. Machines keep copies of
+  session lists until they next ask the depot. Other trusted machines take over tags and project
+  names, and keep publishing those they already have.
+- Records keep their numbers, and the gaps show how many are held back.
+- While anything is excluded, a tag you give to another machine's session is published only as long
+  as that session is.
 - Memories, dreams and SQL are not published. They still need the machine itself. `memex sql` and
   memory searches leave synced machines out, and refuse `--machine sync`.
 - A tag or project change is by session ID, so it applies to every copy of that session.

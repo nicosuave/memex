@@ -227,6 +227,9 @@ pub struct SessionLineage {
     pub parent_session_id: Option<String>,
 }
 
+/// Session ids with the `.git` directory of a repository each.
+pub(crate) type SessionRepositories = Vec<(String, String)>;
+
 /// A session row with every stored column, for `memex sessions`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionDetailRow {
@@ -821,6 +824,22 @@ impl AnalyticsStore {
         limit: Option<usize>,
     ) -> Result<Vec<SessionDetailRow>> {
         self.query_sessions_detailed_filtered(source, project, cwd, since_ms, None, limit)
+    }
+
+    /// All sessions, and the main repository's `.git` directory of each session id that ran in
+    /// one, both as of the same moment. A worktree can be anywhere, so its own path does not tell.
+    pub(crate) fn sessions_with_repositories(
+        &self,
+    ) -> Result<(Vec<SessionDetailRow>, SessionRepositories)> {
+        let _same_moment = self.conn.unchecked_transaction()?;
+        let sessions = self.query_sessions_detailed(None, None, None, None, None)?;
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT session_id, git_common_dir FROM sessions
+             WHERE coalesce(git_common_dir, '') <> ''",
+        )?;
+        let repositories = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let repositories = repositories.collect::<rusqlite::Result<_>>()?;
+        Ok((sessions, repositories))
     }
 
     pub fn query_sessions_detailed_filtered(
