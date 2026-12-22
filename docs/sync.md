@@ -173,6 +173,11 @@ and agree. A machine with a `full` token first takes over the other trusted mach
 publishes all it knows. The depot records which heads came from such a token. Edits from any other
 machine count only for sessions that no other machine has.
 
+**Reading session lists.** A reader keeps the other machines' session lists and the edits that
+count in one local database, and downloads only the pieces that changed. Sessions and edits are
+replaced in one transaction, so processes that read at the same time always find a complete copy,
+as one of them asked for it.
+
 **Usage** is priced by the machine that measured it, before adding up, because some models charge
 more for large requests. A newer price list on the reading machine does not change it.
 

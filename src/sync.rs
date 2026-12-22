@@ -11,6 +11,8 @@ mod mirror;
 mod push;
 pub mod schedule;
 pub mod serve;
+#[cfg(test)]
+mod testing;
 mod vectors;
 mod view;
 
@@ -342,7 +344,7 @@ impl Depot {
         for item in mirror::items(self, |machine, _, kind| {
             self.selected(machine) && kind == data::VECTORS
         })? {
-            let shard = vectors::Shard::decode(&item.read(self)?)?;
+            let shard = vectors::Shard::decode(&item.read(&self.client)?)?;
             let key = (shard.model.clone(), shard.dimensions);
             let group = by_model.entry(key).or_insert_with(|| PublishedVectors {
                 model: shard.model.clone(),
