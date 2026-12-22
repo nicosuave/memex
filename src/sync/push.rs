@@ -5,7 +5,9 @@ use super::{DepotClient, SyncTarget, hex};
 use crate::config::{Paths, UserConfig};
 use crate::index::{PublishedFiles, SearchIndex};
 use anyhow::{Context, Result, bail};
-use memex_depot::{Blob, FileSpan, Head, PART_BYTES, part_count, part_len};
+use memex_depot::{
+    Blob, FileSpan, Head, PART_BYTES, RETIRED_GRACE_MS, blob_name, part_count, part_len,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -20,6 +22,8 @@ const PARALLEL_UPLOADS: usize = 4;
 const COMMIT_ATTEMPTS: usize = 3;
 /// Small files share a blob up to about this size.
 const SHARED_BLOB_BYTES: u64 = 4 * PART_BYTES;
+/// How often a machine that may do so cleans up after all the others.
+const SWEEP_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Session lists and the like are kept apart from index files of the same name.
 const DATA: &str = "data/";
 
@@ -87,6 +91,10 @@ pub(super) struct Memory {
     pub usage_refreshed_at_ms: Option<i64>,
     /// By kind of item: those listed last time, and what their source was like then.
     pub listed: BTreeMap<String, Listed>,
+    /// The head that everything unused was deleted for, as depot, machine and generation.
+    cleaned: Option<(String, String, u64)>,
+    /// The depot this machine last cleaned up as a whole, and when.
+    swept: Option<(String, u64)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -177,6 +185,11 @@ pub fn push(paths: &Paths, config: &UserConfig, freshness: Freshness) -> Result<
                 continue;
             }
         }
+        // What was published stands without this, and the next push tries again.
+        let unchanged = (!changed).then_some(&previous);
+        if let Err(error) = clean_up(&client, &target, unchanged, &mut memory, &directory) {
+            eprintln!("could not delete unused files from the depot: {error:#}");
+        }
         return Ok(PushReport {
             machine: target.machine.clone(),
             generation: if changed {
@@ -194,6 +207,36 @@ pub fn push(paths: &Paths, config: &UserConfig, freshness: Freshness) -> Result<
         "the depot kept changing during the push; is another machine named '{}'?",
         target.machine
     )
+}
+
+/// Commits clean up after themselves, but only a later one can delete what the last one stopped
+/// using. Do that here for a machine with nothing new to commit (`unchanged` is its head) and,
+/// once a day, for all the machines that no longer push.
+fn clean_up(
+    client: &DepotClient,
+    target: &SyncTarget,
+    unchanged: Option<&Head>,
+    memory: &mut Memory,
+    directory: &Path,
+) -> Result<()> {
+    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let swept = memory.swept.as_ref();
+    let recently = swept.is_some_and(|(url, at)| {
+        *url == target.url && now.saturating_sub(*at) < SWEEP_INTERVAL_MS && *at <= now
+    });
+    if super::is_trusted(target) && !recently {
+        client.clean_up(None)?;
+        memory.swept = Some((target.url.clone(), now));
+        memory.save(directory)?;
+    }
+    let Some(head) = unchanged else { return Ok(()) };
+    let this = Some((target.url.clone(), target.machine.clone(), head.generation));
+    if head.committed_at_ms + RETIRED_GRACE_MS <= now && memory.cleaned != this {
+        client.clean_up(Some(&target.machine))?;
+        memory.cleaned = this;
+        memory.save(directory)?;
+    }
+    Ok(())
 }
 
 /// Recompressing an index replaces its files, so doing it later uploads them all again.
@@ -288,7 +331,7 @@ fn plan<'a>(
     }
 
     let generation = previous.generation + 1;
-    let packed = Packed::new(new);
+    let packed = Packed::new(new, generation);
     let mut head = Head {
         machine: machine.to_string(),
         generation,
@@ -312,8 +355,9 @@ fn plan<'a>(
 }
 
 impl<'a> Packed<'a> {
-    /// A blob per large group, and shared blobs for everything else.
-    pub fn new(files: Vec<NewFile<'a>>) -> Self {
+    /// A blob per large group, and shared blobs for everything else. `generation` is that of the
+    /// head that will use them.
+    pub fn new(files: Vec<NewFile<'a>>, generation: u64) -> Self {
         let mut groups: BTreeMap<String, Vec<NewFile>> = BTreeMap::new();
         let mut small = Vec::new();
         for file in files {
@@ -345,18 +389,19 @@ impl<'a> Packed<'a> {
         }
         let mut packed = Self::default();
         for files in blobs {
-            packed.add(files);
+            packed.add(files, generation);
         }
         packed
     }
 
-    fn add(&mut self, files: Vec<NewFile<'a>>) {
-        // Naming a blob by its contents lets an interrupted upload resume with no local state.
+    fn add(&mut self, files: Vec<NewFile<'a>>, generation: u64) {
+        // Naming a blob by its contents lets an interrupted upload resume with no local state,
+        // as long as nothing else was published in between.
         let mut id = Sha256::new();
         for file in &files {
             id.update(format!("{}:{}:{:?}\n", file.name, file.bytes, file.digest));
         }
-        let blob = hex(&id.finalize())[..32].to_string();
+        let blob = blob_name(generation, &hex(&id.finalize())[..32]);
         let mut offset = 0;
         for file in &files {
             let span = FileSpan {

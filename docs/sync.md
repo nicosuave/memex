@@ -85,8 +85,10 @@ goes quiet instead of several while it runs. Until then, other machines do not s
 only on this one.
 
 Times are in `s`, `m`, `h` or `d` and at least `10s`; sizes are in `KB`, `MB` or `GB`. An upload
-with nothing new writes nothing. At shutdown, an upload that takes longer than ten seconds is
-abandoned and made at the next start. With `auto = false`, only `memex sync push` uploads.
+with nothing new writes nothing. After a failed upload, the daemon tries again in 30 seconds, then
+less and less often, up to `flush_interval`. At shutdown it always tries once, so tags and projects
+you just changed are included; if that takes longer than ten seconds it is abandoned and made at
+the next start. With `auto = false`, only `memex sync push` uploads.
 
 A sandbox usually has no daemon. Run `memex sync push` as its last step, or whenever you want its
 history saved.
@@ -153,11 +155,11 @@ you remove them or rebuild the index.
 Memex already stores its index as immutable segments. Pushing copies the segment files the depot
 does not have, then publishes one **head** that lists the machine's complete current index. There
 is no second indexing pass and no record of what was pushed to keep locally: the head is that
-record.
+record. The machine only remembers a few things to save time, such as when it last measured usage.
 
 ```
-heads/<machine>/<generation>        what is current, one JSON object
-blobs/<machine>/<blob>/<part>       segment bytes, in parts of 8 MiB
+heads/<machine>/<generation>                   what is current, one JSON object
+blobs/<machine>/<generation>-<hash>/<part>     segment bytes, in parts of 8 MiB
 ```
 
 A machine's other data is cut into pieces that stop changing once they are old: a week of
@@ -186,7 +188,9 @@ blob each. A push with nothing new writes nothing.
 
 **Many small machines.** Hundreds of finished sandboxes would mean hundreds of tiny indexes to
 open. When at least 16 machines have published nothing for an hour, a machine with a `full` token
-merges them into one shared index as part of its next push. The depot then deletes the originals.
+merges them into one shared index as part of its next push. The depot then deletes the originals,
+leaving a mark of a few bytes in place of each machine's next head. If a deletion fails, the next
+merge or cleanup repeats it, and until then nothing is counted or merged twice.
 Results keep their machine names, and a sandbox that comes back simply publishes again.
 `memex sync fold` does the same on demand. Machines with more than 64 MiB are never merged.
 
@@ -195,9 +199,37 @@ writes only its own heads, and a head is created only if that generation does no
 machines never contend and no lock, lease, or database is needed. The depot refuses a head whose
 blobs are incomplete.
 
-**Cleanup.** A blob that a new head no longer uses is deleted by that machine's first push at
-least an hour later, so that searches already running can finish. Every sixteenth push also
-deletes parts left by uploads that never finished.
+Pushes of the same index take turns on that machine. A push reads the index only after it has seen
+the head it is going to replace, and again if another push gets there first. So a slow push never
+replaces a newer index with an older one.
+
+**Cleanup.** A blob that a new head no longer uses is kept for an hour, so that searches already
+running can finish. The machine's first push after that deletes it, even if there is nothing new to
+publish. Every sixteenth push also deletes parts left by uploads that never finished. Once a day, a
+machine with a `full` token cleans up after all machines, including merged ones and those that no
+longer push. Cleaning up publishes nothing and can be interrupted or repeated at any time.
+
+Deleting is safe without a lock, even if a server stalls between looking and deleting. A blob is
+named after the generation that will use it first, and three rules hold:
+
+1. *A head may only add blobs named after its own generation.* All others it must take over from
+   the head it replaces.
+2. *Generations never start over.* Removing or merging a machine puts a mark in the place of its
+   next head. The machine continues after the mark, with no blobs to take over.
+3. *A machine's newest head or mark is never deleted.*
+
+Say generation 16 exists and does not use a blob named after generation 16 or earlier. By rule 1,
+generation 17 can neither add that blob nor take it over, and so on for every later one. The blob is
+unused forever, so it does not matter how long ago the cleanup looked. A blob for generation 17 may
+be about to be used, so a cleanup that saw only generation 16 leaves it alone.
+
+This relies on each generation being created once. Older heads are deleted, so a push that stalled
+could fill the place of one. By rule 3 there is a newer head then. A push therefore looks for the
+newest head after creating its own, and reports a conflict if that is another one. A cleanup
+likewise checks that the head it read is still the newest.
+
+The names cost no extra writes. The mark is one small write per removed or merged machine, and the
+check is one more listing per push that publishes something.
 
 **Deleting history.** Deleted records disappear from searches at the next push. Their bytes
 remain in the depot until this machine's index compacts that segment. `memex sync remove`
@@ -210,6 +242,8 @@ bytes go with the next merge.
 - A tag or project change is by session ID, so it applies to every copy of that session.
 - Changes that only a removed machine knew are gone. Push once more from another trusted machine
   before `memex sync remove`.
+- If a machine's very last upload never finished, its parts stay until that machine pushes again or
+  you run `memex sync remove`: the depot cannot tell them from an upload still under way.
 - Time filters on synced usage are accurate to the hour.
 - Semantic search needs the embedding model that the other machine used.
 - Revoke a token by letting it expire or by changing the secret, which revokes all of them.

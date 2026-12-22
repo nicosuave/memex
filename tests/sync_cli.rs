@@ -546,6 +546,43 @@ fn pushes_of_one_index_take_turns() {
 }
 
 #[test]
+fn a_push_with_nothing_new_deletes_what_the_last_one_stopped_using() {
+    let depot = Depot::start();
+    let Some((_, data)) = &depot.server else {
+        return; // Time passes by editing the depot's files.
+    };
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.say("tau", 1, "a dunnart plan");
+    author.push();
+    author.output(&["session", "tag", "add", "tau", "first"]);
+    author.push();
+    author.output(&["session", "tag", "add", "tau", "second"]);
+    assert_eq!(author.push()["generation"], 3);
+    let blobs = data.path().join("blobs").join(&author.name);
+    let count = || fs::read_dir(&blobs).unwrap().count();
+    let before = count();
+    let heads = data.path().join("heads").join(&author.name);
+    let newest = heads.join(format!("{:020}", 3));
+    let mut head: Value = serde_json::from_slice(&fs::read(&newest).unwrap()).unwrap();
+    let earlier = |at: &mut Value| *at = json!(at.as_u64().unwrap() - 2 * 60 * 60 * 1000);
+    let retired = head["retired"].as_array().unwrap().len();
+    assert!(retired > 0, "{head}");
+    earlier(&mut head["committed_at_ms"]);
+    for entry in head["retired"].as_array_mut().unwrap() {
+        earlier(&mut entry["at_ms"]);
+    }
+    fs::write(&newest, head.to_string()).unwrap();
+
+    let push = author.push();
+    assert_eq!(
+        (&push["writes"], &push["generation"]),
+        (&json!(0), &json!(3))
+    );
+    assert_eq!(count(), before - retired);
+    assert_eq!(fs::read_dir(&heads).unwrap().count(), 1);
+}
+
+#[test]
 fn a_record_number_shared_by_two_machines_is_not_guessed() {
     let depot = Depot::start();
     let reader = Machine::new(&depot, "reader", "read", REDACTED);
@@ -964,6 +1001,50 @@ fn background_pushes_measure_usage_hourly_even_if_there_is_none() {
     author.reply("phi", 2, "some usage", 700);
     assert_eq!(background()["writes"], 0, "not measured again so soon");
     assert_eq!(author.push()["writes"], 2, "unless someone is waiting");
+}
+
+#[test]
+fn a_machine_whose_head_outlived_a_merge_is_not_merged_again() {
+    let depot = Depot::start();
+    let Some((_, data)) = &depot.server else {
+        return; // The failure is made by restoring the depot's files.
+    };
+    let laptop = Machine::new(&depot, "laptop", "full", REDACTED);
+    let sandbox = |session: &str| {
+        let sandbox = Machine::new(&depot, "box", "push", REDACTED);
+        sandbox.say(session, 1, &format!("a quoll in {session}"));
+        sandbox.push();
+        sandbox
+    };
+    let (first, _second) = (sandbox("chi"), sandbox("psi"));
+    let fold = |least: &str| {
+        let args = ["sync", "fold", "--idle-minutes", "0", "--min-machines"];
+        laptop.run(&[&args[..], &[least]].concat()).remove(0)
+    };
+    let heads = data.path().join("heads").join(&first.name);
+    let [head, mark] = [1, 2].map(|generation| heads.join(format!("{generation:020}")));
+    let published = fs::read(&head).unwrap();
+    assert_eq!(fold("2")["folded"], 2);
+    assert!(!head.exists() && mark.exists());
+    let deletion_failed = || {
+        fs::write(&head, &published).unwrap();
+        fs::remove_file(&mark).unwrap();
+    };
+    deletion_failed();
+    assert_eq!(laptop.find("quoll").len(), 2);
+    let report = fold("1");
+    assert_eq!(
+        (&report["folded"], &report["writes"]),
+        (&json!(0), &json!(0))
+    );
+    assert!(!head.exists() && mark.exists(), "deleted after all");
+
+    deletion_failed();
+    let _third = sandbox("omega");
+    assert_eq!(fold("1")["folded"], 1);
+    assert!(!head.exists() && mark.exists(), "deleted after all");
+    assert_eq!(laptop.find("quoll").len(), 3);
+    assert_eq!(laptop.sessions(&[]).len(), 3);
 }
 
 #[test]

@@ -1,17 +1,20 @@
 use crate::model::{
-    FOLDS, FileSpan, Head, PART_BYTES, Retired, Snapshot, part_count, part_len, valid_name,
+    FOLDS, FileSpan, Head, PART_BYTES, RETIRED_GRACE_MS, Retired, Snapshot, generation_of,
+    part_count, part_len, valid_name,
 };
 use crate::{Claims, Scope, Store, verify};
 use futures_util::future::join_all;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-/// How long an unused blob outlives the head that dropped it.
-const RETIRED_GRACE_MS: u64 = 60 * 60 * 1000;
 const MAX_HEAD_BYTES: usize = 8 * 1024 * 1024;
 const PARALLEL_READS: usize = 32;
-/// How often a commit also looks for abandoned uploads, which costs a listing.
+/// How often a commit also looks for abandoned uploads, which costs some listings.
 const SWEEP_GENERATIONS: u64 = 16;
+/// Stored in place of a head to end a machine's sequence of them, when it is removed or folded.
+/// A push that was still under way finds its generation taken, and the next one continues the
+/// numbers. Listings show sizes, and no head is this small, so nobody has to read it.
+const CLOSED: &[u8] = b"closed";
 /// Hosts limit how many storage operations one request may make.
 const MAX_SWEPT: usize = 500;
 
@@ -86,7 +89,8 @@ impl<S: Store> Depot<S> {
             }
             (Method::Get, ["v1", "heads", machine]) => {
                 pushable(&claims, machine)?;
-                let head = self.latest(machine).await?;
+                let latest = self.latest(machine).await?;
+                let head = (latest.generation > 0).then(|| latest.or_empty(machine));
                 Ok(Reply::json(200, &head))
             }
             (Method::Put, ["v1", "heads", machine]) => {
@@ -107,6 +111,19 @@ impl<S: Store> Depot<S> {
                     pushable(&claims, machine)?;
                 }
                 self.remove(machine, request.now_ms).await
+            }
+            (Method::Delete, ["v1", "retired"]) => {
+                if claims.scope != Scope::Full {
+                    return Err(Reply::error(
+                        403,
+                        "this token cannot clean up every machine",
+                    ));
+                }
+                self.sweep(None, request.now_ms).await
+            }
+            (Method::Delete, ["v1", "retired", machine]) => {
+                pushable(&claims, machine)?;
+                self.sweep(Some(machine), request.now_ms).await
             }
             (Method::Get, ["v1", "blobs", machine, blob]) => {
                 pushable(&claims, machine)?;
@@ -163,30 +180,20 @@ impl<S: Store> Depot<S> {
 
     /// Every machine's head, and whether any listed machine's was gone when it was read.
     async fn newest_heads(&self) -> Result<(Vec<Head>, bool), Reply> {
-        let keys = self.store.list("heads/").await.map_err(internal)?;
-        let mut newest: Vec<(&str, &str)> = Vec::new();
-        // Keys sort by machine, then by zero-padded generation.
-        for (key, _) in &keys {
-            let machine = key.split('/').nth(1).unwrap_or_default();
-            match newest.last_mut() {
-                Some(last) if last.0 == machine => last.1 = key,
-                _ => newest.push((machine, key)),
+        let keys = self.list("heads/").await?;
+        let live: Vec<_> = newest(&keys)
+            .into_values()
+            .filter(|slot| !slot.closed)
+            .collect();
+        let reads = live.iter().map(|slot| async move {
+            match self.read_head(slot.key).await? {
+                Some(head) => Ok(Some(head)),
+                // Two commits landed since the listing.
+                None => Ok(self.latest(slot.machine).await?.head),
             }
-        }
-        let mut heads = Vec::with_capacity(newest.len());
-        for batch in newest.chunks(PARALLEL_READS) {
-            let reads = batch.iter().map(|(machine, key)| async move {
-                match self.read_head(key).await? {
-                    Some(head) => Ok(Some(head)),
-                    // Two commits landed since the listing.
-                    None => self.latest(machine).await,
-                }
-            });
-            for head in join_all(reads).await {
-                heads.extend(head?);
-            }
-        }
-        let vanished = heads.len() < newest.len();
+        });
+        let heads: Vec<Head> = in_batches(reads).await?.into_iter().flatten().collect();
+        let vanished = heads.len() < live.len();
         Ok((heads, vanished))
     }
 
@@ -202,18 +209,35 @@ impl<S: Store> Depot<S> {
             .collect())
     }
 
-    async fn latest(&self, machine: &str) -> Result<Option<Head>, Reply> {
+    async fn latest(&self, machine: &str) -> Result<Latest, Reply> {
         for _ in 0..3 {
-            let prefix = format!("heads/{machine}/");
-            let keys = self.store.list(&prefix).await.map_err(internal)?;
-            let Some((key, _)) = keys.last() else {
-                return Ok(None);
+            let keys = self.list(&format!("heads/{machine}/")).await?;
+            let Some(slot) = newest(&keys).remove(machine) else {
+                return Ok(Latest::default());
             };
-            if let Some(head) = self.read_head(key).await? {
-                return Ok(Some(head));
+            let generation = slot.generation;
+            if slot.closed {
+                let head = None;
+                return Ok(Latest { generation, head });
+            }
+            if let Some(head) = self.read_head(slot.key).await? {
+                let head = Some(head);
+                return Ok(Latest { generation, head });
             }
         }
         Err(Reply::error(503, "head kept changing; retry"))
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<(String, u64)>, Reply> {
+        self.store.list(prefix).await.map_err(internal)
+    }
+
+    /// Tries every key even if some fail.
+    async fn delete_all(&self, keys: impl IntoIterator<Item = String>) -> Result<(), Reply> {
+        let deletions = keys
+            .into_iter()
+            .map(|key| async move { self.store.delete(&key).await.map_err(internal) });
+        in_batches(deletions).await.map(drop)
     }
 
     async fn read_head(&self, key: &str) -> Result<Option<Head>, Reply> {
@@ -243,8 +267,8 @@ impl<S: Store> Depot<S> {
         if head.machine != machine {
             return Err(Reply::error(400, "head names another machine"));
         }
-        let previous = self.latest(machine).await?;
-        let expected = previous.as_ref().map_or(1, |head| head.generation + 1);
+        let previous = self.latest(machine).await?.or_empty(machine);
+        let expected = previous.generation + 1;
         if head.generation != expected {
             return Err(Reply::error(
                 409,
@@ -264,10 +288,15 @@ impl<S: Store> Depot<S> {
                 return Err(Reply::error(400, format!("{name} is outside its blob")));
             }
         }
-        let previous = previous.unwrap_or_default();
         for (id, blob) in &head.blobs {
             if previous.blobs.get(id) == Some(blob) {
                 continue;
+            }
+            if generation_of(id) != head.generation {
+                return Err(Reply::error(
+                    400,
+                    format!("new blob {id} is not named for this generation"),
+                ));
             }
             // A host may have lost parts it acknowledged but had not yet persisted.
             let parts = self.parts(machine, id).await?;
@@ -279,13 +308,17 @@ impl<S: Store> Depot<S> {
         }
 
         let (mut expired, mut retired) = (Vec::new(), Vec::new());
-        let dropped = previous.blobs.iter().map(|(id, blob)| Retired {
-            machine: None,
-            blob: id.clone(),
-            bytes: blob.bytes,
-            at_ms: now_ms,
-        });
-        let folded = self.newly_folded(&head, &previous).await?;
+        let dropped = previous
+            .blobs
+            .iter()
+            .filter(|(id, _)| !head.blobs.contains_key(*id))
+            .map(|(id, blob)| Retired {
+                machine: None,
+                blob: id.clone(),
+                bytes: blob.bytes,
+                at_ms: now_ms,
+            });
+        let folded = self.folded_heads(&head).await?;
         let replaced = folded.iter().flat_map(|source| {
             let current = source.blobs.iter().map(|(id, blob)| (id, blob.bytes));
             let retired = source
@@ -306,9 +339,6 @@ impl<S: Store> Depot<S> {
             .chain(dropped)
             .chain(replaced)
         {
-            if entry.machine.is_none() && head.blobs.contains_key(&entry.blob) {
-                continue;
-            }
             if entry.at_ms + RETIRED_GRACE_MS <= now_ms {
                 expired.push(entry);
             } else {
@@ -328,96 +358,170 @@ impl<S: Store> Depot<S> {
         }
         self.store.persist().await.map_err(internal)?;
 
-        // The commit stands from here on. Failed cleanup only leaves unused objects behind.
+        // Old heads are deleted, so this push may have filled the place of one after others had
+        // moved on. The newest is never deleted, so it tells.
+        let keys = self.list(&format!("heads/{machine}/")).await?;
+        if newest(&keys)
+            .get(machine)
+            .is_none_or(|slot| slot.generation != head.generation)
+        {
+            return Err(Reply::error(409, "another push committed first"));
+        }
+
+        // The commit stands from here on. What cleanup fails to delete, a later sweep will.
         // The previous head stays for searches that listed it just before this commit.
-        if head.generation > 2 {
-            let _ = self
-                .store
-                .delete(&head_key(machine, head.generation - 2))
-                .await;
-        }
-        for source in &folded {
-            // Only the head that was folded: a newer one must survive.
-            for generation in source.generation.saturating_sub(1)..=source.generation {
-                let _ = self
-                    .store
-                    .delete(&head_key(&source.machine, generation))
-                    .await;
-            }
-        }
-        for entry in expired {
-            let _ = self.delete_blob(machine, &entry).await;
-        }
+        let old = slots(&keys).filter(|slot| slot.generation + 1 < head.generation);
+        let _ = self.delete_all(old.map(|slot| slot.key.to_string())).await;
+        let _ = self.close(&folded).await;
+        let (foreign, own): (Vec<_>, Vec<_>) = expired
+            .into_iter()
+            .partition(|entry| entry.machine.is_some());
+        let parts = own.iter().flat_map(|entry| {
+            (0..part_count(entry.bytes))
+                .filter_map(|part| part_key(machine, &entry.blob, &part.to_string()).ok())
+        });
+        let _ = self.delete_all(parts).await;
         if machine == FOLDS && head.folds != previous.folds {
             let _ = self.forget_removals(&head).await;
         }
-        if head.generation.is_multiple_of(SWEEP_GENERATIONS) {
-            let _ = self.sweep(&head).await;
+        if !foreign.is_empty() {
+            let _ = self.sweep(None, now_ms).await;
+        } else if head.generation.is_multiple_of(SWEEP_GENERATIONS) {
+            let _ = self.sweep(Some(machine), now_ms).await;
         }
         Ok(Reply::json(200, &head))
     }
 
-    /// Delete parts that no head of this machine names: uploads that were given up.
+    /// Delete what nothing can use any more, of one machine or of all: retired blobs, uploads
+    /// that were given up, old heads, and heads that were folded but could not be deleted then.
     ///
-    /// This can also hit an upload in progress. Its commit then finds the parts missing and is
-    /// refused, and the push sends them again.
-    async fn sweep(&self, head: &Head) -> Result<(), Reply> {
-        let own = head.retired.iter().filter(|entry| entry.machine.is_none());
-        let known: BTreeSet<&str> = head
-            .blobs
-            .keys()
-            .chain(own.map(|entry| &entry.blob))
-            .map(String::as_str)
-            .collect();
-        let prefix = format!("blobs/{}/", head.machine);
-        let keys = self.store.list(&prefix).await.map_err(internal)?;
-        let stray = keys.iter().map(|(key, _)| key).filter(|key| {
-            let blob = key.split('/').nth(2).unwrap_or_default();
-            !known.contains(blob)
-        });
-        for key in stray.take(MAX_SWEPT) {
-            self.store.delete(key).await.map_err(internal)?;
-        }
-        Ok(())
-    }
-
-    /// The heads that `head` folds in and that have not changed since they were read.
-    async fn newly_folded(&self, head: &Head, previous: &Head) -> Result<Vec<Head>, Reply> {
-        let known: BTreeSet<_> = origins(previous).collect();
-        let new: BTreeSet<_> = origins(head)
-            .filter(|origin| !known.contains(origin))
-            .collect();
-        let mut folded = Vec::new();
-        for (machine, generation, committed_at_ms) in new {
-            if machine == FOLDS || !valid_name(machine) {
-                return Err(Reply::error(400, "invalid machine in a fold"));
-            }
-            if let Some(source) = self.latest(machine).await?
-                && (source.generation, source.committed_at_ms) == (generation, committed_at_ms)
-            {
-                folded.push(source);
-            }
-        }
-        Ok(folded)
-    }
-
-    async fn delete_blob(&self, owner: &str, entry: &Retired) -> Result<(), Reply> {
-        let machine = match &entry.machine {
-            Some(machine) => {
-                // The machine may have published again and be using the same blob.
-                let head = self.latest(machine).await?;
-                if head.is_some_and(|head| head.blobs.contains_key(&entry.blob)) {
-                    return Ok(());
-                }
-                machine
-            }
-            None => owner,
+    /// Everything here can be out of date by the time of a deletion. That is safe, because a
+    /// blob is deleted only if its generation has passed without its machine's head using it,
+    /// and that cannot change any more: see [`crate::blob_name`].
+    async fn sweep(&self, only: Option<&str>, now_ms: u64) -> Answer {
+        let under = |kind: &str| match only {
+            Some(machine) => format!("{kind}/{machine}/"),
+            None => format!("{kind}/"),
         };
-        for part in 0..part_count(entry.bytes) {
-            let key = part_key(machine, &entry.blob, &part.to_string())?;
-            self.store.delete(&key).await.map_err(internal)?;
+        let keys = self.list(&under("heads")).await?;
+        let mut heads = newest(&keys);
+        let live = heads.values().filter(|slot| !slot.closed);
+        let reads =
+            live.map(|slot| async move { Ok((slot.machine, self.read_head(slot.key).await?)) });
+        let bodies: BTreeMap<&str, Head> = in_batches(reads)
+            .await?
+            .into_iter()
+            .filter_map(|(machine, head)| Some((machine, head?)))
+            .collect();
+        if let (None, Some(shared)) = (only, bodies.get(FOLDS)) {
+            let folded = bodies.values().filter(|head| holds(shared, head));
+            self.close(&folded.cloned().collect::<Vec<_>>()).await?;
         }
-        Ok(())
+        // An old head's place can be filled again by a push that lost. A head that is still the
+        // newest after it was read never left its place, so it is the one that was committed.
+        let again = self.list(&under("heads")).await?;
+        let again = newest(&again);
+        heads.retain(|machine, slot| {
+            again
+                .get(machine)
+                .is_some_and(|now| now.generation == slot.generation)
+                && (slot.closed || bodies.contains_key(machine))
+        });
+
+        let recent = |at_ms: u64| at_ms + RETIRED_GRACE_MS > now_ms;
+        let mut used: BTreeSet<(&str, &str)> = BTreeSet::new();
+        // Read after the listing, so it knows of every machine that was closed by then.
+        let shared = self.latest(FOLDS).await?.head;
+        for head in bodies.values().chain(&shared) {
+            let machine = head.machine.as_str();
+            used.extend(head.blobs.keys().map(|blob| (machine, blob.as_str())));
+            let retired = head.retired.iter().filter(|entry| recent(entry.at_ms));
+            used.extend(retired.map(|entry| {
+                let owner = entry.machine.as_deref().unwrap_or(machine);
+                (owner, entry.blob.as_str())
+            }));
+        }
+        let old = slots(&keys).filter(|slot| {
+            heads.get(slot.machine).is_some_and(|newest| {
+                let previous_counts = bodies
+                    .get(slot.machine)
+                    .is_some_and(|head| recent(head.committed_at_ms));
+                slot.generation + u64::from(previous_counts) < newest.generation
+            })
+        });
+        let mut unused: Vec<String> = old.map(|slot| slot.key.to_string()).collect();
+        for (key, _) in self.list(&under("blobs")).await? {
+            let mut path = key.split('/').skip(1);
+            let (Some(machine), Some(blob)) = (path.next(), path.next()) else {
+                continue;
+            };
+            let passed = heads
+                .get(machine)
+                .is_some_and(|newest| generation_of(blob) <= newest.generation);
+            if passed && !used.contains(&(machine, blob)) {
+                unused.push(key);
+            }
+        }
+        let more = unused.len() > MAX_SWEPT;
+        unused.truncate(MAX_SWEPT);
+        let deleted = unused.len();
+        self.delete_all(unused).await?;
+        Ok(Reply::json(
+            200,
+            &serde_json::json!({ "deleted": deleted, "more": more }),
+        ))
+    }
+
+    /// The live heads whose exact contents `shared` holds as folds.
+    async fn folded_heads(&self, shared: &Head) -> Result<Vec<Head>, Reply> {
+        if shared.folds.is_empty() {
+            return Ok(Vec::new());
+        }
+        if origins(shared).any(|(machine, ..)| machine == FOLDS || !valid_name(machine)) {
+            return Err(Reply::error(400, "invalid machine in a fold"));
+        }
+        let keys = self.list("heads/").await?;
+        let newest = newest(&keys);
+        let folded: BTreeSet<&str> = origins(shared)
+            .filter(|(machine, generation, _)| {
+                newest
+                    .get(machine)
+                    .is_some_and(|slot| !slot.closed && slot.generation == *generation)
+            })
+            .map(|(machine, ..)| newest[machine].key)
+            .collect();
+        let heads = in_batches(folded.into_iter().map(|key| self.read_head(key))).await?;
+        Ok(heads
+            .into_iter()
+            .flatten()
+            .filter(|head| holds(shared, head))
+            .collect())
+    }
+
+    /// End the sequences of these heads and delete them, except where a newer one exists.
+    async fn close(&self, heads: &[Head]) -> Result<(), Reply> {
+        if heads.is_empty() {
+            return Ok(());
+        }
+        let ends = heads.iter().map(|head| async move {
+            let key = head_key(&head.machine, head.generation + 1);
+            let created = self.store.create(&key, CLOSED.to_vec()).await;
+            created.map(drop).map_err(internal)
+        });
+        let ended = in_batches(ends).await;
+        // Before anything is deleted because of them.
+        self.store.persist().await.map_err(internal)?;
+        let deletions = heads.iter().map(|head| async move {
+            let keys = self.list(&format!("heads/{}/", head.machine)).await?;
+            let newest = newest(&keys).remove(head.machine.as_str());
+            let Some(end) = newest.filter(|slot| slot.closed) else {
+                return Ok(());
+            };
+            let old = slots(&keys).filter(|slot| slot.generation < end.generation);
+            self.delete_all(old.map(|slot| slot.key.to_string())).await
+        });
+        in_batches(deletions).await?;
+        ended.map(drop)
     }
 
     /// Drop the markers of removed machines that nothing folded mentions any more.
@@ -440,17 +544,104 @@ impl<S: Store> Depot<S> {
             .create(&marker, b"removed".to_vec())
             .await
             .map_err(internal)?;
+        let blobs = format!("blobs/{machine}/");
+        let mut end = None;
+        for _ in 0..5 {
+            let latest = self.latest(machine).await?;
+            if latest.head.is_none() && latest.generation > 0 {
+                end = Some(latest.generation);
+                break;
+            }
+            if latest.generation == 0 && self.list(&blobs).await?.is_empty() {
+                return Ok(Reply::json(200, &serde_json::json!({ "bytes": 0 })));
+            }
+            // Heads go first, so no search finds a head whose blobs are gone.
+            self.close(&[latest.or_empty(machine)]).await?;
+        }
+        let Some(end) = end else {
+            return Err(Reply::error(503, "the machine kept publishing; retry"));
+        };
+        // What an interrupted removal left. A push that comes after this one uses later numbers.
+        let heads = self.list(&format!("heads/{machine}/")).await?;
+        let mut unused: Vec<String> = slots(&heads)
+            .filter(|slot| slot.generation < end)
+            .map(|slot| slot.key.to_string())
+            .collect();
         let mut removed = 0u64;
-        // Heads go first, so no search finds a head whose blobs are gone.
-        for prefix in [format!("heads/{machine}/"), format!("blobs/{machine}/")] {
-            for (key, bytes) in self.store.list(&prefix).await.map_err(internal)? {
-                self.store.delete(&key).await.map_err(internal)?;
+        for (key, bytes) in self.list(&blobs).await? {
+            if generation_of(key.split('/').nth(2).unwrap_or_default()) <= end {
                 removed += bytes;
+                unused.push(key);
             }
         }
+        self.delete_all(unused).await?;
         self.store.persist().await.map_err(internal)?;
         Ok(Reply::json(200, &serde_json::json!({ "bytes": removed })))
     }
+}
+
+/// Where a machine's sequence of heads stands.
+#[derive(Default)]
+struct Latest {
+    /// Zero for a machine that never published.
+    generation: u64,
+    /// `None` too when the sequence was closed.
+    head: Option<Head>,
+}
+
+impl Latest {
+    /// What the next head replaces, which is nothing but a number once the sequence was closed.
+    fn or_empty(self, machine: &str) -> Head {
+        self.head.unwrap_or_else(|| Head {
+            machine: machine.to_string(),
+            generation: self.generation,
+            ..Head::default()
+        })
+    }
+}
+
+/// The key of a head, taken apart.
+#[derive(Clone, Copy)]
+struct Slot<'a> {
+    key: &'a str,
+    machine: &'a str,
+    generation: u64,
+    closed: bool,
+}
+
+fn slots(keys: &[(String, u64)]) -> impl Iterator<Item = Slot<'_>> {
+    keys.iter().filter_map(|(key, bytes)| {
+        let (machine, generation) = key.strip_prefix("heads/")?.split_once('/')?;
+        Some(Slot {
+            key,
+            machine,
+            generation: generation.parse().ok()?,
+            closed: *bytes == CLOSED.len() as u64,
+        })
+    })
+}
+
+/// Each machine's newest head. Keys sort by zero-padded generation, so it comes last.
+fn newest(keys: &[(String, u64)]) -> BTreeMap<&str, Slot<'_>> {
+    slots(keys).map(|slot| (slot.machine, slot)).collect()
+}
+
+/// Whether `shared` folded exactly this head, not an earlier or later one of the same machine.
+fn holds(shared: &Head, head: &Head) -> bool {
+    origins(shared)
+        .any(|origin| origin == (head.machine.as_str(), head.generation, head.committed_at_ms))
+}
+
+/// Run all of them, a few at a time, then report the first failure if there was one.
+async fn in_batches<T, F: Future<Output = Result<T, Reply>>>(
+    tasks: impl Iterator<Item = F>,
+) -> Result<Vec<T>, Reply> {
+    let mut tasks = tasks.peekable();
+    let mut results = Vec::new();
+    while tasks.peek().is_some() {
+        results.extend(join_all(tasks.by_ref().take(PARALLEL_READS)).await);
+    }
+    results.into_iter().collect()
 }
 
 /// Every range a head points at, with a name for errors.
