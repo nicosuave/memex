@@ -128,6 +128,11 @@ impl Machine {
         Self { name, home, root }
     }
 
+    fn configure(&self, change: impl Fn(String) -> String) {
+        let config = self.root.join("config.toml");
+        fs::write(&config, change(fs::read_to_string(&config).unwrap())).unwrap();
+    }
+
     fn say(&self, session: &str, turn: usize, text: &str) {
         self.record(
             session,
@@ -1145,6 +1150,35 @@ fn the_daemon_uploads_when_things_go_quiet_and_when_it_stops() {
     assert!(at_start && when_quiet && indexed);
     assert!(stopped.success() && exit.success(), "{exit}");
     assert_eq!(reader.find("quokka").len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_daemon_uploads_new_tags_when_it_stops() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author
+        .configure(|config| format!("{config}flush_interval = \"1h\"\nflush_on_shutdown = true\n"));
+    author.say("mu", 1, "a mulgara from before");
+    let mut daemon = author
+        .command(&["daemon", "run", "--watch-mode", "poll"])
+        .args(["--poll-interval", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while reader.find("mulgara").is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    author.output(&["session", "tag", "add", "mu", "late"]);
+    let stopped = Command::new("kill")
+        .arg(daemon.id().to_string())
+        .status()
+        .unwrap();
+    assert!(stopped.success() && daemon.wait().unwrap().success());
+    assert_eq!(reader.sessions(&["--tag", "late"]).len(), 1);
 }
 
 fn contains(directory: &Path, needle: &[u8]) -> bool {

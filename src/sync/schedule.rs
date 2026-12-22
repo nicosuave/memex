@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How often to look whether an upload is due.
 const CHECK_INTERVAL: Duration = Duration::from_secs(10);
+/// How long after a failed upload to try again. Doubles each time, up to the usual interval.
+const RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Service managers kill a daemon that takes much longer to stop.
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(10);
 
@@ -50,7 +52,7 @@ impl Flush {
     }
 
     fn watches_index(&self) -> bool {
-        self.size.is_some() || self.idle.is_some() || self.on_shutdown
+        self.size.is_some() || self.idle.is_some()
     }
 }
 
@@ -72,8 +74,12 @@ type Files = Vec<(String, u64)>;
 /// What has been indexed but not uploaded.
 #[derive(Debug, Default)]
 struct Backlog {
-    /// The last upload's start and the index at that time.
+    /// When the last successful upload started, and the index at that time.
     uploaded: Option<(Instant, Files)>,
+    /// The same for the upload under way.
+    uploading: Option<(Instant, Files)>,
+    /// How many uploads have failed since one succeeded, and when the last did.
+    failed: Option<(u32, Instant)>,
     files: Files,
     changed_at: Option<Instant>,
 }
@@ -86,9 +92,19 @@ impl Backlog {
         }
     }
 
-    /// Failed uploads count too, so that they are not repeated at every check.
     fn started_upload(&mut self, now: Instant) {
-        self.uploaded = Some((now, self.files.clone()));
+        self.uploading = Some((now, self.files.clone()));
+    }
+
+    fn finished_upload(&mut self, succeeded: bool, now: Instant) {
+        let upload = self.uploading.take();
+        if succeeded {
+            self.uploaded = upload;
+            self.failed = None;
+        } else {
+            let failures = self.failed.map_or(0, |(failures, _)| failures);
+            self.failed = Some((failures.saturating_add(1), now));
+        }
     }
 
     fn is_pending(&self) -> bool {
@@ -98,6 +114,11 @@ impl Backlog {
     }
 
     fn is_due(&self, flush: &Flush, now: Instant) -> bool {
+        // Whatever made the failed upload due still does.
+        if let Some((failures, at)) = self.failed {
+            let delay = RETRY_DELAY.saturating_mul(2u32.saturating_pow(failures - 1));
+            return now.duration_since(at) >= delay.min(flush.interval);
+        }
         let Some((at, uploaded)) = &self.uploaded else {
             return true;
         };
@@ -168,7 +189,9 @@ impl SyncScheduler {
         let deadline = Instant::now() + SHUTDOWN_LIMIT;
         if self.flush(paths).is_some_and(|flush| flush.on_shutdown) {
             self.wait_for_upload(deadline);
-            if self.child.is_none() && self.backlog.is_pending() {
+            // Always, because tags and the like change without the index. An upload with
+            // nothing new writes nothing.
+            if self.child.is_none() {
                 self.upload();
                 self.wait_for_upload(deadline);
             }
@@ -186,13 +209,21 @@ impl SyncScheduler {
         let Some(child) = self.child.as_mut() else {
             return false;
         };
-        match child.try_wait() {
+        let succeeded = match child.try_wait() {
             Ok(None) => return true,
-            Ok(Some(status)) if status.success() => {}
-            Ok(Some(status)) => eprintln!("sync: scheduled push failed ({status})"),
-            Err(error) => eprintln!("sync: cannot poll scheduled push: {error}"),
-        }
+            Ok(Some(status)) => {
+                if !status.success() {
+                    eprintln!("sync: scheduled push failed ({status})");
+                }
+                status.success()
+            }
+            Err(error) => {
+                eprintln!("sync: cannot poll scheduled push: {error}");
+                false
+            }
+        };
         self.child = None;
+        self.backlog.finished_upload(succeeded, Instant::now());
         false
     }
 
@@ -217,19 +248,23 @@ impl SyncScheduler {
 
     fn upload(&mut self) {
         self.backlog.started_upload(Instant::now());
-        let mut command = match std::env::current_exe() {
-            Ok(executable) => Command::new(executable),
-            Err(error) => return eprintln!("sync: cannot locate memex executable: {error}"),
-        };
+        match self.start_push() {
+            Ok(child) => self.child = Some(child),
+            Err(error) => {
+                eprintln!("sync: cannot start scheduled push: {error}");
+                self.backlog.finished_upload(false, Instant::now());
+            }
+        }
+    }
+
+    fn start_push(&self) -> std::io::Result<Child> {
+        let mut command = Command::new(std::env::current_exe()?);
         // The daemon has just indexed, so the push only publishes.
         command.args(["--no-update-check", "sync", "push", "--no-index"]);
         if let Some(root) = &self.root {
             command.arg("--root").arg(root);
         }
-        match command.stdin(Stdio::null()).stdout(Stdio::null()).spawn() {
-            Ok(child) => self.child = Some(child),
-            Err(error) => eprintln!("sync: cannot start scheduled push: {error}"),
-        }
+        command.stdin(Stdio::null()).stdout(Stdio::null()).spawn()
     }
 
     pub fn stop(&mut self) {
@@ -291,6 +326,7 @@ mod tests {
         backlog.observe(files(&[5000]), start);
         assert!(backlog.is_due(&timed, start), "at startup");
         backlog.started_upload(start);
+        backlog.finished_upload(true, after(5));
         assert!(!backlog.is_due(&all, after(600)), "nothing is new");
         assert!(backlog.is_due(&all, after(3600)), "interval");
 
@@ -304,7 +340,38 @@ mod tests {
         assert!(!backlog.is_due(&timed, after(765)));
 
         backlog.started_upload(after(765));
+        backlog.finished_upload(true, after(766));
         backlog.observe(files(&[5900]), after(770));
         assert!(!backlog.is_due(&all, after(770)), "compaction adds nothing");
+    }
+
+    #[test]
+    fn a_failed_upload_is_repeated_soon_but_less_and_less_often() {
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let files = |bytes: u64| vec![("a.store".to_string(), bytes)];
+        let hourly = flush("1h", None, Some("1m")).unwrap();
+
+        let mut backlog = Backlog::default();
+        backlog.observe(files(1), start);
+        backlog.started_upload(start);
+        backlog.finished_upload(true, start);
+        backlog.observe(files(2), after(100));
+        assert!(backlog.is_due(&hourly, after(160)), "idle");
+        let mut now = 160;
+        for delay in [30, 60, 120, 240, 480, 960, 1920, 3600, 3600] {
+            backlog.started_upload(after(now));
+            backlog.finished_upload(false, after(now));
+            assert!(!backlog.is_due(&hourly, after(now + delay - 1)), "{delay}");
+            assert!(backlog.is_due(&hourly, after(now + delay)), "{delay}");
+            now += delay;
+        }
+        // Failing changed nothing about what still has to be uploaded.
+        assert!(backlog.is_pending());
+        backlog.started_upload(after(now));
+        backlog.finished_upload(true, after(now + 1));
+        assert!(!backlog.is_pending());
+        assert!(!backlog.is_due(&hourly, after(now + 3599)));
+        assert!(backlog.is_due(&hourly, after(now + 3600)), "interval");
     }
 }
