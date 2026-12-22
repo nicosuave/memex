@@ -48,7 +48,7 @@ This rewrites every LZ4 segment, smallest first, and publishes each one separate
 
 `memex index stats` says how many segments still use LZ4.
 
-Memex 0.41 and older refuse to open the index as soon as the first segment is published. Upgrade every process that uses it first, including the daemon and the desktop app. The command refuses to start while an older daemon is running, but it cannot check other processes. There is no way back except restoring a copy or rebuilding from transcripts.
+Memex 0.41 and older refuse to open the index as soon as the first segment is published. Upgrade every process that uses it first, including the daemon and the desktop app. The command refuses to start while a daemon that does not report zstd support is running, but it cannot check other processes. There is no way back except restoring a copy or rebuilding from transcripts.
 
 Trigram indexes belong to a segment, so run `memex index trigrams` again afterwards if you use them.
 

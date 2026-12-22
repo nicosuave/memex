@@ -3373,16 +3373,16 @@ fn stage_compaction(paths: &Paths) -> Result<(SearchIndex, SearchIndex)> {
     Ok((SearchIndex::open_or_create_for_ingest(&paths.index)?, base))
 }
 
-/// An older daemon would lose the index as soon as the first segment is published. Other
-/// processes and machines that share the index cannot be checked.
+/// A daemon without zstd support would lose the index as soon as the first segment is published.
+/// Other processes and machines that share the index cannot be checked.
 fn ensure_daemon_reads_zstd(paths: &Paths) -> Result<()> {
     if let Some(daemon) = crate::daemon_runtime::read(paths)? {
         anyhow::ensure!(
-            !is_newer_version(&daemon.version, env!("CARGO_PKG_VERSION")),
-            "the running daemon is memex {} and may not be able to open the recompressed index; \
-             restart it with this version ({}) first",
+            daemon.reads_zstd,
+            "the running daemon (memex {}, {}) cannot open a recompressed index; \
+             restart it with this build first",
             daemon.version,
-            env!("CARGO_PKG_VERSION")
+            daemon.executable.display()
         );
     }
     Ok(())
@@ -9881,7 +9881,7 @@ mod tests {
     }
 
     #[test]
-    fn recompression_waits_for_an_older_daemon_to_be_restarted() {
+    fn recompression_refuses_while_the_daemon_cannot_read_zstd() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::new(Some(temp.path().to_path_buf())).unwrap();
         SearchIndex::open_or_create_for_ingest(&paths.index)
@@ -9892,15 +9892,25 @@ mod tests {
         recompress().unwrap();
 
         let daemon = crate::daemon_runtime::DaemonRuntime::start(&paths).unwrap();
-        recompress().unwrap();
-
         let state = paths.state.join("daemon-runtime.json");
-        let mut info: serde_json::Value =
+        let info: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
-        info["version"] = "0.37.0".into();
-        std::fs::write(&state, info.to_string()).unwrap();
-        let error = recompress().unwrap_err().to_string();
-        assert!(error.contains("memex 0.37.0"), "{error}");
+        let recompress_with = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut info = info.clone();
+            change(&mut info);
+            std::fs::write(&state, info.to_string()).unwrap();
+            recompress()
+        };
+        recompress_with(&|_| {}).unwrap();
+        // Support decides, not the version: an older release may have it.
+        recompress_with(&|info| info["version"] = "0.0.1".into()).unwrap();
+        // A build of this very version from before the change does not mention it.
+        let error = recompress_with(&|info| {
+            info.as_object_mut().unwrap().remove("reads_zstd").unwrap();
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cannot open"), "{error}");
 
         drop(daemon);
         recompress().unwrap();
