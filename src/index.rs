@@ -20,7 +20,8 @@ use crate::types::{Record, RecordLinks, SourceFilter};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -275,7 +276,7 @@ pub struct SessionScopeKey {
     pub source_path: String,
 }
 
-type SessionScopeIdentity = (crate::types::SourceKind, String, String);
+pub(crate) type SessionScopeIdentity = (crate::types::SourceKind, String, String);
 
 struct DocIdCollector;
 
@@ -1671,6 +1672,49 @@ impl SearchIndex {
                 fast_session_identity: true,
             },
         )??))
+    }
+
+    /// The sessions with matching records, apart for each owner that `owner` names. `None` if
+    /// that takes reading stored records and `read_records` does not allow it.
+    pub(crate) fn session_scopes_by_owner<'a>(
+        &self,
+        options: &QueryOptions,
+        owner: impl Fn(DocAddress) -> &'a str,
+        read_records: bool,
+    ) -> Result<Option<HashMap<&'a str, HashSet<SessionScopeIdentity>>>> {
+        let searcher = self.reader()?.searcher();
+        let query = build_query(&self.fields, options, &self.index)?;
+        let collector = SessionScopeCollector {
+            fields: self.fields.clone(),
+            fast_session_identity: self.fields.source.is_some_and(|source| {
+                let schema = self.index.schema();
+                [source, self.fields.session_id, self.fields.source_path]
+                    .into_iter()
+                    .all(|field| schema.get_field_entry(field).is_fast())
+            }),
+        };
+        let mut collected: HashMap<(u32, &str), SessionScopeSegmentCollector> = HashMap::new();
+        for address in searcher.search(&query, &tantivy::collector::DocSetCollector)? {
+            let segment = match collected.entry((address.segment_ord, owner(address))) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let reader = searcher.segment_reader(address.segment_ord);
+                    let segment = collector.for_segment(address.segment_ord, reader)?;
+                    if !read_records
+                        && matches!(segment, SessionScopeSegmentCollector::Stored { .. })
+                    {
+                        return Ok(None);
+                    }
+                    entry.insert(segment)
+                }
+            };
+            segment.collect(address.doc_id, 0.0);
+        }
+        let mut scopes: HashMap<&str, HashSet<SessionScopeIdentity>> = HashMap::new();
+        for ((_, owner), segment) in collected {
+            scopes.entry(owner).or_default().extend(segment.harvest()?);
+        }
+        Ok(Some(scopes))
     }
 
     pub fn session_scope_has_matching_conversation_kind(

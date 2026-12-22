@@ -2,27 +2,11 @@
 //! that local history uses.
 
 use super::*;
+use crate::analytics::SessionRow;
+use crate::index::SessionScopeIdentity;
 use crate::sync::{Depot, DepotIndex, SyncTarget, with_depot};
 use crate::transfer::{TransferOptions, TransferResult};
-
-/// The machines that published each record of a search. Usually one, but machines can hold
-/// copies of the same transcript.
-pub(super) type Labels = HashMap<LabelKey, Vec<String>>;
-type LabelKey = (crate::types::SourceKind, String, String, u64);
-
-fn label_key(record: &Record) -> LabelKey {
-    (
-        record.source,
-        record.session_id.clone(),
-        record.source_path.clone(),
-        record.doc_id,
-    )
-}
-
-/// Identical copies get one machine each.
-pub(super) fn take_label(labels: &mut Labels, record: &Record) -> Option<String> {
-    labels.get_mut(&label_key(record))?.pop()
-}
+use crate::usage::HourlyUsage;
 
 /// `sync/<name>` asks for one machine.
 fn only(machine: &MachineConfig) -> Option<&str> {
@@ -34,7 +18,7 @@ pub(super) fn search(
     config: &UserConfig,
     machine: &MachineConfig,
     spec: &SearchSpec,
-) -> Result<(Vec<(f32, Record)>, Labels)> {
+) -> Result<Vec<LocatedRecord>> {
     with_depot(paths, &config.sync, only(machine), |depot| {
         search_depot(depot, config, spec)
     })
@@ -124,7 +108,10 @@ fn answer_from(
             version: env!("CARGO_PKG_VERSION").to_string(),
         }),
         RpcOperation::Search { spec } => Ok(RpcPayload::Records {
-            records: search_depot(depot, config, &spec)?.0,
+            records: search_depot(depot, config, &spec)?
+                .into_iter()
+                .map(|hit| (hit.score, hit.record))
+                .collect(),
         }),
         RpcOperation::Recent {
             limit,
@@ -219,35 +206,22 @@ fn answer_from(
         RpcOperation::Projects { .. } | RpcOperation::SessionActivity { .. } => {
             handle_rpc(depot.catalog()?, config, operation)
         }
-        RpcOperation::SessionCount { request, query } => {
-            let indexes = query.is_some().then(|| search_indexes(depot)).transpose()?;
-            Ok(RpcPayload::SessionCount {
-                count: crate::cli::collect_session_count_over(
-                    depot.catalog()?,
-                    request,
-                    query,
-                    indexes.as_deref(),
-                )?,
-            })
-        }
-        RpcOperation::HomeActivity { request, now } => {
-            let hourly = match request.metric {
-                crate::web::ActivityMetric::Sessions => None,
-                crate::web::ActivityMetric::Tokens => Some(depot.usage()?),
-            };
-            let indexes = (!request.query.is_empty())
-                .then(|| search_indexes(depot))
-                .transpose()?;
-            Ok(RpcPayload::HomeActivity {
-                activity: crate::web::raw_activity_payload_over(
-                    depot.catalog()?,
-                    &request,
-                    now,
-                    indexes.as_deref(),
-                    hourly,
-                )?,
-            })
-        }
+        RpcOperation::SessionCount { request, query } => Ok(RpcPayload::SessionCount {
+            count: crate::cli::collect_session_count_over(
+                depot.catalog()?,
+                request,
+                query,
+                Some(depot),
+            )?,
+        }),
+        RpcOperation::HomeActivity { request, now } => Ok(RpcPayload::HomeActivity {
+            activity: crate::web::raw_activity_payload_over(
+                depot.catalog()?,
+                &request,
+                now,
+                Some(depot),
+            )?,
+        }),
         RpcOperation::Usage { spec } => {
             let mut report = usage_report(&hourly_query(depot, &spec)?)?;
             if spec.include_events {
@@ -277,15 +251,84 @@ fn answer_from(
     }
 }
 
-fn search_indexes(depot: &Depot) -> Result<Vec<&SearchIndex>> {
-    let indexes = depot.indexes()?.iter();
-    Ok(indexes.map(|shared| &shared.index).collect())
+/// A question about the published usage that `spec` selects.
+pub(crate) fn hourly_query(depot: &Depot, spec: &UsageSpec) -> Result<UsageQuery> {
+    let kind = spec.kind.unwrap_or_default();
+    let project = match &spec.project {
+        Some(project) if has_moved_sessions(depot)? => Some(project.as_str()),
+        _ => None,
+    };
+    let any_kind = matches!(kind, SessionKindFilter::All | SessionKindFilter::Regular);
+    let listed = (project.is_some() || !any_kind)
+        .then(|| {
+            catalog_store(depot)?
+                .without_titles()
+                .query_sessions_filtered(
+                    spec.source,
+                    None,
+                    project,
+                    spec.project_grouping,
+                    Some(kind),
+                    None,
+                )
+        })
+        .transpose()?;
+    let listed = listed.as_ref().map(|sessions| {
+        let key = |session: &'_ SessionRow| {
+            (
+                session.machine.clone().unwrap_or_default(),
+                session.source.label().to_string(),
+                session.session_id.clone(),
+            )
+        };
+        sessions.iter().map(key).collect::<HashSet<_>>()
+    });
+    // `UsageQuery` cannot tell machines apart, so everything about sessions is settled here.
+    let mut query = usage_query(
+        depot.catalog()?,
+        &UsageSpec {
+            project: spec.project.clone().filter(|_| project.is_none()),
+            session_keys: None,
+            kind: Some(kind).filter(|kind| *kind == SessionKindFilter::All),
+            ..spec.clone()
+        },
+    )?;
+    let wanted = wanted_usage(spec, listed.as_ref());
+    query.hourly = Some(depot.usage(wanted)?);
+    Ok(query)
 }
 
-fn hourly_query(depot: &Depot, spec: &UsageSpec) -> Result<UsageQuery> {
-    let mut query = usage_query(depot.catalog()?, spec)?;
-    query.hourly = Some(depot.usage()?);
-    Ok(query)
+/// Which hours of which machine belong to the sessions of `spec`, and to the `listed` ones, as
+/// (machine, source, session id).
+fn wanted_usage<'a>(
+    spec: &'a UsageSpec,
+    listed: Option<&'a HashSet<(String, String, String)>>,
+) -> impl Fn(&str, &HourlyUsage) -> bool + 'a {
+    let on_any_machine: Option<HashSet<_>> = spec
+        .session_keys
+        .as_ref()
+        .map(|keys| keys.iter().cloned().collect());
+    let on_their_machine: Option<HashSet<_>> = spec
+        .machine_session_keys
+        .as_ref()
+        .map(|keys| keys.iter().cloned().collect());
+    move |machine, hour| {
+        if listed.is_none() && on_any_machine.is_none() && on_their_machine.is_none() {
+            return true;
+        }
+        let Some(session_id) = &hour.session_id else {
+            return false;
+        };
+        let session = (hour.source.clone(), session_id.clone());
+        let on = |machine: String| (machine, hour.source.clone(), session_id.clone());
+        listed.is_none_or(|keys| keys.contains(&on(machine.to_string())))
+            && on_any_machine
+                .as_ref()
+                .is_none_or(|keys| keys.contains(&session))
+            && on_their_machine
+                .as_ref()
+                .is_none_or(|keys| keys.contains(&on(crate::sync::machine_id(machine))))
+    }
 }
 
 /// Name each listed session's machine the way `--machine` takes it. How to resume the session
@@ -312,64 +355,196 @@ fn first<T>(depot: &Depot, read: impl Fn(&SearchIndex) -> Result<T>) -> Result<T
     Err(failure)
 }
 
+/// Sessions that the catalog selects, by machine: two machines can have the same session in
+/// different directories and projects.
+struct CatalogScope(HashMap<String, HashSet<SessionScopeKey>>);
+
+impl CatalogScope {
+    fn contains(&self, machine: &str, key: &SessionScopeKey) -> bool {
+        self.0.get(machine).is_some_and(|keys| keys.contains(key))
+    }
+
+    fn has_record(&self, machine: &str, record: &Record) -> bool {
+        let key = SessionScopeKey {
+            source: record.source,
+            session_id: record.session_id.clone(),
+            source_path: record.source_path.clone(),
+        };
+        self.contains(machine, &key)
+    }
+
+    /// The sessions of all machines together, for the index to search in.
+    fn keys(&self) -> Vec<SessionScopeKey> {
+        let keys: HashSet<_> = self.0.values().flatten().cloned().collect();
+        keys.into_iter().collect()
+    }
+}
+
+fn catalog_store(depot: &Depot) -> Result<AnalyticsStore> {
+    AnalyticsStore::open_read_only(analytics_path(&depot.catalog()?.state))
+}
+
+/// Whether any session was moved to another project. The index still has the old one.
+fn has_moved_sessions(depot: &Depot) -> Result<bool> {
+    // The catalog is only fetched if someone changed something.
+    Ok(depot.has_edits()? && catalog_store(depot)?.has_project_assignments()?)
+}
+
 fn search_depot(
     depot: &Depot,
     config: &UserConfig,
     spec: &SearchSpec,
-) -> Result<(Vec<(f32, Record)>, Labels)> {
+) -> Result<Vec<LocatedRecord>> {
     let mut options = spec.query_options();
     // Most searches need only the index, so the session catalog is fetched on demand.
-    let regrouped = spec
-        .project_grouping
-        .is_some_and(|grouping| grouping != ProjectGrouping::Flat);
-    let catalog = spec.cwd.is_some() || !spec.tags.is_empty() || regrouped;
-    if catalog {
-        let store = AnalyticsStore::open_read_only(analytics_path(&depot.catalog()?.state))?
-            .with_tags(spec.tags.clone());
-        resolve_scope(Some(&store), spec, &mut options)?;
-    }
+    let grouping = spec.project_grouping.unwrap_or(ProjectGrouping::Flat);
+    let catalog_projects = grouping != ProjectGrouping::Flat || has_moved_sessions(depot)?;
+    let project = options.project.take_if(|_| catalog_projects);
+    let scope = if project.is_some() || spec.cwd.is_some() || !spec.tags.is_empty() {
+        let store = catalog_store(depot)?.with_tags(spec.tags.clone());
+        let mut scope: HashMap<String, HashSet<SessionScopeKey>> = HashMap::new();
+        for (machine, key) in
+            store.query_machine_search_scopes(project.as_deref(), grouping, spec.cwd.as_deref())?
+        {
+            scope.entry(machine).or_default().insert(key);
+        }
+        let scope = CatalogScope(scope);
+        let mut keys = scope.keys();
+        if let Some(existing) = &options.session_scope {
+            keys.retain(|key| existing.contains(key));
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        options.session_scope = Some(keys);
+        Some(scope)
+    } else {
+        None
+    };
+    let accept = |machine: &str, record: &Record| {
+        scope
+            .as_ref()
+            .is_none_or(|scope| scope.has_record(machine, record))
+    };
     let indexes = depot.indexes()?;
     let hits = match spec.mode {
         SearchMode::Semantic | SearchMode::Hybrid if !spec.query.trim().is_empty() => {
-            meaning_hits(depot, indexes, config, spec, &options)?
+            meaning_hits(depot, indexes, config, spec, &options, &accept)?
         }
         _ => None,
     };
-    let hits = match hits {
+    let mut hits = match hits {
         Some(hits) => hits,
         // As on any machine without vectors, words still find something.
-        None => word_hits(indexes, &options, spec.multi_query_origin)?,
+        None => word_hits(indexes, &options, spec.multi_query_origin, &accept)?,
     };
-    let mut labels = Labels::new();
-    let mut results = Vec::with_capacity(hits.len());
-    for (score, machine, record) in hits {
-        labels.entry(label_key(&record)).or_default().push(machine);
-        results.push((score, record));
+    finish_ranking(&mut hits, spec, &options);
+    if catalog_projects {
+        let store = catalog_store(depot)?;
+        for hit in &mut hits {
+            if let Some(project) = store.project_on_machine(&hit.machine, &hit.record, grouping)? {
+                hit.record.project = project;
+            }
+        }
     }
-    finish_ranking(&mut results, spec, &options);
-    if catalog {
-        apply_project_grouping(depot.catalog()?, &mut results, spec.project_grouping);
+    spec.abbreviate(&mut hits);
+    for hit in &mut hits {
+        hit.machine = crate::sync::machine_id(&hit.machine);
     }
-    spec.abbreviate(&mut results);
-    Ok((results, labels))
+    Ok(hits)
 }
 
-type Hit = (f32, String, Record);
+/// Whether a search wants a machine's record. Filters on the record itself are not its business.
+type Accept<'a> = &'a (dyn Fn(&str, &Record) -> bool + Sync);
+
+fn hit(score: f32, machine: &str, record: Record) -> LocatedRecord {
+    LocatedRecord {
+        machine: machine.to_string(),
+        score,
+        record,
+        rollup: None,
+    }
+}
 
 fn word_hits(
     indexes: &[DepotIndex],
     options: &QueryOptions,
     multi_query_origin: Option<SessionKindFilter>,
-) -> Result<Vec<Hit>> {
+    accept: Accept,
+) -> Result<Vec<LocatedRecord>> {
     let mut hits = Vec::new();
     for shared in indexes {
-        for (score, address, record) in shared.index.search_located(options, multi_query_origin)? {
-            hits.push((score, shared.machine(address).to_string(), record));
+        let mut asked = options.clone();
+        loop {
+            let found = shared.index.search_located(&asked, multi_query_origin)?;
+            let complete = found.len() < asked.limit;
+            let mut accepted: Vec<_> = found
+                .into_iter()
+                .map(|(score, address, record)| hit(score, shared.machine(address), record))
+                .filter(|hit| accept(&hit.machine, &hit.record))
+                .collect();
+            if complete || accepted.len() >= options.limit {
+                hits.append(&mut accepted);
+                break;
+            }
+            // The same sessions on machines that were not asked about took some of the places.
+            asked.limit *= 2;
         }
     }
-    hits.sort_by(|left, right| right.0.total_cmp(&left.0));
+    hits.sort_by(|left, right| right.score.total_cmp(&left.score));
     hits.truncate(options.limit);
     Ok(hits)
+}
+
+/// Each machine's sessions with records that `options` match, or `None` if finding them takes
+/// reading records and `read_records` does not allow it.
+pub(crate) fn matching_sessions(
+    depot: &Depot,
+    options: &QueryOptions,
+    read_records: bool,
+) -> Result<Option<HashMap<String, HashSet<SessionScopeIdentity>>>> {
+    let mut options = options.clone();
+    let project = match &options.project {
+        Some(_) if has_moved_sessions(depot)? => options.project.take(),
+        _ => None,
+    };
+    let in_project = project
+        .map(|project| {
+            catalog_store(depot)?.query_machine_search_scopes(
+                Some(&project),
+                ProjectGrouping::Flat,
+                None,
+            )
+        })
+        .transpose()?
+        .map(|sessions| sessions.into_iter().collect::<HashSet<_>>());
+    let mut found: HashMap<String, HashSet<SessionScopeIdentity>> = HashMap::new();
+    for shared in depot.indexes()? {
+        let owner = |address| shared.machine(address);
+        let Some(matching) = shared
+            .index
+            .session_scopes_by_owner(&options, owner, read_records)?
+        else {
+            return Ok(None);
+        };
+        for (machine, sessions) in matching {
+            let found = found.entry(machine.to_string()).or_default();
+            found.extend(sessions);
+        }
+    }
+    if let Some(in_project) = in_project {
+        for (machine, sessions) in &mut found {
+            sessions.retain(|(source, session_id, source_path)| {
+                let key = SessionScopeKey {
+                    source: *source,
+                    session_id: session_id.clone(),
+                    source_path: source_path.clone(),
+                };
+                in_project.contains(&(machine.clone(), key))
+            });
+        }
+    }
+    Ok(Some(found))
 }
 
 /// Semantic or hybrid hits, or `None` when no machine published vectors.
@@ -379,7 +554,8 @@ fn meaning_hits(
     config: &UserConfig,
     spec: &SearchSpec,
     options: &QueryOptions,
-) -> Result<Option<Vec<Hit>>> {
+    accept: Accept,
+) -> Result<Option<Vec<LocatedRecord>>> {
     let published = depot.vectors()?;
     if published.is_empty() {
         return Ok(None);
@@ -389,7 +565,7 @@ fn meaning_hits(
         _ => spec.limit,
     };
     let runtime = config.resolve_embed_runtime()?;
-    let mut nearest: Vec<Hit> = Vec::new();
+    let mut nearest: Vec<LocatedRecord> = Vec::new();
     for vectors in &published {
         let model = match &vectors.model {
             Some(model) => crate::embed::ModelChoice::parse(model)?,
@@ -403,10 +579,10 @@ fn meaning_hits(
             .next()
             .ok_or_else(|| anyhow!("embedding missing"))?;
         nearest.extend(nearest_records(
-            vectors, indexes, &embedding, wanted, options,
+            vectors, indexes, &embedding, wanted, options, accept,
         )?);
     }
-    nearest.sort_by(|left, right| right.0.total_cmp(&left.0));
+    nearest.sort_by(|left, right| right.score.total_cmp(&left.score));
     nearest.truncate(wanted);
     if spec.mode == SearchMode::Semantic {
         return Ok(Some(nearest));
@@ -415,14 +591,15 @@ fn meaning_hits(
         limit: wanted,
         ..options.clone()
     };
-    let words = word_hits(indexes, &deeper, None)?;
-    let mut fused: HashMap<(String, u64), Hit> = HashMap::new();
+    let words = word_hits(indexes, &deeper, None, accept)?;
+    let mut fused: HashMap<(String, u64), LocatedRecord> = HashMap::new();
     for ranking in [words, nearest] {
-        for (rank, (_, machine, record)) in ranking.into_iter().enumerate() {
-            let entry = fused
-                .entry((machine.clone(), record.doc_id))
-                .or_insert((0.0, machine, record));
-            entry.0 += 1.0 / (RRF_K + rank as f32 + 1.0);
+        for (rank, mut hit) in ranking.into_iter().enumerate() {
+            hit.score = 0.0;
+            let fused = fused
+                .entry((hit.machine.clone(), hit.record.doc_id))
+                .or_insert(hit);
+            fused.score += 1.0 / (RRF_K + rank as f32 + 1.0);
         }
     }
     Ok(Some(fused.into_values().collect()))
@@ -435,7 +612,8 @@ fn nearest_records(
     embedding: &[f32],
     limit: usize,
     options: &QueryOptions,
-) -> Result<Vec<Hit>> {
+    accept: Accept,
+) -> Result<Vec<LocatedRecord>> {
     /// Selective filters stop here instead of reading every record over the network.
     const MAX_CANDIDATES: usize = 2_000;
     const BATCH: usize = 64;
@@ -446,8 +624,11 @@ fn nearest_records(
         crate::index::in_parallel(32, batch, |(distance, machine, doc_id)| {
             for shared in indexes {
                 for (address, record) in shared.index.located_by_doc_id(*doc_id)? {
-                    if shared.machine(address) == *machine && matches_filters(&record, options) {
-                        let hit = (1.0 / (1.0 + distance), machine.to_string(), record);
+                    if shared.machine(address) == *machine
+                        && matches_filters(&record, options)
+                        && accept(machine, &record)
+                    {
+                        let hit = hit(1.0 / (1.0 + distance), machine, record);
                         found.lock().unwrap_or_else(|e| e.into_inner()).push(hit);
                     }
                 }
@@ -459,7 +640,7 @@ fn nearest_records(
             break;
         }
     }
-    hits.sort_by(|left, right| right.0.total_cmp(&left.0));
+    hits.sort_by(|left, right| right.score.total_cmp(&left.score));
     hits.truncate(limit);
     Ok(hits)
 }
@@ -484,4 +665,42 @@ fn session_page(depot: &Depot, request: &SessionPageRequest) -> Result<SessionPa
         }
         Ok(page)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_is_picked_by_the_machine_of_a_session() {
+        let spec: UsageSpec = serde_json::from_value(serde_json::json!({
+            "project_grouping": "flat", "cost_mode": "source",
+            "include_events": false, "memo_ttl_ms": 0,
+        }))
+        .unwrap();
+        let picked = |spec: &UsageSpec, listed: Option<&HashSet<_>>| {
+            let wanted = wanted_usage(spec, listed);
+            let hour = |session_id: Option<&str>| HourlyUsage {
+                source: "claude".into(),
+                session_id: session_id.map(str::to_string),
+                ..HourlyUsage::default()
+            };
+            [
+                wanted("one", &hour(Some("shared"))),
+                wanted("two", &hour(Some("shared"))),
+                wanted("one", &hour(None)),
+            ]
+        };
+        assert_eq!(picked(&spec, None), [true; 3]);
+        let key = |machine: &str| (machine.into(), "claude".into(), "shared".into());
+        // A session found on one machine does not stand for its namesake on another.
+        let found = UsageSpec {
+            machine_session_keys: Some(vec![key("sync/one"), key("local")]),
+            ..spec.clone()
+        };
+        assert_eq!(picked(&found, None), [true, false, false]);
+        let listed = HashSet::from([key("two")]);
+        assert_eq!(picked(&spec, Some(&listed)), [false, true, false]);
+        assert_eq!(picked(&found, Some(&listed)), [false; 3]);
+    }
 }

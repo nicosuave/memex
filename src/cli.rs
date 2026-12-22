@@ -6248,12 +6248,12 @@ pub(crate) fn collect_session_count(
     collect_session_count_over(paths, request, query, None)
 }
 
-/// Count sessions listed under `paths`, with `query` looked up in `indexes` instead of there.
+/// Count sessions listed under `paths`, with `query` looked up in `depot` instead of there.
 pub(crate) fn collect_session_count_over(
     paths: &Paths,
     request: SessionsRequest,
     query: Option<String>,
-    indexes: Option<&[&SearchIndex]>,
+    depot: Option<&crate::sync::Depot>,
 ) -> Result<SessionCount> {
     let source = parse_source_filter(request.source)?;
     let since = parse_ts_millis(request.since)?;
@@ -6266,20 +6266,12 @@ pub(crate) fn collect_session_count_over(
         if !request.tags.is_empty() {
             return Err(anyhow!("--query count does not support --tag"));
         }
-        let own;
-        let indexes = match indexes {
-            Some(indexes) => indexes,
-            None if SearchIndex::exists(&paths.index) => {
-                own = SearchIndex::open_or_create(&paths.index)?;
-                &[&own]
-            }
-            None => {
-                return Ok(SessionCount {
-                    total: None,
-                    reason: Some("search index unavailable".into()),
-                });
-            }
-        };
+        if depot.is_none() && !SearchIndex::exists(&paths.index) {
+            return Ok(SessionCount {
+                total: None,
+                reason: Some("search index unavailable".into()),
+            });
+        }
         let options = QueryOptions {
             query,
             project: request.project,
@@ -6292,27 +6284,34 @@ pub(crate) fn collect_session_count_over(
             until: None,
             limit: 1,
         };
-        let mut scopes = HashSet::new();
-        for index in indexes {
-            let Some(matching) = index.fast_session_scopes_matching_query(&options)? else {
-                return Ok(SessionCount {
-                    total: None,
-                    reason: Some("index lacks fast session identity fields".into()),
-                });
-            };
-            scopes.extend(matching);
-        }
-        if let Some(path) = request.source_path {
-            scopes.retain(|scope| scope.2 == path);
-        }
-        if let Some(profile) = &request.profile {
-            scopes.retain(|(source, _, path)| {
-                crate::analytics::session_profile(*source, path).as_ref() == Some(profile)
-            });
-        }
-        if scopes.is_empty() || kind == crate::analytics::SessionKindFilter::All {
+        // Kept apart by machine, because two can have the same session.
+        let matching: Option<Vec<_>> = match depot {
+            Some(depot) => crate::machine::matching_sessions(depot, &options, false)?
+                .map(|found| found.into_iter().map(|(on, s)| (Some(on), s)).collect()),
+            None => SearchIndex::open_or_create(&paths.index)?
+                .fast_session_scopes_matching_query(&options)?
+                .map(|sessions| vec![(None, sessions)]),
+        };
+        let Some(mut matching) = matching else {
             return Ok(SessionCount {
-                total: Some(scopes.len() as u64),
+                total: None,
+                reason: Some("index lacks fast session identity fields".into()),
+            });
+        };
+        for (_, scopes) in &mut matching {
+            if let Some(path) = &request.source_path {
+                scopes.retain(|scope| scope.2 == *path);
+            }
+            if let Some(profile) = &request.profile {
+                scopes.retain(|(source, _, path)| {
+                    crate::analytics::session_profile(*source, path).as_ref() == Some(profile)
+                });
+            }
+        }
+        let found = matching.iter().map(|(_, scopes)| scopes.len() as u64).sum();
+        if found == 0 || kind == crate::analytics::SessionKindFilter::All {
+            return Ok(SessionCount {
+                total: Some(found),
                 reason: None,
             });
         }
@@ -6325,7 +6324,11 @@ pub(crate) fn collect_session_count_over(
                 });
             }
         };
-        let total = store.count_session_scopes(&scopes, kind)?;
+        let mut total = Some(0);
+        for (machine, scopes) in &matching {
+            let count = store.count_session_scopes(machine.as_deref(), scopes, kind)?;
+            total = total.zip(count).map(|(total, count)| total + count);
+        }
         Ok(SessionCount {
             total,
             reason: total

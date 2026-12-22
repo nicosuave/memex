@@ -256,6 +256,25 @@ impl Machine {
             .collect()
     }
 
+    /// How many synced sessions `filters` accept.
+    fn count(&self, filters: &[&str]) -> Value {
+        let count = ["sessions", "--machine", "sync", "--count"];
+        self.run(&[&count, filters, &["--format", "json"]].concat())[0]["total"].clone()
+    }
+
+    /// The total of a chart of all synced activity that `filters` accept.
+    fn charted(&self, metric: &str, filters: &[&str]) -> u64 {
+        let chart = ["activity", "--machine", "sync", "--range", "all"];
+        let format = ["--metric", metric, "--format", "json"];
+        let chart = self.run(&[&chart, filters, &format].concat());
+        let points = chart[0]["points"].as_array();
+        points
+            .unwrap_or_else(|| panic!("{chart:?}"))
+            .iter()
+            .map(|point| point["value"].as_u64().unwrap())
+            .sum()
+    }
+
     fn push(&self) -> Value {
         self.run(&["sync", "push"]).remove(0)
     }
@@ -509,6 +528,79 @@ fn results_name_their_machine_and_can_be_limited_to_it() {
     assert!(unknown.contains("no machine named 'nobody'"), "{unknown}");
 }
 
+/// Two machines with a session of the same id at the same path, but each with its own message,
+/// directory and token usage.
+fn namesakes(depot: &Depot, said: [&str; 2]) -> [Machine; 2] {
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    let usage = format!("token_usage = true\n{REDACTED}");
+    let mut tokens = 90;
+    let mut said = said.iter();
+    ["one", "two"].map(|name| {
+        let transcript = home.path().join(".claude/projects/-tmp-sync/twin.jsonl");
+        let _ = fs::remove_file(transcript);
+        let machine = Machine::at(home.clone(), depot, name, "push", &usage);
+        machine.record(
+            "twin",
+            json!({
+                "type": "user",
+                "uuid": "twin-1",
+                "parentUuid": Value::Null,
+                "sessionId": "twin",
+                "isSidechain": false,
+                "cwd": format!("/srv/{name}"),
+                "timestamp": "2026-07-26T17:00:01Z",
+                "message": { "content": said.next().unwrap() }
+            }),
+        );
+        machine.reply("twin", 2, "understood", tokens);
+        machine.push();
+        tokens += 900;
+        machine
+    })
+}
+
+#[test]
+fn namesakes_on_two_machines_are_not_mixed_up() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let [one, two] = namesakes(&depot, ["koala alpha", "koala bravo"]);
+    let alpha = (one.id(), "koala alpha".to_string());
+    let bravo = (two.id(), "koala bravo".to_string());
+
+    let mut hits = reader.hits(&["koala", "--machine", "sync"]);
+    hits.sort();
+    assert_eq!(hits, [alpha.clone(), bravo.clone()]);
+    for (word, expected) in [("alpha", &alpha), ("bravo", &bravo)] {
+        let hits = reader.hits(&[word, "--machine", "sync", "--limit", "1"]);
+        assert_eq!(hits, [expected.clone()]);
+    }
+    // Only one of them ran there, although the index has both under the same name.
+    for (directory, expected) in [("/srv/one", &alpha), ("/srv/two", &bravo)] {
+        let hits = reader.hits(&["koala", "--machine", "sync", "--cwd", directory]);
+        assert_eq!(hits, [expected.clone()], "{directory}");
+    }
+}
+
+#[test]
+fn activity_is_counted_on_the_machine_it_happened_on() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let _machines = namesakes(&depot, ["an echidna and a brolga", "a second brolga"]);
+    // (sessions counted, sessions charted, tokens charted)
+    let seen = |query: &str| {
+        let filters = ["--query", query];
+        (
+            reader.count(&filters),
+            reader.charted("sessions", &filters),
+            reader.charted("tokens", &filters),
+        )
+    };
+    assert_eq!(seen("echidna"), (json!(1), 1, 100));
+    assert_eq!(seen("brolga"), (json!(2), 2, 1100));
+    assert_eq!(seen("second"), (json!(1), 1, 1000));
+    assert_eq!(seen("cassowary"), (json!(0), 0, 0));
+}
+
 #[test]
 fn memories_and_sql_are_not_asked_of_synced_machines() {
     let depot = Depot::start();
@@ -568,6 +660,66 @@ fn memories_and_sql_are_not_asked_of_synced_machines() {
             assert!(refused.contains("'sync' does not support SQL"), "{refused}");
         }
     }
+}
+
+#[test]
+fn a_moved_session_is_found_under_its_new_project_only() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "full", REDACTED);
+    let usage = format!("token_usage = true\n{REDACTED}");
+    let author = Machine::new(&depot, "author", "push", &usage);
+    author.say("psi", 1, "the wombat that moves");
+    author.reply("psi", 2, "moving", 90);
+    author.say("omega", 1, "the wombat that stays");
+    author.push();
+
+    // (project, session) of every hit.
+    let hits = |filters: &[&str]| {
+        let search = ["search", "wombat", "--machine", "sync", "--format", "jsonl"];
+        let mut hits: Vec<_> = reader
+            .run(&[&search[..], filters].concat())
+            .iter()
+            .map(|hit| {
+                let text = |name: &str| hit[name].as_str().unwrap().to_string();
+                (text("project"), text("session_id"))
+            })
+            .collect();
+        hits.sort();
+        hits
+    };
+    let old = hits(&[])[0].0.clone();
+    let stays = (old.clone(), "omega".to_string());
+    assert_eq!(
+        hits(&["--project", &old]),
+        [stays.clone(), (old.clone(), "psi".into())]
+    );
+
+    let set_project = [
+        "session",
+        "set-project",
+        "psi",
+        "NewName",
+        "--machine",
+        "sync",
+    ];
+    reader.run(&set_project);
+    let moved = ("NewName".to_string(), "psi".to_string());
+    assert_eq!(hits(&["--project", "NewName"]), [moved.clone()]);
+    assert_eq!(hits(&["--project", &old]), [stays.clone()]);
+    assert_eq!(hits(&[]), [moved, stays]);
+
+    let seen = |project: &str| {
+        let filters = ["--project", project];
+        let queried = [&filters[..], &["--query", "wombat"]].concat();
+        (
+            reader.count(&queried),
+            reader.charted("sessions", &queried),
+            reader.charted("tokens", &queried),
+            reader.charted("tokens", &filters),
+        )
+    };
+    assert_eq!(seen("NewName"), (json!(1), 1, 100, 100));
+    assert_eq!(seen(&old), (json!(1), 1, 0, 0));
 }
 
 #[test]
@@ -634,43 +786,11 @@ fn session_lists_tags_and_usage_are_shared() {
     assert_eq!(tokens(&author.id()), 810);
     assert_eq!(author.push()["writes"], 0);
 
-    let count = |filters: &[&str]| {
-        let count = [
-            "sessions",
-            "--machine",
-            "sync",
-            "--count",
-            "--format",
-            "json",
-        ];
-        reader.run(&[&count, filters].concat())[0]["total"].clone()
-    };
     assert_eq!(
-        (count(&[]), count(&["--query", "pademelon"])),
+        (reader.count(&[]), reader.count(&["--query", "pademelon"])),
         (json!(2), json!(1))
     );
-    let charted = |metric: &str, query: &str| -> u64 {
-        let chart = reader.run(&[
-            "activity",
-            "--machine",
-            "sync",
-            "--metric",
-            metric,
-            "--range",
-            "all",
-            "--query",
-            query,
-            "--format",
-            "json",
-        ]);
-        let points = chart[0]["points"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{chart:?}"));
-        points
-            .iter()
-            .map(|point| point["value"].as_u64().unwrap())
-            .sum()
-    };
+    let charted = |metric: &str, query: &str| reader.charted(metric, &["--query", query]);
     assert_eq!((charted("sessions", ""), charted("tokens", "")), (2, 810));
     assert_eq!(
         (

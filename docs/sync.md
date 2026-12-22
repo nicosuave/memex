@@ -107,7 +107,8 @@ memex sync remove old-laptop
 
 Results name the machine they came from as `sync/<machine>`, and that name works wherever
 Memex takes `--machine`. Searches, sessions, activity, usage, and filters by directory, tag and
-project all work. Semantic and hybrid searches cover the machines that have embeddings.
+project all work. If two machines have the same session, each copy keeps its own contents,
+directory, project and usage. Semantic and hybrid searches cover the machines that have embeddings.
 
 Tag a synced session, or move it to another project, from any machine with a `full` token:
 
@@ -116,7 +117,8 @@ memex session tag add <session> release --machine sync
 memex session set-project <session> website --machine sync/sandbox-7
 ```
 
-You see the change at once. Other machines see it after this one's next push, and the session's
+You see the change at once: a moved session is searched, counted and shown under its new project
+only. Other machines see it after this one's next push, and the session's
 own machine also applies it to its local lists. If two machines change the same tag or project,
 the later change wins, even if one was offline. Your machines all keep every change, so tags
 survive the loss of the machine that made them, and a new machine gets them with its first push.
