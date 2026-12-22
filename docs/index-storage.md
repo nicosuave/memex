@@ -24,6 +24,34 @@ Incremental indexing appends segments. Background compaction excludes the three 
 
 The merge runs outside the ingest lease. Before publication, the compactor takes the lease again and checks the inputs against the latest generation. If a refresh only appended segments or changed other segments, the compactor keeps those changes and publishes the completed merge. If a merge input changed, it discards the stale output and marks compaction for retry.
 
+### Deleted documents
+
+A deletion only marks the document. Its bytes stay in the segment until a merge rewrites it, and peer merging can miss a segment indefinitely: a segment that is mostly deleted keeps its original size, so a multi-gigabyte one may never have four peers within a factor of two. On one 17.8 GB index, two such segments held 71% of all deleted documents and 4.45 GB.
+
+When no peer group is due, background compaction therefore rewrites one segment on its own if at least 30% of its documents are deleted and that share of its size is at least 32 MiB. The three-largest and 5% exclusions do not apply. If several qualify, the one with the fewest live documents goes first. A rewritten segment has no deletions left and must lose 30% again before its next rewrite, so each reclaimed document costs copying at most 7/3 live ones, also in the largest segment. Between rewrites a segment can hold just under 30% deleted documents, or less than 32 MiB of them.
+
+A deletion that lands in the segment during its rewrite discards the output, like any changed merge input, and the rewrite is tried again after a later refresh.
+
+## Document store
+
+Stored fields are compressed in 16 KiB blocks. New and rebuilt indexes use zstd at its default level; indexes created by Memex 0.41 and older use LZ4. Each segment records its own codec, so segments with different codecs can be read and merged together. A merge writes the codec named in the index metadata.
+
+### Moving an existing index to zstd
+
+An existing index stays on LZ4 until you run:
+
+```sh
+memex index compact --recompress
+```
+
+This rewrites every LZ4 segment, smallest first, and publishes each one separately. It copies stored documents and does not read transcripts, so records whose transcripts are gone are kept. It also drops deleted documents. It needs free space for the largest segment, and indexing can continue meanwhile. An interrupted run resumes with the remaining segments. If a deletion changes a segment during its rewrite, the command says so and can be run again.
+
+Memex 0.41 and older refuse to open the index as soon as the first segment is published. Upgrade every process that uses it first, including the daemon and the desktop app. There is no way back except restoring a copy or rebuilding from transcripts.
+
+Trigram indexes belong to a segment, so run `memex index trigrams` again afterwards if you use them. A remote copy of the segment files must be uploaded again in full.
+
+See [document store measurements](../benches/reports/docstore-compression.md).
+
 ## Publication
 
 A writable directory reads inherited files from the shared store and writes new files locally. Deleting an inherited logical file does not delete its shared physical file. Published views reject writes.

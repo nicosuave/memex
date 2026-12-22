@@ -44,7 +44,7 @@ serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
 signal-hook = "0.3"
 simd-json = { version = "0.13", features = ["serde"] }
-tantivy = { version = "0.22", features = ["quickwit"] }
+tantivy = { version = "0.22", features = ["quickwit", "zstd-compression"] }
 usearch = "2"
 toml = "0.8"
 toml_edit = "0.22"

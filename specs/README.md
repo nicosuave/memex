@@ -138,8 +138,8 @@ tokens. SQLite commits and synchronized marker replacements are atomic.
 The [scheduler](../src/machine.rs) can lose a launch opportunity, start
 duplicate children or see a child fail. [Publication](../src/ingest/publication.rs)
 records pending work before exposing an eligible generation.
-[Compaction](../src/index/compaction.rs) merges one tier outside the ingest
-lease and rechecks the latest generation before clearing that marker.
+[Compaction](../src/index/compaction.rs) merges one tier, or rewrites one segment
+with many deletions, outside the ingest lease and rechecks the latest generation before clearing that marker.
 TLC checks progress under sustained writes, admission of refused appends
 after a merge, and eventual drainage when writes stop. It assumes continued
 refresh attempts, fair access to recurring lease windows, bounded faults and

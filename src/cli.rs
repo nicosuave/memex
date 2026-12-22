@@ -358,12 +358,16 @@ EXAMPLES:
     },
     #[command(hide = true)]
     IndexTrigrams { root: Option<PathBuf>, threads: u16 },
-    /// Merge segments below 5% of the corpus, excluding the three largest
+    /// Merge similarly sized small segments, or rewrite one that is mostly deleted
     #[command(hide = true)]
     IndexCompact {
         /// Path to memex data directory [default: ~/.memex]
         #[arg(long)]
         root: Option<PathBuf>,
+        /// Rewrite every segment stored with LZ4 as zstd; Memex 0.41 and older cannot open
+        /// the result
+        #[arg(long)]
+        recompress: bool,
     },
     /// Reclaim unreachable immutable index generations without rebuilding
     #[command(hide = true)]
@@ -1572,8 +1576,8 @@ pub fn run() -> Result<()> {
             let (built, total) = crate::sql_index::build_trigrams(&paths, usize::from(threads))?;
             println!("Built trigram indexes for {built} of {total} committed segments.");
         }
-        Commands::IndexCompact { root } => {
-            run_index_compact(root)?;
+        Commands::IndexCompact { root, recompress } => {
+            run_index_compact(root, recompress)?;
         }
         Commands::IndexGc {
             root,
@@ -3275,7 +3279,7 @@ fn remove_generated_path(path: &Path) -> Result<()> {
 
 /// Merge one tier outside the ingest lease so refreshes can continue.
 /// Reuse the merged segment if those refreshes left its inputs intact.
-fn run_index_compact(root: Option<PathBuf>) -> Result<()> {
+fn run_index_compact(root: Option<PathBuf>, recompress: bool) -> Result<()> {
     let paths = Paths::new(root)?;
     if !SearchIndex::exists(&paths.index) {
         println!("no index to compact");
@@ -3285,12 +3289,11 @@ fn run_index_compact(root: Option<PathBuf>) -> Result<()> {
         println!("compaction already running");
         return Ok(());
     };
-    let (index, base) = {
-        let _lease = IngestLease::acquire(&paths, "compaction", INGEST_LEASE_TIMEOUT)?;
-        let base = SearchIndex::open_existing(&paths.index)?;
-        (SearchIndex::open_or_create_for_ingest(&paths.index)?, base)
-    };
-    let merged = index.compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)?;
+    if recompress {
+        return recompress_index(&paths);
+    }
+    let (index, base) = stage_compaction(&paths)?;
+    let merged = index.compact_step()?;
     let _lease = IngestLease::acquire(&paths, "compaction", INGEST_LEASE_TIMEOUT)?;
     if merged > 0 && !index.publish_compaction(&base)? {
         println!("compaction skipped: merge inputs changed");
@@ -3309,6 +3312,39 @@ fn run_index_compact(root: Option<PathBuf>) -> Result<()> {
         "compacted {merged} segments; {} remain",
         current.segment_count()?
     );
+    Ok(())
+}
+
+fn stage_compaction(paths: &Paths) -> Result<(SearchIndex, SearchIndex)> {
+    let _lease = IngestLease::acquire(paths, "compaction", INGEST_LEASE_TIMEOUT)?;
+    let base = SearchIndex::open_existing(&paths.index)?;
+    Ok((SearchIndex::open_or_create_for_ingest(&paths.index)?, base))
+}
+
+/// Publish each segment on its own: an interrupted run keeps what it finished, and the index
+/// needs spare room for one segment rather than a second copy of itself.
+fn recompress_index(paths: &Paths) -> Result<()> {
+    let mut attempted = std::collections::HashSet::new();
+    let mut skipped = 0;
+    loop {
+        let (mut index, base) = stage_compaction(paths)?;
+        let outdated = index.segments_to_recompress()?;
+        let Some(segment) = outdated.into_iter().find(|id| !attempted.contains(id)) else {
+            break;
+        };
+        attempted.insert(segment);
+        println!("recompressing segment {}", segment.uuid_string());
+        index.recompress_segment(segment)?;
+        let _lease = IngestLease::acquire(paths, "compaction", INGEST_LEASE_TIMEOUT)?;
+        if !index.publish_compaction(&base)? {
+            skipped += 1;
+        }
+    }
+    anyhow::ensure!(
+        skipped == 0,
+        "{skipped} segments changed while they were rewritten; run the command again"
+    );
+    println!("recompressed {} segments", attempted.len());
     Ok(())
 }
 
