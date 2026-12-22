@@ -17,6 +17,7 @@ mod cache;
 mod compact;
 mod facts;
 mod filter;
+mod hourly;
 #[cfg(test)]
 mod lifecycle_tests;
 mod merge;
@@ -25,10 +26,13 @@ mod progress;
 mod query;
 mod scan;
 mod snapshot;
+pub use self::hourly::{Cost, HourlyUsage};
+pub(crate) use self::hourly::{HOURLY_METHOD, measure as measure_hourly};
 #[cfg(test)]
 pub(crate) use self::pricing::event_cost_nanos;
 pub use self::progress::{UsageScanProgress, usage_scan_progress};
 pub(crate) use self::progress::{publish_remote_scan_progress, with_usage_progress};
+pub(crate) use self::query::refresh_facts;
 pub use self::query::{scan_usage, scan_usage_activity, visit_usage_activity};
 /// Shared event factory for unit tests across usage submodules.
 #[cfg(test)]
@@ -96,6 +100,8 @@ pub struct UsageQuery {
     /// reads the environment's (`default_claude_sources`).
     pub claude_sources: Option<Vec<PathBuf>>,
     pub extra_paths: crate::config::ExtraSessionPaths,
+    /// Report on these totals from other machines, and not on this one's transcripts.
+    pub hourly: Option<Arc<Vec<HourlyUsage>>>,
 }
 
 /// Retain the exact root expansion that produced a snapshot, including glob matches.

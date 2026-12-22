@@ -7,7 +7,7 @@ pub(crate) use server::serve;
 use super::catalog::{Catalog, Predicate};
 use super::duckdb::{Handle, VARCHAR, api};
 use super::scan::Output;
-use crate::config::{Paths, UserConfig};
+use crate::config::{Capability, Paths, UserConfig};
 use crate::machine::MAX_RPC_REQUEST_BYTES;
 use crate::machine::{self, LOCAL_MACHINE_ID};
 use crate::sql_index::{AggregatePlan, COLUMNS, Column, Partial, Scope, Snapshot};
@@ -200,7 +200,7 @@ pub(super) fn connect(
     threads: u64,
 ) -> Result<Vec<Binding>> {
     let config = UserConfig::load(paths)?;
-    let ids = machine::selected_machine_ids(&config, requested)?;
+    let ids = machine::machines_supporting(&config, requested, Capability::Sql)?;
     let open = |id: String| -> Result<Binding> {
         let origin_expression = origin_expression(&config, &id)?;
         let source = if id == LOCAL_MACHINE_ID {
@@ -208,7 +208,7 @@ pub(super) fn connect(
         } else {
             let machine = machine::machine_by_id(&config, &id).context("missing SQL machine")?;
             let timeout = Duration::from_secs(config.multi_machine.timeout_seconds());
-            let channel = Arc::new(Channel::new(paths, machine, timeout)?);
+            let channel = Arc::new(Channel::new(paths, &machine, timeout)?);
             let response = channel
                 .request(Request::Pin { version: PROTOCOL, pushdown })
                 .with_context(|| format!(

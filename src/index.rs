@@ -5,17 +5,23 @@ mod compaction;
 mod docstore_tests;
 mod passage;
 mod proximity;
+mod published;
 pub(crate) mod reclaim_backoff;
+mod remote;
 mod storage;
 
 pub(crate) use compaction::MIN_RECLAIM_BYTES;
+pub use published::PublishedFiles;
+pub(crate) use published::hot_ranges_in;
+pub(crate) use remote::{deletion_list, in_parallel, merge_all};
 
 use crate::state::SessionScope;
 use crate::types::{Record, RecordLinks, SourceFilter};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -44,8 +50,8 @@ use tantivy::schema::{
 };
 use tantivy::store::{Compressor, StoreReader, ZstdCompressor};
 use tantivy::{
-    DocId, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, Searcher, SegmentReader,
-    TantivyDocument, Term,
+    DocAddress, DocId, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, Searcher,
+    SegmentReader, TantivyDocument, Term,
 };
 
 pub(crate) mod context;
@@ -91,6 +97,8 @@ pub struct SearchIndex {
     defer_merges: bool,
     bulk_rebuild: bool,
     shared_reader: Arc<OnceLock<IndexReader>>,
+    /// Reads go over the network, so queries fetch what they need in parallel first.
+    remote: bool,
 }
 
 const GENERATIONS_DIR: &str = "generations";
@@ -268,7 +276,7 @@ pub struct SessionScopeKey {
     pub source_path: String,
 }
 
-type SessionScopeIdentity = (crate::types::SourceKind, String, String);
+pub(crate) type SessionScopeIdentity = (crate::types::SourceKind, String, String);
 
 struct DocIdCollector;
 
@@ -870,6 +878,7 @@ impl SearchIndex {
             defer_merges: false,
             bulk_rebuild: false,
             shared_reader: Arc::new(OnceLock::new()),
+            remote: false,
         })
     }
 
@@ -900,6 +909,7 @@ impl SearchIndex {
             defer_merges: false,
             bulk_rebuild: false,
             shared_reader: Arc::new(OnceLock::new()),
+            remote: false,
         })
     }
 
@@ -979,6 +989,31 @@ impl SearchIndex {
         crate::profiling::count!("lexical.readers_opened", 1);
         let _ = self.shared_reader.set(reader.clone());
         Ok(reader)
+    }
+
+    /// Open an index whose files are read over the network.
+    pub fn open_read_only_directory(
+        directory: Box<dyn Directory>,
+        snapshot_version: String,
+    ) -> Result<Self> {
+        let index = Index::open(directory)?;
+        if !schema_is_current(&index.schema()) {
+            bail!("this index was written by an incompatible Memex version; update Memex");
+        }
+        let fields = load_fields(index.schema())?;
+        check_term_dictionary_format(&index, &fields, Path::new(&snapshot_version))?;
+        Ok(SearchIndex {
+            index,
+            fields,
+            snapshot_version,
+            writable: false,
+            pending_generation: None,
+            _generation_lease: None,
+            defer_merges: false,
+            bulk_rebuild: false,
+            shared_reader: Arc::new(OnceLock::new()),
+            remote: true,
+        })
     }
 
     /// Open-time snapshot identity. It remains stable for this instance; writable callers must
@@ -1247,6 +1282,32 @@ impl SearchIndex {
         )))
     }
 
+    /// [`Self::records_by_doc_id`], with where each record is stored.
+    pub(crate) fn located_by_doc_id(&self, doc_id: u64) -> Result<Vec<(DocAddress, Record)>> {
+        let query = TermQuery::new(
+            Term::from_field_u64(self.fields.doc_id, doc_id),
+            IndexRecordOption::Basic,
+        );
+        let searcher = self.reader()?.searcher();
+        let found = searcher.search(&query, &tantivy::collector::DocSetCollector)?;
+        found
+            .into_iter()
+            .map(|address| {
+                let doc = searcher.doc::<TantivyDocument>(address)?;
+                Ok((address, record_from_doc(&self.fields, &doc)))
+            })
+            .collect()
+    }
+
+    /// Segment names, in the order that [`DocAddress::segment_ord`] counts them.
+    pub(crate) fn segment_names(&self) -> Result<Vec<String>> {
+        let searcher = self.reader()?.searcher();
+        let segments = searcher.segment_readers().iter();
+        Ok(segments
+            .map(|segment| segment.segment_id().uuid_string())
+            .collect())
+    }
+
     pub(crate) fn records_by_event_id(&self, event_id: &str) -> Result<Vec<Record>> {
         self.records_matching_query(Box::new(TermQuery::new(
             Term::from_field_text(self.fields.event_id, event_id),
@@ -1371,6 +1432,19 @@ impl SearchIndex {
         options: &QueryOptions,
         multi_query_origin: Option<crate::analytics::SessionKindFilter>,
     ) -> Result<Vec<(f32, Record)>> {
+        let hits = self.search_located(options, multi_query_origin)?;
+        Ok(hits
+            .into_iter()
+            .map(|(score, _, record)| (score, record))
+            .collect())
+    }
+
+    /// [`Self::search_ranked`], with where each record is stored.
+    pub(crate) fn search_located(
+        &self,
+        options: &QueryOptions,
+        multi_query_origin: Option<crate::analytics::SessionKindFilter>,
+    ) -> Result<Vec<(f32, DocAddress, Record)>> {
         crate::profiling::span!("lexical.search");
         if options.limit == 0 || options.session_scope.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Vec::new());
@@ -1422,12 +1496,22 @@ impl SearchIndex {
                 .into_iter()
                 .map(|((score, _), addr)| {
                     let doc = searcher.doc::<TantivyDocument>(addr)?;
-                    Ok((score, record_from_doc(&self.fields, &doc)))
+                    Ok((score, addr, record_from_doc(&self.fields, &doc)))
                 })
                 .collect();
         }
+        if self.remote {
+            // Term statistics decide the query's shape, so they are read before it is built.
+            let base = build_query(&self.fields, &query_options, &self.index)?;
+            remote::warm_query(&searcher, &[base.as_ref()])?;
+        }
         let queries =
             build_relevance_queries(&self.fields, &query_options, &self.index, &searcher)?;
+        if self.remote {
+            let mut parts = vec![queries.fallback.as_ref()];
+            parts.extend(queries.phrase.as_deref());
+            remote::warm_query(&searcher, &parts)?;
+        }
         let retrieve = |query: &dyn Query, limit| {
             let collector = TopDocs::with_limit(limit).tweak_score(RelevanceScorerFactory);
             if let Some(scopes) = scope {
@@ -1478,10 +1562,13 @@ impl SearchIndex {
         }
         top_docs.extend(fallback_docs.into_iter().take(remaining));
         top_docs.truncate(options.limit);
+        if self.remote {
+            remote::warm_documents(&searcher, top_docs.iter().map(|(_, addr)| *addr))?;
+        }
         let mut results = Vec::with_capacity(top_docs.len());
         for (score, addr) in top_docs {
             let doc = searcher.doc::<TantivyDocument>(addr)?;
-            results.push((score.0, record_from_doc(&self.fields, &doc)));
+            results.push((score.0, addr, record_from_doc(&self.fields, &doc)));
         }
         Ok(results)
     }
@@ -1583,6 +1670,49 @@ impl SearchIndex {
         )??))
     }
 
+    /// The sessions with matching records, apart for each owner that `owner` names. `None` if
+    /// that takes reading stored records and `read_records` does not allow it.
+    pub(crate) fn session_scopes_by_owner<'a>(
+        &self,
+        options: &QueryOptions,
+        owner: impl Fn(DocAddress) -> &'a str,
+        read_records: bool,
+    ) -> Result<Option<HashMap<&'a str, HashSet<SessionScopeIdentity>>>> {
+        let searcher = self.reader()?.searcher();
+        let query = build_query(&self.fields, options, &self.index)?;
+        let collector = SessionScopeCollector {
+            fields: self.fields.clone(),
+            fast_session_identity: self.fields.source.is_some_and(|source| {
+                let schema = self.index.schema();
+                [source, self.fields.session_id, self.fields.source_path]
+                    .into_iter()
+                    .all(|field| schema.get_field_entry(field).is_fast())
+            }),
+        };
+        let mut collected: HashMap<(u32, &str), SessionScopeSegmentCollector> = HashMap::new();
+        for address in searcher.search(&query, &tantivy::collector::DocSetCollector)? {
+            let segment = match collected.entry((address.segment_ord, owner(address))) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let reader = searcher.segment_reader(address.segment_ord);
+                    let segment = collector.for_segment(address.segment_ord, reader)?;
+                    if !read_records
+                        && matches!(segment, SessionScopeSegmentCollector::Stored { .. })
+                    {
+                        return Ok(None);
+                    }
+                    entry.insert(segment)
+                }
+            };
+            segment.collect(address.doc_id, 0.0);
+        }
+        let mut scopes: HashMap<&str, HashSet<SessionScopeIdentity>> = HashMap::new();
+        for ((_, owner), segment) in collected {
+            scopes.entry(owner).or_default().extend(segment.harvest()?);
+        }
+        Ok(Some(scopes))
+    }
+
     pub fn session_scope_has_matching_conversation_kind(
         &self,
         options: &QueryOptions,
@@ -1619,6 +1749,92 @@ impl SearchIndex {
         // This query-scoped set trades memory proportional to the filtered lexical matches for
         // native filtered traversal without requesting or re-querying the entire vector corpus.
         Ok(searcher.search(query.as_ref(), &DocIdCollector)?)
+    }
+
+    /// Where the records that pass the filters are stored, without reading them.
+    pub(crate) fn addresses_matching_filters(
+        &self,
+        options: &QueryOptions,
+    ) -> Result<HashSet<DocAddress>> {
+        let searcher = self.reader()?.searcher();
+        let mut filters = options.clone();
+        filters.query.clear();
+        // A scope can name thousands of sessions. Looking each up is slow over the network, so
+        // compare columns instead where every segment has them.
+        let mut columns = true;
+        for segment in searcher.segment_readers() {
+            for field in ["source", "session_id", "source_path"] {
+                columns &= segment.fast_fields().str(field)?.is_some();
+            }
+        }
+        let scope = filters.session_scope.take_if(|_| columns);
+        let query = build_query(&self.fields, &filters, &self.index)?;
+        if self.remote {
+            remote::warm_query(&searcher, &[query.as_ref()])?;
+        }
+        let inner = tantivy::collector::DocSetCollector;
+        Ok(match scope.as_deref() {
+            Some(scopes) => searcher.search(query.as_ref(), &ScopedCollector { inner, scopes })?,
+            None => searcher.search(query.as_ref(), &inner)?,
+        })
+    }
+
+    /// Those of `addresses` that are in a `wanted` session of whoever `owner` says they belong to.
+    pub(crate) fn of_sessions<'a>(
+        &self,
+        addresses: HashSet<DocAddress>,
+        owner: impl Fn(DocAddress) -> &'a str,
+        wanted: impl Fn(&str, &SessionScopeKey) -> bool,
+    ) -> Result<HashSet<DocAddress>> {
+        let searcher = self.reader()?.searcher();
+        let mut columns = Vec::new();
+        for segment in searcher.segment_readers() {
+            let fast = segment.fast_fields();
+            let fields = ["source", "session_id", "source_path"].map(|field| fast.str(field));
+            let [source, session, path] = fields;
+            columns.push(match (source?, session?, path?) {
+                (Some(source), Some(session), Some(path)) => Some((source, session, path)),
+                _ => None,
+            });
+        }
+        // Sessions have many records, so each is looked up once.
+        let mut known = HashMap::new();
+        let mut kept = HashSet::new();
+        for address in addresses {
+            let machine = owner(address);
+            let Some((source, session, path)) = &columns[address.segment_ord as usize] else {
+                let record = record_from_doc(&self.fields, &searcher.doc(address)?);
+                let key = SessionScopeKey {
+                    source: record.source,
+                    session_id: record.session_id,
+                    source_path: record.source_path,
+                };
+                if wanted(machine, &key) {
+                    kept.insert(address);
+                }
+                continue;
+            };
+            let ords = [source, session, path].map(|column| column.ords().first(address.doc_id));
+            let keep = match known.entry((address.segment_ord, machine, ords)) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let source_path = fast_string(path, ords[2])?;
+                    let key = SessionScopeKey {
+                        source: crate::types::SourceKind::from_label(&fast_string(
+                            source, ords[0],
+                        )?)
+                        .unwrap_or_else(|| crate::types::SourceKind::from_path(&source_path)),
+                        session_id: fast_string(session, ords[1])?,
+                        source_path,
+                    };
+                    *entry.insert(wanted(machine, &key))
+                }
+            };
+            if keep {
+                kept.insert(address);
+            }
+        }
+        Ok(kept)
     }
 
     pub fn records_by_session_id(&self, session_id: &str) -> Result<Vec<Record>> {
@@ -2506,6 +2722,7 @@ fn create_index_in_dir(dir: &Path) -> Result<SearchIndex> {
         defer_merges: false,
         bulk_rebuild: false,
         shared_reader: Arc::new(OnceLock::new()),
+        remote: false,
     })
 }
 
@@ -2556,6 +2773,7 @@ fn open_sealed_generation(dir: &Path) -> Result<SearchIndex> {
         defer_merges: false,
         bulk_rebuild: false,
         shared_reader: Arc::new(OnceLock::new()),
+        remote: false,
     })
 }
 

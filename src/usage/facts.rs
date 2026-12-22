@@ -337,20 +337,31 @@ pub(crate) fn read_ordinal_run(
     since_ms: Option<u64>,
     until_ms: Option<u64>,
 ) -> Result<Vec<FactRow>> {
-    let mut query = format!("SELECT {FACT_COLUMNS} FROM usage_facts WHERE ordinal = ?");
+    let mut filters = String::from("ordinal = ?");
     let mut params: Vec<rusqlite::types::Value> = vec![ordinal.into()];
     if let Some(since) = since_ms {
-        query.push_str(" AND timestamp_ms >= ?");
+        filters.push_str(" AND timestamp_ms >= ?");
         params.push((since as i64).into());
     }
     if let Some(until) = until_ms {
-        query.push_str(" AND timestamp_ms < ?");
+        filters.push_str(" AND timestamp_ms < ?");
         params.push((until as i64).into());
     }
-    query.push_str(" ORDER BY ordinal, timestamp_ms, path, source_order, row_idx");
-    let mut statement = connection.prepare(&query)?;
+    select_fact_rows(connection, &filters, params_from_iter(params))
+}
+
+/// The facts that an SQL condition selects, in report order.
+pub(super) fn select_fact_rows(
+    connection: &Connection,
+    filters: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<FactRow>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT {FACT_COLUMNS} FROM usage_facts WHERE {filters}
+         ORDER BY ordinal, timestamp_ms, path, source_order, row_idx"
+    ))?;
     let rows = statement
-        .query_map(params_from_iter(params), map_fact_row)?
+        .query_map(params, map_fact_row)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut run = Vec::with_capacity(rows.len());
     for (row_ordinal, mut fact) in rows {
@@ -456,7 +467,7 @@ impl FactRow {
         }
     }
 
-    fn view(&self) -> UsageEventView<'_> {
+    pub(super) fn view(&self) -> UsageEventView<'_> {
         UsageEventData {
             source: self.source,
             source_path: self.path.as_str(),

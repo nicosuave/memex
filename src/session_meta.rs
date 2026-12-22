@@ -2,17 +2,18 @@
 //!
 //! These live in their own SQLite file beside the analytics cache, never in it, so
 //! `memex index rebuild`, schema migrations, and analytics backfills cannot drop them.
-//! Rows are keyed by machine, provider, and session ID rather than transcript path:
-//! continuation files that share a session ID share its assignment, and moved
-//! transcripts keep theirs. Each machine stores the assignments for the sessions it
-//! indexes, so its own project and tag filters see them; remote writes go to the
-//! owning machine over RPC. `machine` is therefore always `local` today, and is part
-//! of the key so assignments from different machines can never collide if stores are
-//! ever combined.
+//! Rows are keyed by provider and session ID rather than transcript path or machine:
+//! continuation files that share a session ID share its assignment, moved transcripts keep
+//! theirs, and so do copies of a session on other machines.
+//!
+//! Each row is the latest edit of one tag or of the project, with its time. Removing a tag is an
+//! edit too. Stores of different machines can therefore be merged in any order, any number of
+//! times, and agree: for every tag and project, the latest edit wins. See docs/sync.md.
+use crate::config::Paths;
 use crate::machine::LOCAL_MACHINE_ID;
 use crate::types::SourceKind;
 use anyhow::{Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,24 +24,77 @@ const MAX_TAG_CHARS: usize = 64;
 const MAX_PROJECT_CHARS: usize = 200;
 
 const TABLES: &str = "
-    CREATE TABLE IF NOT EXISTS {schema}.session_projects (
-        machine TEXT NOT NULL,
+    CREATE TABLE IF NOT EXISTS {schema}.session_edits (
         source TEXT NOT NULL,
         session_id TEXT NOT NULL,
-        project TEXT NOT NULL,
-        updated_at INTEGER NOT NULL,
-        PRIMARY KEY (machine, source, session_id)
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        value TEXT,
+        edited_at INTEGER NOT NULL,
+        PRIMARY KEY (source, session_id, kind, name)
     );
-    CREATE TABLE IF NOT EXISTS {schema}.session_tags (
-        machine TEXT NOT NULL,
-        source TEXT NOT NULL,
-        session_id TEXT NOT NULL,
-        tag TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY (machine, source, session_id, tag)
-    );
-    CREATE INDEX IF NOT EXISTS {schema}.session_tags_tag_idx ON session_tags(tag);
+    CREATE INDEX IF NOT EXISTS {schema}.session_edits_name_idx ON session_edits(kind, name);
 ";
+
+/// Keeps the later of two edits. Edits made in the same millisecond need some order that every
+/// machine agrees on, whichever it saw first.
+const LATEST_WINS: &str = "
+    ON CONFLICT(source, session_id, kind, name) DO UPDATE SET
+        value = excluded.value, edited_at = excluded.edited_at
+    WHERE (excluded.edited_at, excluded.value IS NOT NULL, coalesce(excluded.value, ''))
+        > (session_edits.edited_at, session_edits.value IS NOT NULL,
+           coalesce(session_edits.value, ''))";
+
+/// Before edits, each assignment was a row that removing it deleted.
+const FORMER_TABLES: [(&str, &str); 2] = [
+    (
+        "session_projects",
+        "source, session_id, 'project', '', project, updated_at",
+    ),
+    (
+        "session_tags",
+        "source, session_id, 'tag', tag, '', created_at",
+    ),
+];
+
+pub(crate) const PROJECT: &str = "project";
+pub(crate) const TAG: &str = "tag";
+
+/// The latest change to one session's project, or to one of its tags.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SessionEdit {
+    pub source: String,
+    pub session_id: String,
+    /// [`PROJECT`] or [`TAG`].
+    pub kind: String,
+    /// Which tag. Empty for a project.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The project's name, or nothing much for a tag. `None` when it was removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub edited_at: i64,
+}
+
+impl SessionEdit {
+    /// Whether this machine could have made the edit. Others may be newer, or misbehave.
+    fn is_valid(&self) -> bool {
+        // Leaves room for edits after this one.
+        const LATEST_TIME: i64 = 1 << 53;
+        if !(0..LATEST_TIME).contains(&self.edited_at) {
+            return false;
+        }
+        match self.kind.as_str() {
+            PROJECT => {
+                let project = self.value.as_deref();
+                self.name.is_empty()
+                    && project.is_none_or(|name| normalize_project(name).is_ok_and(|n| n == name))
+            }
+            TAG => normalize_tag(&self.name).is_ok_and(|name| name == self.name),
+            _ => false,
+        }
+    }
+}
 
 pub fn session_meta_path(state_dir: &Path) -> PathBuf {
     state_dir.join("session-metadata.sqlite")
@@ -48,6 +102,54 @@ pub fn session_meta_path(state_dir: &Path) -> PathBuf {
 
 fn create_tables(conn: &Connection, schema: &str) -> Result<()> {
     conn.execute_batch(&TABLES.replace("{schema}", schema))?;
+    if former_tables(conn, schema)?.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let migrated = (|| {
+        // Another process may have been here first.
+        for (table, columns) in former_tables(conn, schema)? {
+            copy_former(conn, schema, table, columns, schema)?;
+            conn.execute_batch(&format!("DROP TABLE {schema}.{table}"))?;
+        }
+        Ok(())
+    })();
+    conn.execute_batch(if migrated.is_ok() {
+        "COMMIT"
+    } else {
+        "ROLLBACK"
+    })?;
+    migrated
+}
+
+fn former_tables(conn: &Connection, schema: &str) -> Result<Vec<(&'static str, &'static str)>> {
+    let mut found = Vec::new();
+    for (table, columns) in FORMER_TABLES {
+        if table_exists(conn, schema, table)? {
+            found.push((table, columns));
+        }
+    }
+    Ok(found)
+}
+
+fn table_exists(conn: &Connection, schema: &str, table: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?1)"
+        ),
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
+fn copy_former(conn: &Connection, from: &str, table: &str, columns: &str, to: &str) -> Result<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO {to}.session_edits(source, session_id, kind, name, value, edited_at)
+             SELECT {columns} FROM {from}.{table} WHERE machine = 'local' {LATEST_WINS}"
+        ),
+        [],
+    )?;
     Ok(())
 }
 
@@ -62,26 +164,21 @@ pub(crate) fn attach(conn: &Connection, state_dir: &Path) -> Result<()> {
     create_tables(conn, ATTACHED_SCHEMA)
 }
 
-/// Finish setting up the assignment tables on a read-only analytics connection.
-/// If the attached store lacks both assignment tables, detach it and fall back
-/// to empty `TEMP` tables so queries can always reference them without creating
-/// or modifying the file.
+/// Finish setting up the assignment table on a read-only analytics connection. If the attached
+/// store lacks it, detach it and use a `TEMP` table instead, so queries can always reference it
+/// without creating or modifying the file.
 pub(crate) fn finalize_read_only_attach(conn: &Connection, attached: bool) -> Result<()> {
+    if attached && table_exists(conn, ATTACHED_SCHEMA, "session_edits")? {
+        return Ok(());
+    }
+    create_tables(conn, "temp")?;
     if attached {
-        let tables: i64 = conn.query_row(
-            &format!(
-                "SELECT count(*) FROM {ATTACHED_SCHEMA}.sqlite_master
-                 WHERE type = 'table' AND name IN ('session_projects', 'session_tags')"
-            ),
-            [],
-            |row| row.get(0),
-        )?;
-        if tables == 2 {
-            return Ok(());
+        for (table, columns) in former_tables(conn, ATTACHED_SCHEMA)? {
+            copy_former(conn, ATTACHED_SCHEMA, table, columns, "temp")?;
         }
         conn.execute(&format!("DETACH DATABASE {ATTACHED_SCHEMA}"), [])?;
     }
-    create_tables(conn, "temp")
+    Ok(())
 }
 
 /// Lowercased, trimmed tag. Tags are case-insensitive labels without commas or
@@ -128,35 +225,30 @@ pub struct SessionMetaStore {
 impl SessionMetaStore {
     pub fn open(state_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(state_dir)?;
-        let conn = Connection::open(session_meta_path(state_dir))?;
+        Self::open_file(&session_meta_path(state_dir))
+    }
+
+    /// The assignments in a copy of other machines' session lists. They are in the same file as
+    /// the sessions, so that both change at once.
+    pub(crate) fn open_catalog(state_dir: &Path) -> Result<Self> {
+        Self::open_file(&crate::analytics::analytics_path(state_dir))
+    }
+
+    fn open_file(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         create_tables(&conn, "main")?;
         Ok(Self { conn })
     }
 
-    pub fn set_project(&self, source: SourceKind, session_id: &str, project: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO session_projects(machine, source, session_id, project, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(machine, source, session_id) DO UPDATE SET
-                 project = excluded.project, updated_at = excluded.updated_at",
-            params![
-                LOCAL_MACHINE_ID,
-                source.storage_label(),
-                session_id,
-                project,
-                now_ms()
-            ],
-        )?;
-        Ok(())
+    /// Returns whether that changed the override.
+    pub fn set_project(&self, source: SourceKind, session_id: &str, project: &str) -> Result<bool> {
+        self.edit(source, session_id, PROJECT, "", Some(project))
     }
 
     /// Returns whether an override existed.
     pub fn clear_project(&self, source: SourceKind, session_id: &str) -> Result<bool> {
-        Ok(self.conn.execute(
-            "DELETE FROM session_projects WHERE machine = ?1 AND source = ?2 AND session_id = ?3",
-            params![LOCAL_MACHINE_ID, source.storage_label(), session_id],
-        )? > 0)
+        self.edit(source, session_id, PROJECT, "", None)
     }
 
     /// Returns the tags that were not already present.
@@ -166,25 +258,7 @@ impl SessionMetaStore {
         session_id: &str,
         tags: &[String],
     ) -> Result<Vec<String>> {
-        let now = now_ms();
-        let mut added = Vec::new();
-        for tag in tags {
-            let inserted = self.conn.execute(
-                "INSERT OR IGNORE INTO session_tags(machine, source, session_id, tag, created_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5)",
-                params![
-                    LOCAL_MACHINE_ID,
-                    source.storage_label(),
-                    session_id,
-                    tag,
-                    now
-                ],
-            )?;
-            if inserted > 0 {
-                added.push(tag.clone());
-            }
-        }
-        Ok(added)
+        self.edit_tags(source, session_id, tags, Some(""))
     }
 
     /// Returns the tags that were present and removed.
@@ -194,42 +268,128 @@ impl SessionMetaStore {
         session_id: &str,
         tags: &[String],
     ) -> Result<Vec<String>> {
-        let mut removed = Vec::new();
+        self.edit_tags(source, session_id, tags, None)
+    }
+
+    fn edit_tags(
+        &self,
+        source: SourceKind,
+        session_id: &str,
+        tags: &[String],
+        value: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let mut changed = Vec::new();
         for tag in tags {
-            let deleted = self.conn.execute(
-                "DELETE FROM session_tags
-                 WHERE machine = ?1 AND source = ?2 AND session_id = ?3 AND tag = ?4",
-                params![LOCAL_MACHINE_ID, source.storage_label(), session_id, tag],
-            )?;
-            if deleted > 0 {
-                removed.push(tag.clone());
+            if self.edit(source, session_id, TAG, tag, value)? {
+                changed.push(tag.clone());
             }
         }
-        Ok(removed)
+        Ok(changed)
+    }
+
+    /// Record a change, unless nothing would change. It is always later than the edit it
+    /// replaces, even if that one came from a machine whose clock is ahead.
+    fn edit(
+        &self,
+        source: SourceKind,
+        session_id: &str,
+        kind: &str,
+        name: &str,
+        value: Option<&str>,
+    ) -> Result<bool> {
+        let later = "max(?5, session_edits.edited_at + 1)";
+        let query = match value {
+            Some(_) => format!(
+                "INSERT INTO session_edits(source, session_id, kind, name, edited_at, value)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(source, session_id, kind, name) DO UPDATE SET
+                     value = excluded.value, edited_at = {later}
+                 WHERE session_edits.value IS NOT excluded.value"
+            ),
+            None => format!(
+                "UPDATE session_edits SET value = ?6, edited_at = {later}
+                 WHERE source = ?1 AND session_id = ?2 AND kind = ?3 AND name = ?4
+                     AND value IS NOT NULL"
+            ),
+        };
+        let source = source.storage_label();
+        let changed = self.conn.execute(
+            &query,
+            params![source, session_id, kind, name, now_ms(), value],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Take over the edits that are later than the ones here.
+    pub fn merge<'a>(&self, edits: impl IntoIterator<Item = &'a SessionEdit>) -> Result<()> {
+        let transaction = self.conn.unchecked_transaction()?;
+        merge_edits(&transaction, edits)?;
+        Ok(transaction.commit()?)
+    }
+
+    /// Every edit in this store, including removals, in a fixed order.
+    pub fn edits(&self) -> Result<Vec<SessionEdit>> {
+        self.read_edits("", [])
+    }
+
+    pub fn session_edits(&self, source: SourceKind, session_id: &str) -> Result<Vec<SessionEdit>> {
+        self.read_edits(
+            "WHERE source = ?1 AND session_id = ?2",
+            params![source.storage_label(), session_id],
+        )
+    }
+
+    fn read_edits(&self, filter: &str, values: impl rusqlite::Params) -> Result<Vec<SessionEdit>> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT source, session_id, kind, name, value, edited_at FROM session_edits {filter}
+             ORDER BY source, session_id, kind, name"
+        ))?;
+        let edits = statement.query_map(values, |row| {
+            Ok(SessionEdit {
+                source: row.get(0)?,
+                session_id: row.get(1)?,
+                kind: row.get(2)?,
+                name: row.get(3)?,
+                value: row.get(4)?,
+                edited_at: row.get(5)?,
+            })
+        })?;
+        Ok(edits.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn own_assignment(&self, source: SourceKind, session_id: &str) -> Result<OwnAssignment> {
-        let project = self
-            .conn
-            .query_row(
-                "SELECT project FROM session_projects
-                 WHERE machine = ?1 AND source = ?2 AND session_id = ?3",
-                params![LOCAL_MACHINE_ID, source.storage_label(), session_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        let mut stmt = self.conn.prepare(
-            "SELECT tag FROM session_tags
-             WHERE machine = ?1 AND source = ?2 AND session_id = ?3 ORDER BY tag",
-        )?;
-        let tags = stmt
-            .query_map(
-                params![LOCAL_MACHINE_ID, source.storage_label(), session_id],
-                |row| row.get::<_, String>(0),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(OwnAssignment { project, tags })
+        let mut own = OwnAssignment::default();
+        for edit in self.session_edits(source, session_id)? {
+            match (edit.kind.as_str(), edit.value) {
+                (PROJECT, project) => own.project = project,
+                (TAG, Some(_)) => own.tags.push(edit.name),
+                _ => {}
+            }
+        }
+        Ok(own)
     }
+}
+
+/// Merge into the main database of `conn`. Edits this version does not understand are left out.
+pub(crate) fn merge_edits<'a>(
+    conn: &Connection,
+    edits: impl IntoIterator<Item = &'a SessionEdit>,
+) -> Result<()> {
+    let mut statement = conn.prepare(&format!(
+        "INSERT INTO session_edits(source, session_id, kind, name, value, edited_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6) {LATEST_WINS}"
+    ))?;
+    for edit in edits.into_iter().filter(|edit| edit.is_valid()) {
+        statement.execute(params![
+            edit.source,
+            edit.session_id,
+            edit.kind,
+            edit.name,
+            edit.value,
+            edit.edited_at
+        ])?;
+    }
+    Ok(())
 }
 
 /// A change to, or a read of, one session's assignments.
@@ -300,10 +460,39 @@ pub struct AssignmentReport {
 
 /// Apply `request` to a session indexed on this machine and report its assignments.
 /// Only indexed sessions can be assigned, so typos do not create orphaned rows.
-pub fn apply_local(
-    paths: &crate::config::Paths,
+pub fn apply_local(paths: &Paths, request: &AssignmentRequest) -> Result<AssignmentReport> {
+    let source = indexed_source(paths, request)?;
+    let store = SessionMetaStore::open(&paths.state)?;
+    let changed = change(&store, source, request)?;
+    let mut report = inspect(paths, &store, source, &request.session_id)?;
+    report.changed = changed;
+    Ok(report)
+}
+
+/// Apply `request` to another machine's session, listed in `catalog`. The edit is kept in this
+/// machine's own store, from where the next push publishes it.
+pub(crate) fn apply_synced(
+    paths: &Paths,
+    catalog: &Paths,
     request: &AssignmentRequest,
 ) -> Result<AssignmentReport> {
+    let source = indexed_source(catalog, request)?;
+    let shown = SessionMetaStore::open_catalog(&catalog.state)?;
+    let mut changed = Vec::new();
+    if request.action != AssignmentAction::Inspect {
+        let own = SessionMetaStore::open(&paths.state)?;
+        // What is being changed may be another machine's edit that has not arrived here yet.
+        own.merge(&shown.session_edits(source, &request.session_id)?)?;
+        changed = change(&own, source, request)?;
+        shown.merge(&own.session_edits(source, &request.session_id)?)?;
+    }
+    let mut report = inspect(catalog, &shown, source, &request.session_id)?;
+    report.changed = changed;
+    Ok(report)
+}
+
+/// The provider of the session that `request` is about.
+fn indexed_source(paths: &Paths, request: &AssignmentRequest) -> Result<SourceKind> {
     let db = crate::analytics::analytics_path(&paths.state);
     if !db.exists() {
         bail!(
@@ -318,7 +507,7 @@ pub fn apply_local(
             .ok_or_else(|| anyhow::anyhow!("unknown source '{source}'"))?;
         sources.retain(|candidate| *candidate == wanted);
     }
-    let source = match sources.as_slice() {
+    match sources.as_slice() {
         [] => bail!(
             "no indexed session '{}'{}",
             request.session_id,
@@ -328,7 +517,7 @@ pub fn apply_local(
                 .map(|source| format!(" from {source}"))
                 .unwrap_or_default()
         ),
-        [source] => *source,
+        [source] => Ok(*source),
         several => bail!(
             "session '{}' exists in several sources ({}); pass --source",
             request.session_id,
@@ -338,37 +527,35 @@ pub fn apply_local(
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-    };
-    drop(analytics);
+    }
+}
 
-    let store = SessionMetaStore::open(&paths.state)?;
-    let changed = match &request.action {
+/// Returns the tags or project that changed.
+fn change(
+    store: &SessionMetaStore,
+    source: SourceKind,
+    request: &AssignmentRequest,
+) -> Result<Vec<String>> {
+    let session_id = &request.session_id;
+    match &request.action {
         AssignmentAction::SetProject { project } => {
             let project = normalize_project(project)?;
-            let previous = store.own_assignment(source, &request.session_id)?.project;
-            store.set_project(source, &request.session_id, &project)?;
-            if previous.as_deref() == Some(project.as_str()) {
-                Vec::new()
-            } else {
-                vec![project]
-            }
+            let changed = store.set_project(source, session_id, &project)?;
+            Ok(changed.then_some(project).into_iter().collect())
         }
         AssignmentAction::ClearProject => {
-            let previous = store.own_assignment(source, &request.session_id)?.project;
-            store.clear_project(source, &request.session_id)?;
-            previous.into_iter().collect()
+            let previous = store.own_assignment(source, session_id)?.project;
+            store.clear_project(source, session_id)?;
+            Ok(previous.into_iter().collect())
         }
         AssignmentAction::AddTags { tags } => {
-            store.add_tags(source, &request.session_id, &normalize_tags(tags)?)?
+            store.add_tags(source, session_id, &normalize_tags(tags)?)
         }
         AssignmentAction::RemoveTags { tags } => {
-            store.remove_tags(source, &request.session_id, &normalize_tags(tags)?)?
+            store.remove_tags(source, session_id, &normalize_tags(tags)?)
         }
-        AssignmentAction::Inspect => Vec::new(),
-    };
-    let mut report = inspect(paths, &store, source, &request.session_id)?;
-    report.changed = changed;
-    Ok(report)
+        AssignmentAction::Inspect => Ok(Vec::new()),
+    }
 }
 
 fn normalize_tags(tags: &[String]) -> Result<Vec<String>> {
@@ -385,7 +572,7 @@ fn normalize_tags(tags: &[String]) -> Result<Vec<String>> {
 }
 
 fn inspect(
-    paths: &crate::config::Paths,
+    paths: &Paths,
     store: &SessionMetaStore,
     source: SourceKind,
     session_id: &str,
@@ -474,6 +661,111 @@ mod tests {
         assert!(normalize_tag("a,b").is_err());
         assert!(normalize_project("  ").is_err());
         assert_eq!(normalize_project(" ProjectA ").unwrap(), "ProjectA");
+    }
+
+    #[test]
+    fn stores_that_exchange_edits_in_any_order_agree() {
+        let stores: Vec<_> = (0..3)
+            .map(|_| {
+                let dir = tempfile::tempdir().unwrap();
+                (SessionMetaStore::open(dir.path()).unwrap(), dir)
+            })
+            .collect();
+        let edit = |kind: &str, name: &str, value: Option<&str>, edited_at| SessionEdit {
+            source: "claude".into(),
+            session_id: "s1".into(),
+            kind: kind.into(),
+            name: name.into(),
+            value: value.map(str::to_string),
+            edited_at,
+        };
+        let edits = [
+            edit(PROJECT, "", Some("older"), 10),
+            edit(PROJECT, "", Some("newer"), 20),
+            edit(TAG, "kept", Some(""), 30),
+            edit(TAG, "removed", Some(""), 10),
+            edit(TAG, "removed", None, 11),
+            // The same instant on two machines.
+            edit(TAG, "tied", None, 40),
+            edit(TAG, "tied", Some(""), 40),
+        ];
+        stores[0].0.merge(&edits).unwrap();
+        stores[1].0.merge(edits.iter().rev()).unwrap();
+        for edit in &edits {
+            stores[2].0.merge([edit]).unwrap();
+            stores[2].0.merge([edit]).unwrap();
+        }
+        let expected = OwnAssignment {
+            project: Some("newer".into()),
+            tags: vec!["kept".into(), "tied".into()],
+        };
+        for (store, _) in &stores {
+            assert_eq!(store.edits().unwrap(), stores[0].0.edits().unwrap());
+            let own = store.own_assignment(SourceKind::Claude, "s1").unwrap();
+            assert_eq!(own, expected);
+        }
+
+        // An edit made here wins over one from a machine whose clock is ahead.
+        let store = &stores[0].0;
+        let ahead = edit(TAG, "kept", Some(""), now_ms() + 1_000_000);
+        store.merge([&ahead]).unwrap();
+        store
+            .remove_tags(SourceKind::Claude, "s1", &["kept".into()])
+            .unwrap();
+        store.merge([&ahead]).unwrap();
+        let own = store.own_assignment(SourceKind::Claude, "s1").unwrap();
+        assert_eq!(own.tags, ["tied"]);
+
+        // What this version could not have written is ignored.
+        let before = store.edits().unwrap();
+        store
+            .merge(&[
+                edit("mood", "", Some("good"), 50),
+                edit(TAG, "Not, normal", Some(""), 50),
+                edit(TAG, "forever", Some(""), i64::MAX),
+            ])
+            .unwrap();
+        assert_eq!(store.edits().unwrap(), before);
+    }
+
+    #[test]
+    fn assignments_from_before_edits_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(session_meta_path(dir.path())).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_projects (machine, source, session_id, project, updated_at);
+             CREATE TABLE session_tags (machine, source, session_id, tag, created_at);
+             INSERT INTO session_projects VALUES ('local', 'claude', 's1', 'ProjectA', 5);
+             INSERT INTO session_tags VALUES ('local', 'claude', 's1', 'infra', 6);",
+        )
+        .unwrap();
+        let expected = OwnAssignment {
+            project: Some("ProjectA".into()),
+            tags: vec!["infra".into()],
+        };
+        // Reading must not need to write.
+        let reader = Connection::open_in_memory().unwrap();
+        let path = session_meta_path(dir.path());
+        reader
+            .execute(
+                &format!("ATTACH DATABASE ?1 AS {ATTACHED_SCHEMA}"),
+                [path.to_string_lossy()],
+            )
+            .unwrap();
+        finalize_read_only_attach(&reader, true).unwrap();
+        let reader = SessionMetaStore { conn: reader };
+        assert_eq!(
+            reader.own_assignment(SourceKind::Claude, "s1").unwrap(),
+            expected
+        );
+        assert_eq!(former_tables(&conn, "main").unwrap().len(), 2);
+
+        for _ in 0..2 {
+            let store = SessionMetaStore::open(dir.path()).unwrap();
+            let own = store.own_assignment(SourceKind::Claude, "s1").unwrap();
+            assert_eq!(own, expected);
+        }
+        assert!(former_tables(&conn, "main").unwrap().is_empty());
     }
 
     #[test]

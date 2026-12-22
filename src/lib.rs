@@ -36,6 +36,7 @@ mod sql;
 pub mod sql_index;
 pub(crate) mod sqlite;
 pub mod state;
+pub mod sync;
 mod text_window;
 pub mod transfer;
 pub mod tui;

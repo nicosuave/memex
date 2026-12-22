@@ -1,6 +1,10 @@
-use crate::analytics::{AnalyticsStore, ProjectGrouping, SessionKindFilter, analytics_path};
+use crate::analytics::{
+    AnalyticsStore, ProjectGrouping, SessionKindFilter, SessionRow, analytics_path,
+};
 use crate::config::{Paths, UserConfig};
 use crate::index::{QueryOptions, SearchIndex, SessionScopeKey, TimestampOrder};
+use crate::machine::UsageSpec;
+use crate::sync::Depot;
 use crate::types::{MessageOrigin, SourceFilter};
 use crate::usage::{CostMode, UsageQuery, scan_usage, visit_usage_activity};
 use crate::web_auth::WebAuth;
@@ -467,35 +471,58 @@ impl ActivityRequest {
     }
 }
 
+/// (source, session id, path) of sessions, by machine: two can have the same session.
+type ActivityScopes = HashMap<String, HashSet<(String, String, String)>>;
+
+/// The machine a session is listed for.
+fn activity_machine(session: &SessionRow) -> &str {
+    session
+        .machine
+        .as_deref()
+        .unwrap_or(crate::machine::LOCAL_MACHINE_ID)
+}
+
 fn activity_matching_session_scopes(
     paths: &Paths,
     params: &ActivityRequest,
     since_ms: Option<u64>,
-) -> Result<Option<HashSet<(String, String, String)>>> {
+    depot: Option<&Depot>,
+) -> Result<Option<ActivityScopes>> {
     if params.query.is_empty() {
         return Ok(None);
     }
 
-    let index = open_index(paths)?;
-    let scopes = index
-        .session_scopes_matching_query(&QueryOptions {
-            query: params.query.clone(),
-            project: params.project.clone(),
-            roles: Vec::new(),
-            tool: None,
-            session_id: None,
-            session_scope: None,
-            source: params.source,
-            since: since_ms,
-            until: None,
-            limit: 1,
-        })?
-        .into_iter()
-        .map(|(source, session_id, source_path)| {
-            (source.storage_label().to_string(), session_id, source_path)
-        })
-        .collect();
-    Ok(Some(scopes))
+    let options = QueryOptions {
+        query: params.query.clone(),
+        project: params.project.clone(),
+        roles: Vec::new(),
+        tool: None,
+        session_id: None,
+        session_scope: None,
+        source: params.source,
+        since: since_ms,
+        until: None,
+        limit: 1,
+    };
+    let matching = match depot {
+        Some(depot) => {
+            crate::machine::matching_sessions(depot, &options, true)?.unwrap_or_default()
+        }
+        None => HashMap::from([(
+            crate::machine::LOCAL_MACHINE_ID.to_string(),
+            open_index(paths)?.session_scopes_matching_query(&options)?,
+        )]),
+    };
+    let scopes = matching.into_iter().map(|(machine, sessions)| {
+        let sessions = sessions
+            .into_iter()
+            .map(|(source, session_id, source_path)| {
+                (source.storage_label().to_string(), session_id, source_path)
+            })
+            .collect();
+        (machine, sessions)
+    });
+    Ok(Some(scopes.collect()))
 }
 
 #[derive(Serialize)]
@@ -531,10 +558,6 @@ impl AllowedUsageScopes {
             self.copilot_session_ids.insert(scope.1.clone());
         }
         self.exact.insert(scope);
-    }
-
-    fn is_empty(&self) -> bool {
-        self.exact.is_empty()
     }
 
     fn contains(&self, source: &str, session_id: &str, source_path: &str) -> bool {
@@ -606,8 +629,19 @@ pub(crate) fn raw_activity_payload(
     params: &ActivityRequest,
     now: u64,
 ) -> Result<RawActivityPayload> {
+    raw_activity_payload_over(paths, params, now, None)
+}
+
+/// Activity recorded under `paths`, with search terms and usage looked up in `depot` instead of
+/// there.
+pub(crate) fn raw_activity_payload_over(
+    paths: &Paths,
+    params: &ActivityRequest,
+    now: u64,
+    depot: Option<&Depot>,
+) -> Result<RawActivityPayload> {
     let config = UserConfig::load(paths)?;
-    let token_usage_enabled = config.token_usage_enabled();
+    let token_usage_enabled = depot.is_some() || config.token_usage_enabled();
     let since_ms = params
         .range
         .map(|range| range.since_ms(now))
@@ -618,7 +652,7 @@ pub(crate) fn raw_activity_payload(
         86_400_000
     };
     let mut buckets: BTreeMap<(u64, String), u64> = BTreeMap::new();
-    let matching_scopes = activity_matching_session_scopes(paths, params, since_ms)?;
+    let matching_scopes = activity_matching_session_scopes(paths, params, since_ms, depot)?;
 
     let mut warnings = Vec::new();
     let partial = match (params.metric, matching_scopes.as_ref()) {
@@ -649,11 +683,15 @@ pub(crate) fn raw_activity_payload(
                 Some(params.origin),
                 None,
             )? {
-                if !matching_scopes.contains(&(
+                let scope = (
                     session.source.storage_label().to_string(),
                     session.session_id.clone(),
                     session.source_path.clone(),
-                )) {
+                );
+                if !matching_scopes
+                    .get(activity_machine(&session))
+                    .is_some_and(|scopes| scopes.contains(&scope))
+                {
                     continue;
                 }
                 add_activity_value(
@@ -670,34 +708,50 @@ pub(crate) fn raw_activity_payload(
         (ActivityMetric::Tokens, Some(matching_scopes)) => {
             let store =
                 AnalyticsStore::open_read_only(analytics_path(&paths.state))?.without_titles();
-            let allowed_scopes = store
-                .query_sessions_filtered(
-                    params.source,
-                    since_ms,
-                    params.project.as_deref(),
-                    ProjectGrouping::Flat,
-                    Some(params.origin),
-                    None,
-                )?
-                .into_iter()
-                .map(|session| {
-                    (
-                        session.source.storage_label().to_string(),
-                        session.session_id,
-                        session.source_path,
-                    )
-                })
-                .filter(|scope| matching_scopes.contains(scope))
-                .fold(AllowedUsageScopes::default(), |mut scopes, scope| {
-                    scopes.insert(scope);
-                    scopes
-                });
+            let mut allowed_scopes: HashMap<String, AllowedUsageScopes> = HashMap::new();
+            for session in store.query_sessions_filtered(
+                params.source,
+                since_ms,
+                params.project.as_deref(),
+                ProjectGrouping::Flat,
+                Some(params.origin),
+                None,
+            )? {
+                let machine = activity_machine(&session).to_string();
+                let scope = (
+                    session.source.storage_label().to_string(),
+                    session.session_id,
+                    session.source_path,
+                );
+                if matching_scopes
+                    .get(&machine)
+                    .is_some_and(|scopes| scopes.contains(&scope))
+                {
+                    allowed_scopes.entry(machine).or_default().insert(scope);
+                }
+            }
+            let allows = |machine: &str, source: &str, session_id: &str, path: &str| {
+                allowed_scopes
+                    .get(machine)
+                    .is_some_and(|scopes| scopes.contains(source, session_id, path))
+            };
             if allowed_scopes.is_empty() {
                 false
             } else {
+                // Usage events do not name a machine, so those of a depot are picked beforehand.
+                let hourly = depot
+                    .map(|depot| {
+                        depot.usage(|machine, hour| {
+                            hour.session_id.as_deref().is_some_and(|session_id| {
+                                allows(machine, &hour.source, session_id, &hour.path)
+                            })
+                        })
+                    })
+                    .transpose()?;
                 let query = UsageQuery {
                     source: params.source,
-                    project: params.project.clone(),
+                    // Published usage has the project from before a session was moved.
+                    project: params.project.clone().filter(|_| depot.is_none()),
                     project_grouping: ProjectGrouping::Flat,
                     session_keys: None,
                     since_ms,
@@ -709,6 +763,7 @@ pub(crate) fn raw_activity_payload(
                     memo_ttl_ms: 60_000,
                     claude_sources: Some(config.claude_sources()),
                     extra_paths: config.extra_paths.clone(),
+                    hourly,
                 };
                 let report = scan_usage(&query)?;
                 let partial = !report.warnings.is_empty();
@@ -717,11 +772,14 @@ pub(crate) fn raw_activity_payload(
                     let Some(session_id) = event.session_id else {
                         continue;
                     };
-                    if !allowed_scopes.contains(
-                        event.source,
-                        &session_id,
-                        event.source_path.as_ref(),
-                    ) {
+                    if depot.is_none()
+                        && !allows(
+                            crate::machine::LOCAL_MACHINE_ID,
+                            event.source,
+                            &session_id,
+                            event.source_path.as_ref(),
+                        )
+                    {
                         continue;
                     }
                     add_activity_value(
@@ -736,50 +794,70 @@ pub(crate) fn raw_activity_payload(
             }
         }
         (ActivityMetric::Tokens, None) => {
-            // Interactive/subagent subsets need the indexed session roster.
-            // Regular/all can include unindexed usage; the event review marker
-            // provides permission-review filtering independently.
-            let session_keys = if matches!(
-                params.origin,
-                SessionKindFilter::All | SessionKindFilter::Regular
-            ) {
-                None
-            } else {
-                let store =
-                    AnalyticsStore::open_read_only(analytics_path(&paths.state))?.without_titles();
-                let keys = store
-                    .query_sessions_filtered(
-                        params.source,
+            let query = if let Some(depot) = depot {
+                crate::machine::hourly_query(
+                    depot,
+                    &UsageSpec {
+                        source: params.source,
+                        project: params.project.clone(),
+                        project_grouping: ProjectGrouping::Flat,
+                        session_keys: None,
+                        machine_session_keys: None,
                         since_ms,
-                        params.project.as_deref(),
-                        ProjectGrouping::Flat,
-                        Some(params.origin),
-                        None,
-                    )?
-                    .into_iter()
-                    .map(|session| {
-                        (
-                            session.source.storage_label().to_string(),
-                            session.session_id,
-                        )
-                    })
-                    .collect::<HashSet<_>>();
-                Some(keys)
-            };
-            let query = UsageQuery {
-                source: params.source,
-                project: params.project.clone(),
-                project_grouping: ProjectGrouping::Flat,
-                session_keys,
-                since_ms,
-                until_ms: None,
-                cost_mode: CostMode::Source,
-                include_events: false,
-                include_reviews: params.origin == SessionKindFilter::All,
-                cache_path: Some(paths.state.join("usage-cache.sqlite3")),
-                memo_ttl_ms: 60_000,
-                claude_sources: Some(config.claude_sources()),
-                extra_paths: config.extra_paths.clone(),
+                        until_ms: None,
+                        cost_mode: CostMode::Source,
+                        include_events: false,
+                        memo_ttl_ms: 0,
+                        kind: Some(params.origin),
+                    },
+                )?
+            } else {
+                // Interactive/subagent subsets need the indexed session roster.
+                // Regular/all can include unindexed usage; the event review marker
+                // provides permission-review filtering independently.
+                let session_keys = if matches!(
+                    params.origin,
+                    SessionKindFilter::All | SessionKindFilter::Regular
+                ) {
+                    None
+                } else {
+                    let store = AnalyticsStore::open_read_only(analytics_path(&paths.state))?
+                        .without_titles();
+                    let keys = store
+                        .query_sessions_filtered(
+                            params.source,
+                            since_ms,
+                            params.project.as_deref(),
+                            ProjectGrouping::Flat,
+                            Some(params.origin),
+                            None,
+                        )?
+                        .into_iter()
+                        .map(|session| {
+                            (
+                                session.source.storage_label().to_string(),
+                                session.session_id,
+                            )
+                        })
+                        .collect::<HashSet<_>>();
+                    Some(keys)
+                };
+                UsageQuery {
+                    source: params.source,
+                    project: params.project.clone(),
+                    project_grouping: ProjectGrouping::Flat,
+                    session_keys,
+                    since_ms,
+                    until_ms: None,
+                    cost_mode: CostMode::Source,
+                    include_events: false,
+                    include_reviews: params.origin == SessionKindFilter::All,
+                    cache_path: Some(paths.state.join("usage-cache.sqlite3")),
+                    memo_ttl_ms: 60_000,
+                    claude_sources: Some(config.claude_sources()),
+                    extra_paths: config.extra_paths.clone(),
+                    hourly: None,
+                }
             };
             let scan_warnings = visit_usage_activity(&query, |point| {
                 add_activity_value(

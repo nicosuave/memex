@@ -85,7 +85,7 @@ fn schema_ddl_fingerprint() -> String {
 static ASSIGNED_PROJECT_SQL: LazyLock<String> = LazyLock::new(|| {
     let lookup = |key: &str| {
         format!(
-            "(SELECT o.project FROM session_projects o WHERE o.machine = 'local'
+            "(SELECT o.value FROM session_edits o WHERE o.kind = 'project' AND o.name = ''
                 AND o.source = {CANONICAL_SOURCE_SQL} AND o.session_id = sessions.{key})"
         )
     };
@@ -108,19 +108,20 @@ const CANONICAL_SOURCE_SQL: &str = "(CASE WHEN sessions.source IN ('codex-sessio
 // Tags a session carries directly or inherits from its parent.
 static SESSION_TAGS_FROM_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "session_tags t WHERE t.machine = 'local' AND t.source = {CANONICAL_SOURCE_SQL}
+        "session_edits t WHERE t.kind = 'tag' AND t.value IS NOT NULL
+            AND t.source = {CANONICAL_SOURCE_SQL}
             AND t.session_id IN (sessions.session_id, sessions.parent_session_id)"
     )
 });
 static SESSION_TAGS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "(SELECT group_concat(tag, ',') FROM (SELECT DISTINCT t.tag FROM {} ORDER BY t.tag))",
+        "(SELECT group_concat(tag, ',') FROM (SELECT DISTINCT t.name AS tag FROM {} ORDER BY tag))",
         *SESSION_TAGS_FROM_SQL
     )
 });
 static TAG_FILTER_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "EXISTS (SELECT 1 FROM {} AND t.tag = ?)",
+        "EXISTS (SELECT 1 FROM {} AND t.name = ?)",
         *SESSION_TAGS_FROM_SQL
     )
 });
@@ -154,6 +155,8 @@ pub enum ProjectGrouping {
 
 #[derive(Clone, Debug)]
 pub struct SessionRow {
+    /// Set in lists that cover several machines.
+    pub machine: Option<String>,
     pub source: SourceKind,
     pub session_id: String,
     pub source_path: String,
@@ -227,6 +230,9 @@ pub struct SessionLineage {
 /// A session row with every stored column, for `memex sessions`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionDetailRow {
+    /// Set in lists that cover several machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     pub source: SourceKind,
     pub session_id: String,
     pub source_path: String,
@@ -274,6 +280,7 @@ impl SessionDetailRow {
     pub fn into_session_row(self, grouping: ProjectGrouping) -> SessionRow {
         SessionRow {
             display_project: display_project_name(self.grouped_project(grouping)),
+            machine: self.machine,
             source: self.source,
             session_id: self.session_id,
             source_path: self.source_path,
@@ -315,6 +322,8 @@ pub struct AnalyticsStore {
     selection_grouping: ProjectGrouping,
     /// Session queries on this handle resolve provider titles into `label`.
     resolve_titles: bool,
+    /// The store lists sessions of several machines, and says whose each one is.
+    names_machines: bool,
     /// Directory of this store; the provider title cache lives beside it.
     state_dir: PathBuf,
 }
@@ -372,6 +381,7 @@ impl AnalyticsStore {
             tags: Vec::new(),
             selection_grouping: ProjectGrouping::Repository,
             resolve_titles: true,
+            names_machines: false,
             state_dir: state_dir_of(path).to_path_buf(),
         };
         store.init()?;
@@ -421,11 +431,13 @@ impl AnalyticsStore {
         };
         crate::session_meta::finalize_read_only_attach(&conn, attached)?;
         conn.pragma_update(None, "query_only", true)?;
+        let names_machines = conn.prepare("SELECT machine FROM sessions LIMIT 0").is_ok();
         Ok(Self {
             conn,
             tags: Vec::new(),
             selection_grouping: ProjectGrouping::Repository,
             resolve_titles: true,
+            names_machines,
             state_dir: state_dir.to_path_buf(),
         })
     }
@@ -461,11 +473,20 @@ impl AnalyticsStore {
             .then(|| SessionTitleLookup::new(sessions).cached_in(&self.state_dir))
     }
 
+    /// Whose session a row is, in a store that lists those of several machines.
+    fn machine_sql(&self) -> &'static str {
+        if self.names_machines {
+            "machine"
+        } else {
+            "NULL"
+        }
+    }
+
     /// Distinct user tags with the number of sessions carrying each, most used first.
     pub fn query_tags(&self) -> Result<Vec<(String, u64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT tag, count(*) FROM session_tags WHERE machine = 'local'
-             GROUP BY tag ORDER BY count(*) DESC, tag",
+            "SELECT name, count(*) FROM session_edits WHERE kind = 'tag' AND value IS NOT NULL
+             GROUP BY name ORDER BY count(*) DESC, name",
         )?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -490,7 +511,8 @@ impl AnalyticsStore {
     /// Whether any session has a user project assignment.
     pub fn has_project_assignments(&self) -> Result<bool> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_projects WHERE machine = 'local')",
+            "SELECT EXISTS(SELECT 1 FROM session_edits
+                           WHERE kind = 'project' AND value IS NOT NULL)",
             [],
             |row| row.get(0),
         )?)
@@ -684,9 +706,10 @@ impl AnalyticsStore {
         let mut sql = format!(
             "SELECT source, session_id, source_path, project,
                     {} AS display_project,
-                    cwd, last_at, message_count, label, conversation_kind
+                    cwd, last_at, message_count, label, conversation_kind, {}
              FROM sessions",
-            project_sql(grouping)
+            project_sql(grouping),
+            self.machine_sql(),
         );
         let mut clauses = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
@@ -750,6 +773,7 @@ impl AnalyticsStore {
             let project: String = row.get(3)?;
             let display_project = display_project_name(&row.get::<_, String>(4)?);
             Ok(SessionRow {
+                machine: row.get(10)?,
                 source,
                 session_id: row.get(1)?,
                 source_path: row.get(2)?,
@@ -838,8 +862,9 @@ impl AnalyticsStore {
         let mut sql = format!(
             "SELECT source, session_id, source_path, project, repo_project,
                     cwd, git_root, started_at, last_at, message_count, label, conversation_kind,
-                    parent_session_id, {assigned}, {tags}
+                    parent_session_id, {assigned}, {tags}, {machine}
              FROM sessions",
+            machine = self.machine_sql(),
             assigned = *ASSIGNED_PROJECT_SQL,
             tags = *SESSION_TAGS_SQL,
         );
@@ -868,6 +893,7 @@ impl AnalyticsStore {
             let repo_project: Option<String> = row.get(4)?;
             let source_path: String = row.get(2)?;
             Ok(SessionDetailRow {
+                machine: row.get(15)?,
                 source,
                 session_id: row.get(1)?,
                 profile: session_profile(source, &source_path),
@@ -921,6 +947,26 @@ impl AnalyticsStore {
         grouping: ProjectGrouping,
         cwd: Option<&str>,
     ) -> Result<Vec<crate::index::SessionScopeKey>> {
+        self.search_scopes(project, grouping, cwd, |key, _| Ok(key))
+    }
+
+    /// As [`Self::query_search_scopes`], with the machine that each session is on.
+    pub(crate) fn query_machine_search_scopes(
+        &self,
+        project: Option<&str>,
+        grouping: ProjectGrouping,
+        cwd: Option<&str>,
+    ) -> Result<Vec<(String, crate::index::SessionScopeKey)>> {
+        self.search_scopes(project, grouping, cwd, |key, row| Ok((row.get(3)?, key)))
+    }
+
+    fn search_scopes<T>(
+        &self,
+        project: Option<&str>,
+        grouping: ProjectGrouping,
+        cwd: Option<&str>,
+        scope: impl Fn(crate::index::SessionScopeKey, &rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
         let (mut predicate, mut values) =
             session_selection_sql(None, None, cwd, None, None, &[], None, None, &self.tags);
         if let Some(project) = project {
@@ -933,15 +979,17 @@ impl AnalyticsStore {
             values.push(rusqlite::types::Value::Text(project.to_string()));
         }
         let mut statement = self.conn.prepare(&format!(
-            "select source, session_id, source_path from sessions{predicate}"
+            "select source, session_id, source_path, {} from sessions{predicate}",
+            self.machine_sql()
         ))?;
         let rows = statement.query_map(params_from_iter(values), |row| {
             let source: String = row.get(0)?;
-            Ok(crate::index::SessionScopeKey {
+            let key = crate::index::SessionScopeKey {
                 source: SourceKind::from_label(&source).unwrap_or(SourceKind::Claude),
                 session_id: row.get(1)?,
                 source_path: row.get(2)?,
-            })
+            };
+            scope(key, row)
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -989,21 +1037,27 @@ impl AnalyticsStore {
     }
 
     /// Count indexed identities using canonical whole-session origin metadata.
-    /// A missing row is distinct from a known primary session with a NULL kind.
+    /// A missing row is distinct from a known primary session with a NULL kind. `machine` is
+    /// whose sessions they are, in a store that lists those of several machines.
     pub fn count_session_scopes(
         &self,
+        machine: Option<&str>,
         scopes: &HashSet<(SourceKind, String, String)>,
         kind: SessionKindFilter,
     ) -> Result<Option<u64>> {
         if kind == SessionKindFilter::All {
             return Ok(Some(scopes.len() as u64));
         }
-        let mut stmt = self.conn.prepare("SELECT conversation_kind FROM sessions WHERE source = ?1 AND session_id = ?2 AND source_path = ?3")?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT conversation_kind FROM sessions
+             WHERE source = ?1 AND session_id = ?2 AND source_path = ?3 AND {} IS ?4",
+            self.machine_sql()
+        ))?;
         let mut count = 0;
         for (source, session_id, source_path) in scopes {
             let metadata = stmt
                 .query_row(
-                    params![source.storage_label(), session_id, source_path],
+                    params![source.storage_label(), session_id, source_path, machine],
                     |row| row.get::<_, Option<String>>(0),
                 )
                 .optional()?;
@@ -1353,6 +1407,29 @@ impl AnalyticsStore {
                 |row| row.get(0),
             )
             .optional()?;
+        Ok(project.map(|project| display_project_name(&project)))
+    }
+
+    /// As [`Self::project_for_session`], for a session on one of the machines listed here.
+    pub(crate) fn project_on_machine(
+        &self,
+        machine: &str,
+        record: &Record,
+        grouping: ProjectGrouping,
+    ) -> Result<Option<String>> {
+        let mut statement = self.conn.prepare_cached(&format!(
+            "SELECT {} FROM sessions
+             WHERE source = ?1 AND session_id = ?2 AND source_path = ?3 AND {} = ?4",
+            project_sql(grouping),
+            self.machine_sql()
+        ))?;
+        let session = params![
+            record.source.storage_label(),
+            record.session_id,
+            record.source_path,
+            machine
+        ];
+        let project: Option<String> = statement.query_row(session, |row| row.get(0)).optional()?;
         Ok(project.map(|project| display_project_name(&project)))
     }
 

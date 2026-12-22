@@ -1,3 +1,8 @@
+[workspace]
+members = ["crates/depot"]
+# Separate projects with their own lockfiles.
+exclude = ["apps/qt", "deploy/cloudflare"]
+
 [package]
 name = "memex"
 version = "0.41.1"
@@ -17,6 +22,7 @@ profiling = []
 cuda = ["ort/cuda"]
 
 [dependencies]
+memex-depot = { path = "crates/depot" }
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
 dialoguer = "0.11"

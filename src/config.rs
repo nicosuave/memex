@@ -644,6 +644,9 @@ pub struct UserConfig {
     /// Secret redaction settings.
     #[serde(default)]
     pub redaction: RedactionConfig,
+    /// History shared between machines through a depot.
+    #[serde(default)]
+    pub sync: SyncConfig,
     /// Dream settings.
     #[serde(default)]
     pub dream: DreamConfig,
@@ -666,6 +669,33 @@ pub struct RedactionConfig {
     /// Redact MCP HTTP responses and remote embedding requests (default true), independent
     /// of `enabled`.
     pub egress: Option<bool>,
+}
+
+/// `[sync]`: publish this machine's index to a depot and search what others published.
+/// `MEMEX_SYNC_URL`, `MEMEX_SYNC_TOKEN` and `MEMEX_SYNC_MACHINE` override the matching keys.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SyncConfig {
+    pub url: Option<String>,
+    /// Token from `memex sync token`.
+    #[serde(skip_serializing)]
+    pub token: Option<String>,
+    /// Name this machine publishes under (default: its host name).
+    pub machine: Option<String>,
+    /// Include the depot in searches (default true when the token can read).
+    pub search: Option<bool>,
+    /// Publish from the daemon (default true). The `flush_*` keys say when; whichever comes
+    /// first counts.
+    pub auto: Option<bool>,
+    /// Longest wait between uploads, such as "5m" (the default).
+    pub flush_interval: Option<String>,
+    /// Upload once the index has grown by this much, such as "16MB" (default: no limit).
+    pub flush_size: Option<String>,
+    /// Upload once nothing new has been indexed for this long, such as "1m" (default: off).
+    pub flush_idle: Option<String>,
+    /// Upload what is left when the daemon stops (default false).
+    pub flush_on_shutdown: Option<bool>,
+    /// Publish even though `[redaction] enabled` is off (default false).
+    pub allow_unredacted: Option<bool>,
 }
 
 /// `[dream]`: the offline pass that consolidates agent history into cited dreams. Opt-in:
@@ -777,6 +807,27 @@ impl MultiMachineConfig {
     }
 }
 
+const DEPOT_INDEX: &str = "depot";
+
+/// What a command asks of a machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    /// Records, session lists, tags, projects and usage.
+    Conversations,
+    Memories,
+    Sql,
+}
+
+impl std::fmt::Display for Capability {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Conversations => "conversations",
+            Self::Memories => "memories",
+            Self::Sql => "SQL",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MachineConfig {
     pub id: String,
@@ -807,6 +858,35 @@ impl MachineConfig {
         self.command.as_deref().unwrap_or("memex")
     }
 
+    /// The entry that searches `[sync] url`, answered in this process instead of over SSH.
+    fn depot(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            label: Some("Synced machines".to_string()),
+            ssh: None,
+            command: None,
+            enabled: None,
+            control: None,
+            index: Some(IndexBackendConfig {
+                kind: DEPOT_INDEX.to_string(),
+                bucket: None,
+                prefix: None,
+                cache: None,
+            }),
+        }
+    }
+
+    pub fn is_depot(&self) -> bool {
+        self.index
+            .as_ref()
+            .is_some_and(|index| index.kind == DEPOT_INDEX)
+    }
+
+    /// Synced machines publish only their conversations.
+    pub fn supports(&self, capability: Capability) -> bool {
+        capability == Capability::Conversations || !self.is_depot()
+    }
+
     pub fn uses_remote_index(&self) -> bool {
         self.index
             .as_ref()
@@ -833,6 +913,35 @@ pub struct IndexBackendConfig {
 
 impl UserConfig {
     pub fn load(paths: &Paths) -> Result<Self> {
+        let mut config = Self::load_file(paths)?;
+        let searchable = config.sync.search.unwrap_or(true)
+            && crate::sync::SyncTarget::resolve(&config.sync).is_ok_and(|target| {
+                memex_depot::peek(&target.token).is_none_or(|claims| claims.scope.can_read())
+            });
+        if searchable
+            && !config
+                .machines
+                .iter()
+                .any(|m| m.id == crate::sync::DEPOT_MACHINE_ID)
+        {
+            config
+                .machines
+                .push(MachineConfig::depot(crate::sync::DEPOT_MACHINE_ID));
+        }
+        Ok(config)
+    }
+
+    /// A configured machine, or one machine in the depot as `sync/<name>`.
+    pub fn machine(&self, id: &str) -> Option<MachineConfig> {
+        if let Some(machine) = self.machines.iter().find(|machine| machine.id == id) {
+            return Some(machine.clone());
+        }
+        let (depot, name) = id.split_once('/')?;
+        let known = self.machines.iter().any(|m| m.id == depot && m.is_depot());
+        (known && !name.is_empty()).then(|| MachineConfig::depot(id))
+    }
+
+    fn load_file(paths: &Paths) -> Result<Self> {
         let path = paths.root.join("config.toml");
         let data_root = Some(paths.root.clone());
         if !path.exists() {
