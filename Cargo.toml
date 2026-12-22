@@ -1,7 +1,7 @@
 [workspace]
 members = ["crates/depot"]
-# Built for wasm32 by its own toolchain.
-exclude = ["deploy/cloudflare"]
+# Separate projects with their own lockfiles.
+exclude = ["apps/qt", "deploy/cloudflare"]
 
 [package]
 name = "memex"
