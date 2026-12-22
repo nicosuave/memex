@@ -1,9 +1,14 @@
 #[cfg(test)]
 mod cleanup_tests;
 mod compaction;
+#[cfg(test)]
+mod docstore_tests;
 mod passage;
 mod proximity;
+pub(crate) mod reclaim_backoff;
 mod storage;
+
+pub(crate) use compaction::MIN_RECLAIM_BYTES;
 
 use crate::state::SessionScope;
 use crate::types::{Record, RecordLinks, SourceFilter};
@@ -26,6 +31,7 @@ use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWrite
 use tantivy::directory::{
     Directory, DirectoryLock, FileHandle, Lock, MmapDirectory, WatchCallback, WatchHandle, WritePtr,
 };
+use tantivy::index::IndexSettings;
 use tantivy::merge_policy::NoMergePolicy;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery, Occur, Query, RangeQuery,
@@ -36,7 +42,7 @@ use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, SchemaBuilder,
     TextFieldIndexing, TextOptions,
 };
-use tantivy::store::StoreReader;
+use tantivy::store::{Compressor, StoreReader, ZstdCompressor};
 use tantivy::{
     DocId, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, Searcher, SegmentReader,
     TantivyDocument, Term,
@@ -100,6 +106,8 @@ const REBUILD_MEMORY_BUDGET_BYTES: usize = 1 << 30;
 const INGEST_BYTES_PER_WRITER_THREAD: u64 = 8 * 1024 * 1024;
 /// Arena shared by a refresh's indexing workers when there is more than one.
 const INGEST_MEMORY_BUDGET_BYTES: usize = 256_000_000;
+/// Uncompressed bytes per document-store block. Every record read decompresses a whole block.
+const DOCSTORE_BLOCK_BYTES: usize = 16 * 1024;
 /// Tantivy's own cap on indexing threads.
 const MAX_INGEST_WRITER_THREADS: usize = 8;
 const CONTINUOUS_MAX_SEGMENTS: usize = 4096;
@@ -850,7 +858,7 @@ impl SearchIndex {
                 return Err(stale_schema_error(dir));
             }
         } else {
-            Index::create(directory, build_schema()?, Default::default())?
+            Index::create(directory, build_schema()?, docstore_settings())?
         };
         Ok(Self {
             fields: load_fields(index.schema())?,
@@ -1037,11 +1045,17 @@ impl SearchIndex {
         // CURRENT already names the new generation, so publication has succeeded. Reporting a
         // cleanup failure as an error would make callers redo the ingest, leaving another
         // unreclaimable generation behind on every retry.
-        let cleanup = prune_superseded_generations(&pending.index_root, &pending.generation_name)
-            .and_then(|()| prune_legacy_index_files(&pending.index_root))
-            .and_then(|()| storage::collect_unreachable(&pending.index_root, false).map(drop));
-        if let Err(error) = cleanup {
-            eprintln!("warning: index cleanup failed; run `memex index gc`: {error:#}");
+        clean_up_after_publication(&pending.index_root, &pending.generation_name);
+        Ok(())
+    }
+
+    /// Delete generations that nothing holds a lease on any more. Publication does this too, but
+    /// it cannot delete a generation that the publishing process itself still has open.
+    pub(crate) fn remove_superseded_generations(dir: &Path) -> Result<()> {
+        let _store_guard = storage::lock_store(dir)?;
+        let current = resolve_current_generation(dir);
+        if let Some(name) = current.as_deref().and_then(Path::file_name) {
+            clean_up_after_publication(dir, &name.to_string_lossy());
         }
         Ok(())
     }
@@ -2465,9 +2479,22 @@ fn ingest_writer_threads(input_bytes: Option<u64>) -> Option<usize> {
         .filter(|threads| *threads < default_threads.max(2))
 }
 
+/// Settings of a new index. An existing index keeps the ones in its metadata until
+/// `memex index compact --recompress`, because older binaries cannot open these.
+fn docstore_settings() -> IndexSettings {
+    IndexSettings {
+        docstore_compression: Compressor::Zstd(ZstdCompressor::default()),
+        docstore_blocksize: DOCSTORE_BLOCK_BYTES,
+        ..Default::default()
+    }
+}
+
 fn create_index_in_dir(dir: &Path) -> Result<SearchIndex> {
     let schema = build_schema()?;
-    let index = Index::create_in_dir(dir, schema.clone())?;
+    let index = Index::builder()
+        .schema(schema.clone())
+        .settings(docstore_settings())
+        .create_in_dir(dir)?;
     let fields = load_fields(schema)?;
     Ok(SearchIndex {
         index,
@@ -2694,6 +2721,16 @@ fn lock_generation_file(path: &Path, file: File) -> Result<GenerationLease> {
         path.display()
     );
     Ok(GenerationLease { file: Some(file) })
+}
+
+/// Call with the store locked.
+fn clean_up_after_publication(index_root: &Path, current: &str) {
+    let cleanup = prune_superseded_generations(index_root, current)
+        .and_then(|()| prune_legacy_index_files(index_root))
+        .and_then(|()| storage::collect_unreachable(index_root, false).map(drop));
+    if let Err(error) = cleanup {
+        eprintln!("warning: index cleanup failed; run `memex index gc`: {error:#}");
+    }
 }
 
 fn prune_superseded_generations(index_root: &Path, current: &str) -> Result<()> {
@@ -3752,7 +3789,10 @@ mod tests {
             .unwrap();
         append.publish_generation().unwrap();
         let base = SearchIndex::open_existing(tmp.path()).unwrap();
-        assert!(base.needs_compaction().unwrap());
+        assert!(
+            base.needs_compaction(&reclaim_backoff::ReclaimBackoff::default().rule(0))
+                .unwrap()
+        );
         let merge = SearchIndex::open_or_create_for_ingest(tmp.path()).unwrap();
         assert_eq!(
             merge
@@ -3770,7 +3810,11 @@ mod tests {
                 .contains(&heavy)
         );
         assert_eq!(current.doc_count().unwrap(), 320);
-        assert!(!current.needs_compaction().unwrap());
+        assert!(
+            !current
+                .needs_compaction(&reclaim_backoff::ReclaimBackoff::default().rule(0))
+                .unwrap()
+        );
     }
 
     #[test]

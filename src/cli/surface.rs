@@ -23,11 +23,15 @@ pub(super) enum IndexCommand {
         #[command(flatten)]
         index: IndexArgs,
     },
-    /// Merge segments below 5% of the corpus, excluding the three largest
+    /// Merge similarly sized small segments, or rewrite one that is mostly deleted
     #[command(hide = true)]
     Compact {
         #[arg(long)]
         root: Option<PathBuf>,
+        /// Rewrite every segment stored with LZ4 as zstd; Memex 0.41 and older cannot open
+        /// the result
+        #[arg(long)]
+        recompress: bool,
     },
     /// Reclaim unreachable generations (requires stopped readers)
     Gc {
@@ -241,7 +245,9 @@ impl Commands {
                     dry_run,
                     offline,
                 },
-                IndexCommand::Compact { root } => Self::IndexCompact { root },
+                IndexCommand::Compact { root, recompress } => {
+                    Self::IndexCompact { root, recompress }
+                }
                 IndexCommand::Embed { model, root } => Self::Embed {
                     model,
                     root,

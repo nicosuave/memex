@@ -277,7 +277,7 @@ pub(super) fn writer_loop(
     // A deletion can create a new small tier too. Remember it while we
     // still own the ingest lease, before CURRENT or the checkpoint can
     // become visible without the scheduler ever getting to run.
-    if index.needs_compaction()? {
+    if index.needs_compaction(&crate::machine::reclaim_rule(&paths))? {
         crate::machine::note_compaction_pending(&paths)?;
     }
     index.publish_generation()?;
