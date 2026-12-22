@@ -16,6 +16,7 @@ pub struct PublishedFiles {
     pub files: Vec<(String, u64)>,
     /// Ranges of each file that every search reads.
     pub hot: HotRanges,
+    pub(super) index: Index,
     directory: Box<dyn Directory>,
     /// Keeps the generation from being cleaned up while its files are read.
     _lease: GenerationLease,
@@ -75,13 +76,14 @@ fn published_generation(generation: &Path) -> Result<PublishedFiles> {
         segments: index.searchable_segment_metas()?.len(),
         files,
         hot,
+        index,
         directory,
         _lease: lease,
     })
 }
 
 /// File names and sizes, in name order.
-fn file_sizes(index: &Index, directory: &dyn Directory) -> Result<Vec<(String, u64)>> {
+pub(super) fn file_sizes(index: &Index, directory: &dyn Directory) -> Result<Vec<(String, u64)>> {
     let mut files = Vec::new();
     for path in committed_files(index)? {
         let Some(name) = path.to_str() else { continue };

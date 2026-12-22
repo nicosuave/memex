@@ -6,10 +6,13 @@
 mod client;
 mod data;
 mod directory;
+mod exclude;
+mod filtered;
 mod fold;
 mod mirror;
 mod page_file;
 mod pages;
+mod preview;
 mod push;
 pub mod schedule;
 pub mod serve;
@@ -21,6 +24,7 @@ mod view;
 pub use client::DepotClient;
 pub use data::Freshness;
 pub use fold::{FoldOptions, FoldReport, fold};
+pub use preview::{Listing, preview};
 pub use push::{PushReport, push};
 pub use vectors::PublishedVectors;
 

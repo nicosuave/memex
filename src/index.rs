@@ -3,6 +3,7 @@ mod cleanup_tests;
 mod compaction;
 #[cfg(test)]
 mod docstore_tests;
+mod filtered;
 mod passage;
 mod proximity;
 mod published;
@@ -11,8 +12,9 @@ mod remote;
 mod storage;
 
 pub(crate) use compaction::MIN_RECLAIM_BYTES;
+pub(crate) use filtered::{PublishedSegment, RewrittenSegment, StoredTexts};
 pub use published::PublishedFiles;
-pub(crate) use published::hot_ranges_in;
+pub(crate) use published::{HotRanges, hot_ranges_in};
 pub(crate) use remote::{RemoteDirectory, deletion_list, in_parallel, merge_all, stub_store};
 
 use crate::state::SessionScope;

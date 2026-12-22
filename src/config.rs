@@ -696,6 +696,11 @@ pub struct SyncConfig {
     pub flush_on_shutdown: Option<bool>,
     /// Publish even though `[redaction] enabled` is off (default false).
     pub allow_unredacted: Option<bool>,
+    /// Never publish sessions of these folders and projects. A glob with `/` matches a folder
+    /// and all below it (`~/` is the home directory), one without matches a project or the name
+    /// of any folder on the way.
+    #[serde(default)]
+    pub exclude: Vec<String>,
 }
 
 /// `[dream]`: the offline pass that consolidates agent history into cited dreams. Opt-in:

@@ -5,6 +5,7 @@
 //! `wrangler dev` in deploy/cloudflare.
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -155,8 +156,8 @@ impl Proxy {
 
 struct Machine {
     name: String,
-    /// Its depot's address and whether its token may publish, for removing it at the end.
-    depot: String,
+    /// Its first settings and whether its token may publish, for removing it at the end.
+    settings: String,
     publishes: bool,
     home: Arc<TempDir>,
     root: PathBuf,
@@ -187,17 +188,14 @@ impl Machine {
         } else {
             "embeddings = false\n"
         };
-        fs::write(
-            root.join("config.toml"),
-            format!(
-                "{embeddings}{config}\n[sync]\nurl = {:?}\ntoken = {token:?}\nmachine = {name:?}\n",
-                depot.url
-            ),
-        )
-        .unwrap();
+        let settings = format!(
+            "{embeddings}{config}\n[sync]\nurl = {:?}\ntoken = {token:?}\nmachine = {name:?}\n",
+            depot.url
+        );
+        fs::write(root.join("config.toml"), &settings).unwrap();
         Self {
             name,
-            depot: depot.url.clone(),
+            settings,
             publishes: scope != "read",
             home,
             root,
@@ -210,6 +208,15 @@ impl Machine {
     }
 
     fn say(&self, session: &str, turn: usize, text: &str) {
+        self.say_in(
+            json!("/srv/only-on-that-machine"),
+            session,
+            turn,
+            json!(text),
+        );
+    }
+
+    fn say_in(&self, directory: Value, session: &str, turn: usize, content: Value) {
         self.record(
             session,
             json!({
@@ -218,11 +225,40 @@ impl Machine {
                 "parentUuid": Value::Null,
                 "sessionId": session,
                 "isSidechain": false,
-                "cwd": "/srv/only-on-that-machine",
+                "cwd": directory,
                 "timestamp": format!("2026-07-26T17:00:{turn:02}Z"),
-                "message": { "content": text }
+                "message": { "content": content }
             }),
         );
+    }
+
+    /// Below the home directory of this machine.
+    fn folder(&self, path: &str) -> Value {
+        json!(self.home.path().join(path))
+    }
+
+    /// Settings for `[sync]`, which is the last section.
+    fn exclude(&self, settings: &str) {
+        self.configure(|config| {
+            let lines = config.lines().filter(|line| !line.starts_with("exclude"));
+            let kept: String = lines.map(|line| format!("{line}\n")).collect();
+            format!("{kept}{settings}\n")
+        });
+    }
+
+    /// The names of the segments of the newest head, and that head.
+    fn head(&self, data: &Path) -> (Vec<String>, Value) {
+        let heads = fs::read_dir(data.join("heads").join(&self.name)).unwrap();
+        let newest = heads.map(|head| head.unwrap().path()).max().unwrap();
+        let head: Value = serde_json::from_slice(&fs::read(newest).unwrap()).unwrap();
+        let mut segments: Vec<String> = head["files"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|name| name.split('.').next().unwrap().to_string())
+            .collect();
+        segments.dedup();
+        (segments, head)
     }
 
     /// A reply that used some tokens.
@@ -380,14 +416,8 @@ impl Drop for Machine {
         if std::env::var_os("MEMEX_TEST_DEPOT_URL").is_none() || !self.publishes {
             return;
         }
-        // A test may have put a proxy in between, which is gone by now.
-        self.configure(|config| {
-            let lines = config.lines().map(|line| match line.starts_with("url = ") {
-                true => format!("url = {:?}\n", self.depot),
-                false => format!("{line}\n"),
-            });
-            lines.collect()
-        });
+        // A test may have put a proxy in between, which is gone by now, or broken the settings.
+        self.configure(|_| self.settings.clone());
         let removed = self.try_output(&["sync", "remove", &self.name]);
         if !std::thread::panicking() {
             removed.expect("remove the machine from the shared depot");
@@ -1908,4 +1938,660 @@ fn contains(directory: &Path, needle: &[u8]) -> bool {
                 .any(|window| window == needle)
         }
     })
+}
+
+/// Everything the files of a depot say, compressed or not: the files themselves, every zstd
+/// frame in them, and every dictionary entry and stored record of the indexes.
+fn everything_in(data: &Path) -> Vec<u8> {
+    let mut blobs = std::collections::HashMap::new();
+    let mut said = Vec::new();
+    let folders = |path: PathBuf| {
+        let entries = fs::read_dir(path).into_iter().flatten();
+        let mut paths: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
+        paths.sort();
+        paths
+    };
+    for machine in folders(data.join("blobs")) {
+        for blob in folders(machine.clone()) {
+            let parts = folders(blob.clone()).into_iter();
+            let bytes: Vec<u8> = parts.flat_map(|part| fs::read(part).unwrap()).collect();
+            said.extend_from_slice(&bytes);
+            said.push(b'\n');
+            for at in 0..bytes.len().saturating_sub(4) {
+                if bytes[at..at + 4] == [0x28, 0xB5, 0x2F, 0xFD]
+                    && let Ok(frame) = zstd::stream::read::Decoder::with_buffer(&bytes[at..])
+                {
+                    let _ = std::io::Read::read_to_end(&mut frame.single_frame(), &mut said);
+                    said.push(b'\n');
+                }
+            }
+            blobs.insert(blob.file_name().unwrap().to_owned(), bytes);
+        }
+    }
+    for machine in folders(data.join("heads")) {
+        for head in folders(machine) {
+            let head = fs::read(head).unwrap();
+            said.extend_from_slice(&head);
+            let head: Value = serde_json::from_slice(&head).unwrap();
+            let index = tempfile::tempdir().unwrap();
+            for (name, span) in head["files"].as_object().into_iter().flatten() {
+                let number = |field: &str| span[field].as_u64().unwrap() as usize;
+                let blob = &blobs[std::ffi::OsStr::new(span["blob"].as_str().unwrap())];
+                let bytes = &blob[number("offset")..number("offset") + number("bytes")];
+                fs::write(index.path().join(name), bytes).unwrap();
+            }
+            if head["files"]
+                .as_object()
+                .is_none_or(|files| files.is_empty())
+            {
+                continue;
+            }
+            fs::write(index.path().join("meta.json"), head["meta"].to_string()).unwrap();
+            read_index(index.path(), &mut said);
+        }
+    }
+    said
+}
+
+fn read_index(directory: &Path, said: &mut Vec<u8>) {
+    use tantivy::{Document, TantivyDocument, index::SegmentReader};
+    let index = tantivy::Index::open_in_dir(directory).unwrap();
+    let schema = index.schema();
+    for segment in index.searchable_segments().unwrap() {
+        let segment = SegmentReader::open(&segment).unwrap();
+        for (field, entry) in schema.fields() {
+            if entry.is_indexed() {
+                let terms = segment.inverted_index(field).unwrap();
+                let mut terms = terms.terms().stream().unwrap();
+                while terms.advance() {
+                    said.extend_from_slice(terms.key());
+                    said.push(b'\n');
+                }
+            }
+            if entry.is_fast()
+                && let Some(column) = segment.fast_fields().str(entry.name()).unwrap()
+            {
+                let mut terms = column.dictionary().stream().unwrap();
+                while terms.advance() {
+                    said.extend_from_slice(terms.key());
+                    said.push(b'\n');
+                }
+            }
+        }
+        let store = segment.get_store_reader(1).unwrap();
+        for document in store.iter::<TantivyDocument>(None) {
+            said.extend_from_slice(document.unwrap().to_json(&schema).as_bytes());
+            said.push(b'\n');
+        }
+    }
+}
+
+fn says(everything: &[u8], word: &str) -> bool {
+    let wanted = word.to_lowercase().into_bytes();
+    let mut windows = everything.windows(wanted.len());
+    windows.any(|window| window.eq_ignore_ascii_case(&wanted))
+}
+
+/// What only sessions say that are to be held back.
+const PRIVATE: [&str; 14] = [
+    "private-folder",
+    "private-name",
+    "private-child",
+    "private-parent",
+    "private-nowhere",
+    "acme-backend",
+    "wallabyword",
+    "wallabytitle",
+    "wallabytag",
+    "wallabyproject",
+    "bettongword",
+    "potorooword",
+    "quollword",
+    "dibblerword",
+];
+
+const EXCLUDE: &str = "exclude = [\"~/Code/acme-*\", \"*-Tools\"]";
+
+/// An ordinary session, and one for each reason to hold a session back.
+fn mixed_history(author: &Machine) {
+    author.say("public-one", 1, "an ordinary numbat plan");
+    author.reply("public-one", 2, "the numbat plan is ready", 700);
+    let work = || author.folder("Code/acme-backend/.claude/worktrees/fix/src");
+    author.say_in(work(), "private-folder", 1, json!("the wallabyword plan"));
+    author.reply("private-folder", 2, "a wallabyword reply", 90);
+    author.record(
+        "private-folder",
+        json!({"type": "custom-title", "sessionId": "private-folder", "customTitle": "Wallabytitle"}),
+    );
+    let open = || json!("/srv/only-on-that-machine");
+    let tools = json!("/srv/secret-tools/src");
+    author.say_in(tools, "private-name", 1, json!("the potorooword plan"));
+    // One was forked from a session that is held back, the other had one forked from it.
+    let fork = |id: &str, from: &str, directory: Value, text: &str| {
+        author.record(
+            id,
+            json!({
+                "type": "user", "uuid": format!("{id}-0"), "sessionId": id, "cwd": directory,
+                "timestamp": "2026-07-26T17:00:00Z",
+                "forkedFrom": {"sessionId": from, "messageUuid": format!("{id}-0")},
+                "message": {"content": "the message it was forked at"}
+            }),
+        );
+        author.say_in(directory, id, 1, json!(text));
+    };
+    fork(
+        "private-child",
+        "private-folder",
+        open(),
+        "the bettongword idea",
+    );
+    author.say("private-parent", 1, "the quollword idea");
+    fork(
+        "private-folder-2",
+        "private-parent",
+        work(),
+        "more wallabyword",
+    );
+    author.say_in(
+        Value::Null,
+        "private-nowhere",
+        1,
+        json!("the dibblerword idea"),
+    );
+}
+
+#[test]
+fn nothing_of_a_held_back_session_reaches_the_depot() {
+    let depot = Depot::start();
+    let Some((_, data)) = &depot.server else {
+        return; // Reads the depot's files.
+    };
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let usage = format!("token_usage = true\n{REDACTED}");
+    let author = Machine::new(&depot, "author", "push", &usage);
+    author.exclude(EXCLUDE);
+    mixed_history(&author);
+    author.output(&["index"]);
+    author.output(&["session", "tag", "add", "public-one", "marsupial"]);
+    author.output(&["session", "tag", "add", "private-folder", "wallabytag"]);
+    author.output(&["session", "set-project", "private-folder", "wallabyproject"]);
+    let push = author.push();
+    assert_eq!(push["segments"], 1, "{push}");
+
+    let everything = everything_in(data.path());
+    assert!(says(&everything, "numbat") && says(&everything, "marsupial"));
+    for word in PRIVATE {
+        assert!(!says(&everything, word), "{word}");
+    }
+    assert_eq!(reader.find("numbat").len(), 2);
+    let public = [(author.id(), "public-one".to_string())];
+    assert_eq!(reader.sessions(&[]), public);
+    assert_eq!(reader.sessions(&["--tag", "marsupial"]), public);
+    let used = reader.run(&["usage", "--machine", &author.id(), "--format", "json"]);
+    assert_eq!(used[0]["total_tokens"], 710);
+
+    assert_eq!(author.push()["writes"], 0);
+    // The author still finds everything itself.
+    let local = [
+        "search",
+        "wallabyword",
+        "--machine",
+        "local",
+        "--format",
+        "jsonl",
+    ];
+    assert_eq!(author.run(&local).len(), 3);
+}
+
+#[test]
+fn excluding_later_removes_what_was_published() {
+    let depot = Depot::start();
+    let Some((_, data)) = &depot.server else {
+        return; // Reads the depot's files, and time passes by editing them.
+    };
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let usage = format!("token_usage = true\n{REDACTED}");
+    let author = Machine::new(&depot, "author", "push", &usage);
+    mixed_history(&author);
+    author.output(&["index"]);
+    author.output(&["session", "tag", "add", "private-folder", "wallabytag"]);
+    author.output(&["session", "set-project", "private-folder", "wallabyproject"]);
+    author.push();
+    // Nothing is held back yet. This also shows that the check would notice each of the words.
+    let everything = everything_in(data.path());
+    for word in PRIVATE {
+        assert!(says(&everything, word), "{word}");
+    }
+    assert!(!author.root.join("sync/filtered").exists());
+    assert_eq!(reader.find("wallabyword").len(), 3);
+
+    author.exclude(EXCLUDE);
+    author.push();
+    for word in [
+        "wallabyword",
+        "bettongword",
+        "potorooword",
+        "quollword",
+        "dibblerword",
+    ] {
+        assert!(reader.find(word).is_empty(), "{word}");
+    }
+    assert_eq!(reader.sessions(&[]).len(), 1);
+    assert_eq!(reader.find("numbat").len(), 2);
+
+    // The depot cleans up an hour later.
+    let (_, mut head) = author.head(data.path());
+    let earlier = |at: &mut Value| *at = json!(at.as_u64().unwrap() - 2 * 60 * 60 * 1000);
+    earlier(&mut head["committed_at_ms"]);
+    for entry in head["retired"].as_array_mut().unwrap() {
+        earlier(&mut entry["at_ms"]);
+    }
+    let newest = format!(
+        "heads/{}/{:020}",
+        author.name,
+        head["generation"].as_u64().unwrap()
+    );
+    fs::write(data.path().join(newest), head.to_string()).unwrap();
+    assert_eq!(author.push()["writes"], 0);
+    let everything = everything_in(data.path());
+    assert!(says(&everything, "numbat"));
+    for word in PRIVATE {
+        assert!(!says(&everything, word), "{word}");
+    }
+
+    // Allowing them again publishes them again.
+    author.exclude("");
+    author.push();
+    assert_eq!(reader.find("wallabyword").len(), 3);
+    assert!(!author.root.join("sync/filtered").exists());
+}
+
+#[test]
+fn a_copy_is_neither_written_nor_uploaded_twice() {
+    let depot = Depot::start();
+    let Some((_, data)) = &depot.server else {
+        return; // Reads the depot's files.
+    };
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.exclude(EXCLUDE);
+    mixed_history(&author);
+    for session in 0..40 {
+        for turn in 1..20 {
+            let text = format!("bilby note {session} {turn} {}", "padding ".repeat(20));
+            author.say(&format!("public-many-{session}"), turn, &text);
+        }
+    }
+    author.say("public-deleted", 1, "a kowari nobody wants to keep");
+    author.say("public-rewritten", 1, "a mulgara before the rewrite");
+    let first = author.push();
+    let (segments, _) = author.head(data.path());
+    let [copy] = &segments[..] else {
+        panic!("{segments:?}")
+    };
+    // Only what the next push needs to know stays on disk.
+    let kept = || {
+        let filtered = fs::read_dir(author.root.join("sync/filtered")).unwrap();
+        let folders = filtered.map(|entry| entry.unwrap().path());
+        let folders = folders.filter(|folder| folder.is_dir());
+        let files = folders.flat_map(|folder| fs::read_dir(folder).unwrap());
+        let mut names: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(kept(), ["findings", "version"]);
+
+    // As if earlier pushes had been killed while they wrote a copy.
+    let filtered = author.root.join("sync/filtered");
+    let current = fs::read_dir(&filtered)
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    let current = current.filter(|path| path.is_dir()).last().unwrap();
+    let abandoned = [current.join("copy"), filtered.join("0123abcd/copy")];
+    for copy in &abandoned {
+        fs::create_dir_all(copy).unwrap();
+        fs::write(copy.join("half.store"), "half").unwrap();
+    }
+    author.say("public-new", 1, "a dunnart from later");
+    let second = author.push();
+    assert_eq!(reader.find("dunnart").len(), 1);
+    assert!(abandoned.iter().all(|copy| !copy.exists()));
+    let (segments, _) = author.head(data.path());
+    assert!(
+        segments.len() == 2 && segments.contains(copy),
+        "{segments:?}"
+    );
+    let sent = |push: &Value| push["uploaded_bytes"].as_u64().unwrap();
+    assert!(sent(&second) < sent(&first) / 2, "{first} {second}");
+
+    // One session loses its records, another disappears altogether.
+    let transcripts = author.home.path().join(".claude/projects/-tmp-sync");
+    fs::write(transcripts.join("public-rewritten.jsonl"), "").unwrap();
+    author.say(
+        "public-rewritten",
+        1,
+        "a phascogale after the rewrite, which is longer",
+    );
+    fs::write(transcripts.join("public-deleted.jsonl"), "").unwrap();
+    let other = json!({
+        "type": "user", "uuid": "other-1", "sessionId": "public-other",
+        "cwd": "/srv/only-on-that-machine", "timestamp": "2026-07-26T17:02:00Z",
+        "message": {"content": "an antechinus in the transcript of the other one"}
+    });
+    author.record("public-deleted", other);
+    author.push();
+    assert_eq!(reader.find("phascogale").len(), 1);
+    assert_eq!(reader.find("antechinus").len(), 1);
+    assert!(reader.find("mulgara").is_empty() && reader.find("kowari").is_empty());
+    let (segments, head) = author.head(data.path());
+    assert!(segments.contains(copy), "{segments:?}");
+    let files = head["files"].as_object().unwrap();
+    let marks = files.keys().filter(|name| name.ends_with(".del"));
+    let marks: Vec<_> = marks
+        .filter(|name| name.starts_with(copy.as_str()))
+        .collect();
+    assert_eq!(marks.len(), 1, "{:?}", files.keys());
+    assert_eq!(author.push()["writes"], 0);
+
+    // A session of the copy moves to an excluded project.
+    author.output(&["session", "set-project", "public-many-7", "secret-tools"]);
+    author.push();
+    assert_eq!(reader.count(&[]), json!(43));
+    let (segments, _) = author.head(data.path());
+    assert!(!segments.contains(copy), "{segments:?}");
+    assert!(!says(
+        &everything_in_newest(data.path(), &author),
+        "bilby note 7 "
+    ));
+}
+
+#[test]
+fn allowing_sessions_later_adds_only_those() {
+    let depot = Depot::start();
+    let Some((_, data)) = &depot.server else {
+        return; // Reads the depot's files.
+    };
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.exclude(EXCLUDE);
+    mixed_history(&author);
+    for turn in 1..200 {
+        let digest = Sha256::digest(turn.to_string());
+        author.say("public-many", turn, &format!("bilby {digest:x} ").repeat(3));
+    }
+    let first = author.push();
+    let segments = || author.head(data.path()).0;
+    let [copy] = &segments()[..] else {
+        panic!("{:?}", segments())
+    };
+
+    author.exclude("exclude = [\"~/Code/acme-*\"]");
+    let second = author.push();
+    assert_eq!(reader.find("potorooword").len(), 1);
+    assert!(reader.find("wallabyword").is_empty());
+    assert!(segments().len() == 2 && segments().contains(copy));
+    let sent = |push: &Value| push["uploaded_bytes"].as_u64().unwrap();
+    assert!(sent(&second) < sent(&first) / 2, "{first} {second}");
+    assert_eq!(author.push()["writes"], 0);
+
+    // Now others, and the first of them not any more.
+    author.exclude("exclude = [\"*-tools\"]");
+    author.push();
+    assert_eq!(reader.find("wallabyword").len(), 3);
+    assert!(reader.find("potorooword").is_empty());
+    assert_eq!(segments().len(), 2);
+    let everything = everything_in_newest(data.path(), &author);
+    assert!(says(&everything, "wallabyword") && !says(&everything, "potorooword"));
+
+    author.exclude(EXCLUDE);
+    author.push();
+    assert_eq!(segments().len(), 1);
+    let everything = everything_in_newest(data.path(), &author);
+    assert!(says(&everything, "bilby"));
+    for word in PRIVATE {
+        assert!(!says(&everything, word), "{word}");
+    }
+}
+
+/// Leaves out what the depot keeps only for readers that are not done with it.
+fn everything_in_newest(data: &Path, author: &Machine) -> Vec<u8> {
+    let (_, head) = author.head(data);
+    let copy = tempfile::tempdir().unwrap();
+    let heads = copy.path().join("heads").join(&author.name);
+    fs::create_dir_all(&heads).unwrap();
+    let mut said = head.clone();
+    said["retired"] = json!([]);
+    fs::write(heads.join("1"), said.to_string()).unwrap();
+    for blob in head["blobs"].as_object().unwrap().keys() {
+        let path = Path::new("blobs").join(&author.name).join(blob);
+        fs::create_dir_all(copy.path().join(&path)).unwrap();
+        for part in fs::read_dir(data.join(&path)).unwrap() {
+            let part = part.unwrap();
+            fs::copy(part.path(), copy.path().join(&path).join(part.file_name())).unwrap();
+        }
+    }
+    everything_in(copy.path())
+}
+
+#[test]
+fn a_copy_is_written_again_for_another_depot() {
+    let first = Depot::start();
+    if first.server.is_none() {
+        return; // There is only one external depot, and starting it again would wait forever.
+    }
+    let depots = [first, Depot::start()];
+    let author = Machine::new(&depots[0], "author", "push", REDACTED);
+    author.exclude(EXCLUDE);
+    mixed_history(&author);
+    author.push();
+    author.configure(|config| config.replace(&depots[0].url, &depots[1].url));
+    author.push();
+    let reader = Machine::new(&depots[1], "reader", "read", REDACTED);
+    assert_eq!(reader.find("numbat").len(), 2);
+    assert!(reader.find("wallabyword").is_empty());
+    let (_, data) = depots[1].server.as_ref().unwrap();
+    let everything = everything_in(data.path());
+    for word in PRIVATE {
+        assert!(!says(&everything, word), "{word}");
+    }
+}
+
+#[test]
+fn a_session_missing_from_the_list_is_held_back() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.exclude("exclude = [\"nothing-like-this\"]");
+    author.say("listed", 1, "a numbat in the list");
+    author.say("forgotten", 1, "a numbat nobody listed");
+    author.output(&["index"]);
+    let list = rusqlite::Connection::open(author.root.join("state/analytics.sqlite")).unwrap();
+    let delete = "delete from sessions where session_id = 'forgotten'";
+    assert_eq!(list.execute(delete, []).unwrap(), 1);
+    author.output(&["sync", "push", "--no-index"]);
+    assert_eq!(reader.find("numbat"), ["a numbat in the list"]);
+    let held = ["sync", "preview", "--no-index", "--list", "held"];
+    let held = author.run(&held);
+    assert_eq!(
+        (&held[0]["session_id"], &held[0]["reason"]),
+        (&json!("forgotten"), &json!("unknown"))
+    );
+
+    // Without the list nobody can tell, so nothing changes.
+    list.execute("delete from meta where key = 'analytics_complete'", [])
+        .unwrap();
+    let refused = author.try_run(&["sync", "push", "--no-index"]).unwrap_err();
+    assert!(refused.contains("session list is incomplete"), "{refused}");
+    assert_eq!(reader.find("numbat").len(), 1);
+}
+
+#[test]
+fn invalid_exclusions_stop_the_push() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.say("chi", 1, "a numbat that must wait");
+    for (settings, complaint) in [
+        ("exclude = [\"~/Code/[acme\"]", "invalid glob"),
+        ("exclude = [\"memex\", \"\"]", "invalid glob"),
+        ("exclude = \"memex\"", "invalid type"),
+    ] {
+        author.exclude(settings);
+        for command in ["push", "preview"] {
+            let refused = author.try_run(&["sync", command]).unwrap_err();
+            assert!(refused.contains(complaint), "{settings}: {refused}");
+        }
+    }
+    assert!(reader.find("numbat").is_empty());
+}
+
+#[test]
+fn a_preview_says_what_would_be_held_back_and_why() {
+    let depot = Depot::start();
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    mixed_history(&author);
+    // Neither a depot nor a token.
+    author.configure(|config| config.split("[sync]").next().unwrap().to_string() + "[sync]\n");
+    let all = author.run(&["sync", "preview"]).remove(0);
+    assert_eq!(all["published"], json!({"sessions": 7, "records": 9}));
+    assert_eq!(all["held"], json!({"sessions": 0, "records": 0}));
+
+    author.exclude(EXCLUDE);
+    let counts = author.run(&["sync", "preview"]).remove(0);
+    assert_eq!(
+        counts,
+        json!({
+            "published": {"sessions": 1, "records": 2},
+            "held": {"sessions": 6, "records": 7},
+            "held_by_reason": {
+                "folder": {"sessions": 3, "records": 4},
+                "related": {"sessions": 2, "records": 2},
+                "unknown": {"sessions": 1, "records": 1}
+            }
+        })
+    );
+    let listed = |which: &str| author.run(&["sync", "preview", "--list", which]);
+    let published = listed("published");
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0]["session_id"], "public-one");
+    assert_eq!(published[0]["directory"], "/srv/only-on-that-machine");
+    let held = listed("held");
+    let folder = held
+        .iter()
+        .find(|row| row["session_id"] == "private-folder");
+    let folder = folder.unwrap();
+    assert_eq!(
+        (&folder["reason"], &folder["title"]),
+        (&json!("folder"), &json!("Wallabytitle"))
+    );
+}
+
+#[test]
+fn embeddings_of_held_back_sessions_are_not_published() {
+    let depot = Depot::start();
+    let Some((_, data)) = &depot.server else {
+        return; // Reads the depot's files.
+    };
+    let model = format!(
+        "embeddings = \"remote\"\nmodel = \"topics\"\nembedding_base_url = {:?}\n{REDACTED}",
+        embedding_server()
+    );
+    let reader = Machine::new(&depot, "reader", "read", &model);
+    let author = Machine::new(&depot, "author", "push", &model);
+    author.exclude(EXCLUDE);
+    author.say("public-one", 1, "choosing a palette for the chart");
+    let work = author.folder("Code/acme-backend");
+    author.say_in(work, "private-folder", 1, json!("tuning the postgres pool"));
+    author.push();
+    author.output(&["index", "embed"]);
+    author.push();
+    let numbers = || -> Vec<u64> {
+        let (_, head) = author.head(data.path());
+        let span = &head["data"]["vectors/0"];
+        let blob = data.path().join("blobs").join(&author.name);
+        let blob = blob.join(span["blob"].as_str().unwrap()).join("00000000");
+        let start = span["offset"].as_u64().unwrap() as usize;
+        let bytes = fs::read(blob).unwrap();
+        let (header, _) =
+            postcard::take_from_bytes::<(Option<String>, usize, Vec<u64>)>(&bytes[start..])
+                .unwrap();
+        header.2
+    };
+    assert_eq!(numbers().len(), 1);
+    let hits = reader.hits(&["database", "--semantic", "--machine", "sync"]);
+    assert_eq!(
+        hits,
+        [(author.id(), "choosing a palette for the chart".into())]
+    );
+    assert_eq!(author.push()["writes"], 0);
+    author.exclude("");
+    author.push();
+    assert_eq!(numbers().len(), 2);
+}
+
+#[test]
+fn tags_of_other_machines_sessions_are_still_shared() {
+    let depot = Depot::start();
+    let sandbox = Machine::new(&depot, "sandbox", "push", REDACTED);
+    let laptop = Machine::new(&depot, "laptop", "full", REDACTED);
+    let desktop = Machine::new(&depot, "desktop", "full", REDACTED);
+    laptop.exclude(EXCLUDE);
+    sandbox.say("public-there", 1, "a numbat plan");
+    sandbox.push();
+    laptop.say("public-here", 1, "another numbat plan");
+    let work = laptop.folder("Code/acme-backend");
+    laptop.say_in(work, "private-folder", 1, json!("the wallabyword plan"));
+    laptop.push();
+    for tag in ["marsupial", "secret-tools"] {
+        let tag = [
+            "session",
+            "tag",
+            "add",
+            "public-there",
+            tag,
+            "--machine",
+            "sync",
+        ];
+        laptop.run(&tag);
+    }
+    laptop.output(&["session", "tag", "add", "private-folder", "wallabytag"]);
+    laptop.push();
+    let there = [(sandbox.id(), "public-there".to_string())];
+    assert_eq!(desktop.sessions(&["--tag", "marsupial"]), there);
+    assert!(desktop.sessions(&["--tag", "secret-tools"]).is_empty());
+    if let Some((_, data)) = &depot.server {
+        let everything = everything_in(data.path());
+        assert!(says(&everything, "marsupial"));
+        assert!(!says(&everything, "secret-tools") && !says(&everything, "wallabytag"));
+    }
+}
+
+#[test]
+fn the_daemon_holds_back_the_same_sessions() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.exclude(EXCLUDE);
+    mixed_history(&author);
+    let mut daemon = author
+        .command(&["daemon", "run", "--watch-mode", "poll"])
+        .args(["--poll-interval", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while reader.find("numbat").is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert_eq!(reader.find("numbat").len(), 2);
+    assert_eq!(reader.sessions(&[]).len(), 1);
+    if let Some((_, data)) = &depot.server {
+        let everything = everything_in(data.path());
+        for word in PRIVATE {
+            assert!(!says(&everything, word), "{word}");
+        }
+    }
 }

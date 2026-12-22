@@ -53,10 +53,14 @@ pub(super) fn note(directory: &Path) -> Result<Option<String>> {
     VectorIndex::snapshot_revision(directory)
 }
 
-pub(super) fn shards(directory: &Path) -> Result<Vec<(String, String)>> {
+/// The shards of the embeddings that `publish` accepts, by record number.
+pub(super) fn shards(
+    directory: &Path,
+    publish: impl Fn(u64) -> bool,
+) -> Result<Vec<(String, String)>> {
     let vectors = VectorIndex::open(directory)?;
     let mut shards: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-    for id in vectors.doc_ids() {
+    for id in vectors.doc_ids().filter(|id| publish(*id)) {
         shards.entry(id / SHARD_IDS).or_default().push(id);
     }
     Ok(shards
@@ -80,10 +84,14 @@ pub(super) fn shards(directory: &Path) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-pub(super) fn shard(vectors: &VectorIndex, shard: u64) -> Result<Vec<u8>> {
+pub(super) fn shard(
+    vectors: &VectorIndex,
+    shard: u64,
+    publish: impl Fn(u64) -> bool,
+) -> Result<Vec<u8>> {
     let mut ids: Vec<u64> = vectors
         .doc_ids()
-        .filter(|id| id / SHARD_IDS == shard)
+        .filter(|id| id / SHARD_IDS == shard && publish(*id))
         .collect();
     ids.sort_unstable();
     let mut components = Vec::with_capacity(ids.len() * vectors.dimensions());
@@ -311,7 +319,7 @@ mod tests {
 
     fn shards_of(vectors: &VectorIndex) -> Vec<(&'static str, Vec<u8>)> {
         [("vectors/0", 0), ("vectors/1", 1)]
-            .map(|(name, number)| (name, shard(vectors, number).unwrap()))
+            .map(|(name, number)| (name, shard(vectors, number, |_| true).unwrap()))
             .to_vec()
     }
 
@@ -427,13 +435,13 @@ mod tests {
             vectors.add(id, &embedding(id)).unwrap();
         }
         vectors.save().unwrap();
-        let listed = super::shards(root.path()).unwrap();
+        let listed = super::shards(root.path(), |_| true).unwrap();
         assert_eq!(listed.len(), 2);
         // An update keeps what is unchanged, and a rebuild that reuses the ids does not.
         let mut updated = VectorIndex::open(root.path()).unwrap();
         updated.add(SHARD_IDS + 200, &embedding(9)).unwrap();
         updated.save().unwrap();
-        let after = super::shards(root.path()).unwrap();
+        let after = super::shards(root.path(), |_| true).unwrap();
         assert_eq!(
             (after[0] == listed[0], after[1] == listed[1]),
             (true, false)
@@ -443,7 +451,7 @@ mod tests {
             rebuilt.add(id, &embedding(id + 1)).unwrap();
         }
         rebuilt.save().unwrap();
-        let after = super::shards(root.path()).unwrap();
+        let after = super::shards(root.path(), |_| true).unwrap();
         assert!(after[0] != listed[0] && after[1] != listed[1]);
 
         let depot = FakeDepot::start();
