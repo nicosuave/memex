@@ -83,8 +83,11 @@ pub fn push(paths: &Paths, config: &UserConfig, freshness: Freshness) -> Result<
     let client = DepotClient::new(&target);
     let published = SearchIndex::published_files(&paths.index)?;
     let (mut writes, mut uploaded_bytes) = (0, 0);
-    for _ in 0..COMMIT_ATTEMPTS {
+    for attempt in 0..COMMIT_ATTEMPTS {
         let previous = client.head(&target.machine)?.unwrap_or_default();
+        if attempt == 0 && previous.generation == 0 {
+            suggest_recompression(paths);
+        }
         let known = previous
             .data
             .iter()
@@ -126,6 +129,19 @@ pub fn push(paths: &Paths, config: &UserConfig, freshness: Freshness) -> Result<
         "the depot kept changing during the push; is another machine named '{}'?",
         target.machine
     )
+}
+
+/// Recompressing an index replaces its files, so doing it later uploads them all again.
+fn suggest_recompression(paths: &Paths) {
+    let outdated = SearchIndex::open_existing(&paths.index)
+        .and_then(|index| Ok(!index.segments_to_recompress()?.is_empty()));
+    if outdated.unwrap_or(false) {
+        eprintln!(
+            "sync: this first push uploads records stored in an older, larger format. To upload \
+             less, stop it, run `memex index compact --recompress`, and push again. Doing that \
+             later uploads the whole index again."
+        );
+    }
 }
 
 /// Keep every file the depot already has, and pack the rest.

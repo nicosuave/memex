@@ -63,6 +63,10 @@ token = "mxd1...."
 machine = "laptop"   # default: the host name
 ```
 
+If the index was created by Memex 0.41 or older, run `memex index compact --recompress` before you
+add `[sync]`. It makes the index much smaller, but replaces its files, so running it later uploads
+everything again. See [index storage](index-storage.md) for what to upgrade first.
+
 The daemon then publishes every five minutes. Set `every_minutes` to change that, or
 `auto = false` to publish only when you run `memex sync push`.
 

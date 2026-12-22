@@ -910,7 +910,7 @@ fn machines_that_compress_records_differently_share_one_index() {
             let machine = Machine::new(&depot, "box", "push", REDACTED);
             let session = format!("s{number}");
             machine.say(&session, 1, "bandicoot");
-            machine.push();
+            machine.output(&["index"]);
             if number == 1 {
                 // Only affects what is written from now on.
                 let mut generations = fs::read_dir(machine.root.join("index/generations")).unwrap();
@@ -922,7 +922,7 @@ fn machines_that_compress_records_differently_share_one_index() {
                     .join("meta.json");
                 assert!(generations.next().is_none());
                 let mut meta: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-                meta["index_settings"]["docstore_compression"] = "none".into();
+                meta["index_settings"]["docstore_compression"] = "lz4".into();
                 fs::write(&path, meta.to_string()).unwrap();
             }
             machine.say(
@@ -930,7 +930,13 @@ fn machines_that_compress_records_differently_share_one_index() {
                 2,
                 &format!("bandicoot {}", "very ".repeat(number)),
             );
-            machine.push();
+            let suggests_recompression = || {
+                let push = machine.command(&["sync", "push"]).output().unwrap();
+                assert!(push.status.success());
+                String::from_utf8_lossy(&push.stderr).contains("--recompress")
+            };
+            assert_eq!(suggests_recompression(), number == 1);
+            assert!(!suggests_recompression(), "only before the first upload");
             machine
         })
         .collect();
