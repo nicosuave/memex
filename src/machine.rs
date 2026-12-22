@@ -4,7 +4,7 @@ pub use depot::transfer_synced;
 use crate::analytics::{
     AnalyticsStore, ProjectGrouping, SessionDetailRow, SessionKindFilter, analytics_path,
 };
-use crate::config::{MachineConfig, Paths, UserConfig};
+use crate::config::{Capability, MachineConfig, Paths, UserConfig};
 use crate::embed::{EmbedderHandle, ModelChoice};
 use crate::index::{QueryOptions, SearchIndex, SessionScopeKey};
 use crate::ingest::{
@@ -688,7 +688,18 @@ pub fn federated_search(
     config: &UserConfig,
     requested: &[String],
     spec: &SearchSpec,
+/// The machines to search, list or measure conversations on.
     auto_index_local: bool,
+    machines_supporting(config, requested, Capability::Conversations)
+}
+
+/// The requested or else the default machines. Defaults without `capability` are left out, and
+/// requesting one is an error.
+pub fn machines_supporting(
+    config: &UserConfig,
+    requested: &[String],
+    capability: Capability,
+) -> Result<Vec<String>> {
     known_failures: &[(String, String)],
 ) -> Result<Federated<LocatedRecord>> {
     let ids = selected_machine_ids(config, requested)?;
@@ -717,10 +728,40 @@ pub fn federated_search(
                         |mut records| {
                             spec.abbreviate(&mut records);
                             records
+        if !requested.is_empty() {
+            ensure_supported(&machine, capability)?;
+        }
+    }
+    retain_supporting(config, &mut ids, capability);
+    if ids.is_empty() {
+        bail!("no default machine supports {capability}; choose one with --machine");
                         },
                     );
                     let _ = tx.send((LOCAL_MACHINE_ID.to_string(), result));
                 });
+/// Drop the machines without `capability` from an already validated selection.
+pub(crate) fn retain_supporting(
+    config: &UserConfig,
+    ids: &mut Vec<String>,
+    capability: Capability,
+) {
+    ids.retain(|id| {
+        config
+            .machine(id)
+            .is_none_or(|machine| machine.supports(capability))
+    });
+}
+
+fn ensure_supported(machine: &MachineConfig, capability: Capability) -> Result<()> {
+    if !machine.supports(capability) {
+        bail!(
+            "machine '{}' does not support {capability}: synced machines publish only conversations",
+            machine.id
+        );
+    }
+    Ok(())
+}
+
             } else {
                 let machine = config
                     .machine(id)
@@ -870,7 +911,7 @@ pub fn federated_memory_search(
     auto_index_local: bool,
 ) -> Result<Federated<LocatedMemoryHit>> {
     options.validate()?;
-    let ids = selected_machine_ids(config, requested)?;
+    let ids = machines_supporting(config, requested, Capability::Memories)?;
     let timeout = Duration::from_secs(config.multi_machine.timeout_seconds());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
@@ -982,6 +1023,7 @@ pub fn read_memory(
             Duration::from_secs(config.multi_machine.timeout_seconds()),
         )
         .with_context(|| {
+        ensure_supported(&machine, Capability::Memories)?;
             format!("memory read on '{machine_id}'; upgrade peer for memory retrieval")
         })? {
             RpcPayload::MemoryDocument { document } => *document,
@@ -6064,6 +6106,43 @@ mod tests {
             total_tokens: tokens,
             credits: None,
             unavailable_token_events: 0,
+    #[test]
+    fn machines_are_only_asked_for_what_they_have() {
+        let depot: MachineConfig =
+            serde_json::from_value(serde_json::json!({"id": "sync", "index": {"type": "depot"}}))
+                .unwrap();
+        let mut config = UserConfig {
+            machines: vec![machine("mini"), depot],
+            ..UserConfig::default()
+        };
+        let select = |config: &UserConfig, requested: &[&str], capability| {
+            let requested: Vec<_> = requested.iter().map(|id| id.to_string()).collect();
+            machines_supporting(config, &requested, capability).map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            select(&config, &[], Capability::Conversations).unwrap(),
+            ["local", "mini", "sync"]
+        );
+        for capability in [Capability::Sql, Capability::Memories] {
+            assert_eq!(select(&config, &[], capability).unwrap(), ["local", "mini"]);
+            for id in ["sync", "sync/laptop"] {
+                let refused = select(&config, &["local", id], capability).unwrap_err();
+                let expected = format!("machine '{id}' does not support {capability}");
+                assert!(refused.contains(&expected), "{refused}");
+            }
+        }
+        config.multi_machine.default = vec!["sync".to_string()];
+        let refused = select(&config, &[], Capability::Sql).unwrap_err();
+        assert!(
+            refused.contains("no default machine supports SQL"),
+            "{refused}"
+        );
+        assert_eq!(
+            select(&config, &["local"], Capability::Sql).unwrap(),
+            ["local"]
+        );
+    }
+
             unknown_model_events: 0,
             conservative_events: 0,
             cost_mode: CostMode::Auto,

@@ -206,7 +206,8 @@ bytes go with the next merge.
 
 ## Limits
 
-- Memories, dreams and SQL are not published. They still need the machine itself.
+- Memories, dreams and SQL are not published. They still need the machine itself. `memex sql` and
+  memory searches leave synced machines out, and refuse `--machine sync`.
 - A tag or project change is by session ID, so it applies to every copy of that session.
 - Changes that only a removed machine knew are gone. Push once more from another trusted machine
   before `memex sync remove`.

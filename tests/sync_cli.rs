@@ -510,6 +510,67 @@ fn results_name_their_machine_and_can_be_limited_to_it() {
 }
 
 #[test]
+fn memories_and_sql_are_not_asked_of_synced_machines() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.say("chi", 1, "a lyrebird elsewhere");
+    author.push();
+    // Everything else still includes them, without complaining about what they do not have.
+    let everything = [
+        "search",
+        "lyrebird",
+        "--content",
+        "all",
+        "--format",
+        "jsonl",
+    ];
+    let output = reader.command(&everything).output().unwrap();
+    let (found, warnings) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(found.contains("a lyrebird elsewhere"), "{found}{warnings}");
+    assert!(!warnings.contains("unavailable"), "{warnings}");
+    let only = [&everything[..], &["--machine", "sync"]].concat();
+    assert_eq!(reader.run(&only).len(), 1);
+
+    // An unreachable depot proves that nothing is requested from it.
+    let config = fs::read_to_string(reader.root.join("config.toml")).unwrap();
+    let unreachable = config.replace(&depot.url, "http://127.0.0.1:1");
+    fs::write(reader.root.join("config.toml"), unreachable).unwrap();
+    assert!(
+        reader
+            .try_run(&["search", "lyrebird", "--machine", "sync"])
+            .is_err()
+    );
+    let memories = ["search", "lyrebird", "--content", "memories"];
+    assert!(
+        reader
+            .run(&[&memories[..], &["--format", "jsonl"]].concat())
+            .is_empty()
+    );
+    let refused = reader
+        .try_run(&[&memories[..], &["--machine", "sync"]].concat())
+        .unwrap_err();
+    assert!(
+        refused.contains("'sync' does not support memories"),
+        "{refused}"
+    );
+
+    // Needs a DuckDB library, which not every machine that runs the tests has.
+    let sql = |machine: &[&str]| reader.try_output(&[&["sql", "select 1"], machine].concat());
+    match sql(&[]) {
+        Err(error) if error.contains("DuckDB shared library") => {}
+        result => {
+            result.unwrap();
+            let refused = sql(&["--machine", "sync"]).unwrap_err();
+            assert!(refused.contains("'sync' does not support SQL"), "{refused}");
+        }
+    }
+}
+
+#[test]
 fn session_lists_tags_and_usage_are_shared() {
     let depot = Depot::start();
     let usage = format!("token_usage = true\n{REDACTED}");

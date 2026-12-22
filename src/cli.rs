@@ -1,5 +1,5 @@
 use crate::analytics::{AnalyticsStore, analytics_path, backfill_from_index};
-use crate::config::{Paths, UserConfig};
+use crate::config::{Capability, Paths, UserConfig};
 use crate::embed::{EmbedRuntimeConfig, ModelChoice};
 use crate::index::reclaim_backoff::{ReclaimBackoff, ReclaimRule};
 use crate::index::{IndexRevision, QueryOptions, SearchIndex};
@@ -3822,8 +3822,15 @@ fn collect_search_with_memories(
     let memory_cwd = canonical_cwd_filter(cwd.clone()).map(PathBuf::from);
     let mut failures = Vec::new();
     let include_conversations = content == SearchContent::All;
-    let include_memories = !conversation_only_filters;
-    let selected_machines = crate::machine::selected_machine_ids(&config, &machines)?;
+    let selected_machines = if include_conversations {
+        crate::machine::selected_machine_ids(&config, &machines)?
+    } else {
+        crate::machine::machines_supporting(&config, &machines, Capability::Memories)?
+    };
+    // Searching everything on a machine without memories still finds its conversations.
+    let mut memory_machines = selected_machines.clone();
+    crate::machine::retain_supporting(&config, &mut memory_machines, Capability::Memories);
+    let include_memories = !conversation_only_filters && !memory_machines.is_empty();
     // Once dreaming is enabled, recall over everything includes what it concluded. Dreams live in
     // this machine's store and are matched by keyword whatever the mode; `--cwd` scopes
     // them by the repository it names.
@@ -3920,7 +3927,7 @@ fn collect_search_with_memories(
         let federated = federated_memory_search(
             &paths,
             &config,
-            &machines,
+            &memory_machines,
             &options,
             content == SearchContent::Memories,
         )?;
