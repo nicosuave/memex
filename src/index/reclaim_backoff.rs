@@ -69,9 +69,17 @@ impl ReclaimBackoff {
     /// Call before a rewrite, so that one that is killed also counts.
     pub(crate) fn start(&mut self, segment: SegmentId, now: u64) {
         let attempts = self.segments.entry(segment).or_default();
-        let doublings = attempts.count.min(MAX_WAIT_SECS.ilog2());
         attempts.count = attempts.count.saturating_add(1);
-        attempts.retry_at = now + (FIRST_WAIT_SECS << doublings).min(MAX_WAIT_SECS);
+        self.wait_from(segment, now);
+    }
+
+    /// Restart the wait of the latest attempt. Call when it fails: the rewrite itself may have
+    /// taken longer than the wait that began with it.
+    pub(crate) fn wait_from(&mut self, segment: SegmentId, now: u64) {
+        if let Some(attempts) = self.segments.get_mut(&segment) {
+            let doublings = attempts.count.saturating_sub(1).min(MAX_WAIT_SECS.ilog2());
+            attempts.retry_at = now + (FIRST_WAIT_SECS << doublings).min(MAX_WAIT_SECS);
+        }
     }
 
     /// Forget segments that a rewrite or merge has replaced.

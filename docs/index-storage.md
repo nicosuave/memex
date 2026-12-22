@@ -30,7 +30,7 @@ A deletion only marks the document. Its bytes stay in the segment until a merge 
 
 When no peer group is due, background compaction therefore rewrites one segment on its own if at least 30% of its documents are deleted and that share of its size is at least 32 MiB. The three-largest and 5% exclusions do not apply. If several qualify, the one with the fewest live documents goes first. A rewritten segment has no deletions left and must lose 30% again before its next rewrite, so each reclaimed document costs copying at most 7/3 live ones, also in the largest segment. Between rewrites a segment can hold just under 30% deleted documents, or less than 32 MiB of them.
 
-A deletion that lands in the segment during its rewrite discards the output, like any changed merge input. To avoid writing gigabytes over and over, that segment then waits an hour before the next attempt, doubling with each failed attempt up to 24 hours. The wait is recorded in `state/compaction-backoff.json` before the rewrite starts, so an attempt that is killed also counts. Other segments and peer merges do not wait. After the wait, the next refresh that publishes a generation makes the segment eligible again. The record is dropped once the segment has been replaced. A missing or unreadable file means that nothing waits.
+A deletion that lands in the segment during its rewrite discards the output, like any changed merge input. To avoid writing gigabytes over and over, that segment then waits an hour before the next attempt, doubling with each failed attempt up to 24 hours. The wait is recorded in `state/compaction-backoff.json` before the rewrite starts, so an attempt that is killed also counts, and starts over when the attempt fails. Other segments and peer merges do not wait. After the wait, the next refresh that publishes a generation makes the segment eligible again. The record is dropped once the segment has been replaced. A missing or unreadable file means that nothing waits.
 
 ## Document store
 
@@ -48,7 +48,7 @@ This rewrites every LZ4 segment, smallest first, and publishes each one separate
 
 `memex index stats` says how many segments still use LZ4.
 
-Memex 0.41 and older refuse to open the index as soon as the first segment is published. Upgrade every process that uses it first, including the daemon and the desktop app. The command refuses to start while an older daemon is running, but it cannot check other processes. There is no way back except restoring a copy or rebuilding from transcripts.
+Memex 0.41 and older refuse to open the index as soon as the first segment is published. Upgrade every process that uses it first, including the daemon and the desktop app. The command refuses to start while a daemon that does not report zstd support is running, but it cannot check other processes. There is no way back except restoring a copy or rebuilding from transcripts.
 
 Trigram indexes belong to a segment, so run `memex index trigrams` again afterwards if you use them.
 

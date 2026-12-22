@@ -23,6 +23,10 @@ pub struct RuntimeInfo {
     pub started_at: u64,
     pub ready: bool,
     pub instance_id: String,
+    /// Whether the daemon can open an index with zstd-compressed records. Daemons that do not
+    /// say cannot. The version does not tell: builds before and after the change can share one.
+    #[serde(default)]
+    pub reads_zstd: bool,
 }
 
 /// Hold this guard for the entire daemon lifetime, including initialization.
@@ -77,6 +81,7 @@ impl DaemonRuntime {
                 started_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
                 ready: false,
                 instance_id,
+                reads_zstd: true,
             },
         };
         runtime.publish()?;
