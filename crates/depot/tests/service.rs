@@ -2,13 +2,57 @@ use futures_executor::block_on;
 use memex_depot::*;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::future::poll_fn;
 use std::ops::Range;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 
 const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 const HOUR: u64 = 60 * 60 * 1000;
 
 #[derive(Default)]
-struct Memory(RefCell<BTreeMap<String, Vec<u8>>>);
+struct Memory(
+    RefCell<BTreeMap<String, Vec<u8>>>,
+    /// The next operation to hold up once, such as `list heads/`.
+    RefCell<Option<String>>,
+    /// Creating and deleting anything below this fails.
+    RefCell<Option<String>>,
+);
+
+impl Memory {
+    async fn pause(&self, operation: &str, key: &str) {
+        let here = format!("{operation} {key}");
+        if self.1.borrow().as_ref() != Some(&here) {
+            return;
+        }
+        self.1.take();
+        let mut held = false;
+        poll_fn(|_| {
+            if std::mem::replace(&mut held, true) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    fn check(&self, key: &str) -> Result<(), String> {
+        match &*self.2.borrow() {
+            Some(prefix) if key.starts_with(prefix) => Err("the disk is on fire".into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn has(&self, prefix: &str) -> bool {
+        self.count(prefix) > 0
+    }
+
+    fn count(&self, prefix: &str) -> usize {
+        let objects = self.0.borrow();
+        objects.keys().filter(|key| key.starts_with(prefix)).count()
+    }
+}
 
 impl Store for Memory {
     type Error = String;
@@ -19,6 +63,8 @@ impl Store for Memory {
         }))
     }
     async fn create(&self, key: &str, body: Vec<u8>) -> Result<bool, String> {
+        self.pause("create", key).await;
+        self.check(key)?;
         let mut objects = self.0.borrow_mut();
         let free = !objects.contains_key(key);
         if free {
@@ -27,14 +73,18 @@ impl Store for Memory {
         Ok(free)
     }
     async fn list(&self, prefix: &str) -> Result<Vec<(String, u64)>, String> {
-        let objects = self.0.borrow();
-        Ok(objects
+        let found = self
+            .0
+            .borrow()
             .iter()
             .filter(|(key, _)| key.starts_with(prefix))
             .map(|(key, body)| (key.clone(), body.len() as u64))
-            .collect())
+            .collect();
+        self.pause("list", prefix).await;
+        Ok(found)
     }
     async fn delete(&self, key: &str) -> Result<(), String> {
+        self.check(key)?;
         self.0.borrow_mut().remove(key);
         Ok(())
     }
@@ -67,15 +117,74 @@ fn call(
     body: &[u8],
     now: u64,
 ) -> Reply {
+    block_on(send(depot, token, method, path, body, now))
+}
+
+async fn send(
+    depot: &Depot<Memory>,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: &[u8],
+    now: u64,
+) -> Reply {
     let authorization = format!("Bearer {token}");
-    block_on(depot.handle(Request {
+    let request = Request {
         method,
         path,
         authorization: Some(&authorization),
         range: None,
         body: body.to_vec(),
         now_ms: now,
-    }))
+    };
+    depot.handle(request).await
+}
+
+/// Handle a request up to `point`, where its server stalls. Block on the result to let it go on.
+fn stall<'a>(
+    depot: &'a Depot<Memory>,
+    point: &str,
+    request: impl Future<Output = Reply> + 'a,
+) -> Pin<Box<dyn Future<Output = Reply> + 'a>> {
+    let mut request: Pin<Box<dyn Future<Output = Reply> + 'a>> = Box::pin(request);
+    depot.store.1.replace(Some(point.into()));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(request.as_mut().poll(&mut context).is_pending(), "{point}");
+    request
+}
+
+/// Upload a blob of four bytes.
+fn upload(depot: &Depot<Memory>, machine: &str, blob: &str, now: u64) {
+    let token = token(Scope::Push, machine);
+    let path = format!("/v1/blobs/{machine}/{blob}/0");
+    let reply = call(depot, &token, Method::Put, &path, b"data", now);
+    assert_eq!(reply.status, 200);
+}
+
+/// Publish a head that uses only `blob`.
+fn commit(depot: &Depot<Memory>, machine: &str, generation: u64, blob: &str, now: u64) -> u16 {
+    let token = token(Scope::Push, machine);
+    let path = format!("/v1/heads/{machine}");
+    let body = head(machine, generation, &[(blob, 4)]);
+    call(depot, &token, Method::Put, &path, &body, now).status
+}
+
+fn commit_fold(depot: &Depot<Memory>, generation: u64, origins: &[(&str, u64, u64)], now: u64) {
+    let (token, body) = (token(Scope::Full, "laptop"), fold(generation, origins));
+    let reply = call(depot, &token, Method::Put, "/v1/heads/folds", &body, now);
+    assert_eq!(reply.status, 200);
+}
+
+fn clean_up(depot: &Depot<Memory>, token: &str, path: &str, now: u64) -> u16 {
+    call(depot, token, Method::Delete, path, b"", now).status
+}
+
+fn snapshot(depot: &Depot<Memory>) -> BTreeMap<String, u64> {
+    let token = token(Scope::Full, "laptop");
+    let reply = call(depot, &token, Method::Get, "/v1/snapshot", b"", 0);
+    let snapshot: Snapshot = serde_json::from_slice(&reply.body).unwrap();
+    let heads = snapshot.heads.into_iter();
+    heads.map(|head| (head.machine, head.generation)).collect()
 }
 
 fn head(machine: &str, generation: u64, blobs: &[(&str, u64)]) -> Vec<u8> {
@@ -157,35 +266,39 @@ fn a_head_commits_only_after_its_parts_and_only_in_order() {
     let depot = depot();
     let full = token(Scope::Full, "laptop");
     let commit = |body: &[u8]| call(&depot, &full, Method::Put, "/v1/heads/laptop", body, 0).status;
-    assert_eq!(commit(&head("laptop", 1, &[("a", 4)])), 409, "no parts yet");
+    assert_eq!(
+        commit(&head("laptop", 1, &[("1-a", 4)])),
+        409,
+        "no parts yet"
+    );
     call(
         &depot,
         &full,
         Method::Put,
-        "/v1/blobs/laptop/a/0",
+        "/v1/blobs/laptop/1-a/0",
         b"dat",
         0,
     );
-    assert_eq!(commit(&head("laptop", 1, &[("a", 4)])), 409, "short part");
+    assert_eq!(commit(&head("laptop", 1, &[("1-a", 4)])), 409, "short part");
     call(
         &depot,
         &full,
         Method::Put,
-        "/v1/blobs/laptop/b/0",
+        "/v1/blobs/laptop/1-b/0",
         b"data",
         0,
     );
-    assert_eq!(commit(&head("laptop", 2, &[("b", 4)])), 409, "skips one");
-    assert_eq!(commit(&head("laptop", 1, &[("b", 4)])), 200);
-    assert_eq!(commit(&head("laptop", 1, &[("b", 4)])), 409, "replayed");
-    assert_eq!(commit(&head("desktop", 2, &[("b", 4)])), 400);
+    assert_eq!(commit(&head("laptop", 2, &[("1-b", 4)])), 409, "skips one");
+    assert_eq!(commit(&head("laptop", 1, &[("1-b", 4)])), 200);
+    assert_eq!(commit(&head("laptop", 1, &[("1-b", 4)])), 409, "replayed");
+    assert_eq!(commit(&head("desktop", 2, &[("1-b", 4)])), 400);
 }
 
 #[test]
 fn dropped_blobs_outlive_running_searches_then_are_deleted() {
     let depot = depot();
     let full = token(Scope::Full, "laptop");
-    for blob in ["a", "b"] {
+    for blob in ["1-a", "2-b"] {
         let path = format!("/v1/blobs/laptop/{blob}/0");
         call(&depot, &full, Method::Put, &path, b"data", 0);
     }
@@ -201,19 +314,25 @@ fn dropped_blobs_outlive_running_searches_then_are_deleted() {
             .store
             .0
             .borrow()
-            .contains_key("blobs/laptop/a/00000000")
+            .contains_key("blobs/laptop/1-a/00000000")
     };
-    commit(1, "a", 0);
-    commit(2, "b", HOUR);
-    commit(3, "b", 2 * HOUR - 1);
+    commit(1, "1-a", 0);
+    commit(2, "2-b", HOUR);
+    commit(3, "2-b", 2 * HOUR - 1);
     assert!(has_a());
-    commit(4, "b", 2 * HOUR);
+    commit(4, "2-b", 2 * HOUR);
     assert!(!has_a());
     let snapshot = call(&depot, &full, Method::Get, "/v1/snapshot", b"", 0);
     let snapshot: Snapshot = serde_json::from_slice(&snapshot.body).unwrap();
     assert_eq!(snapshot.heads.len(), 1);
     assert_eq!(snapshot.heads[0].generation, 4);
     assert_eq!(depot.store.list_heads(), 2);
+
+    // What later heads keep using stays, however long that is.
+    commit(5, "2-b", 4 * HOUR);
+    commit(6, "2-b", 6 * HOUR);
+    assert_eq!(clean_up(&depot, &full, "/v1/retired", 8 * HOUR), 200);
+    assert!(depot.store.has("blobs/laptop/2-b/"));
 }
 
 fn fold(generation: u64, origins: &[(&str, u64, u64)]) -> Vec<u8> {
@@ -252,12 +371,12 @@ fn folding_replaces_unchanged_heads_and_keeps_blobs_still_in_use() {
             &depot,
             &sandbox,
             Method::Put,
-            &format!("/v1/blobs/{machine}/a/0"),
+            &format!("/v1/blobs/{machine}/{generation}-a/0"),
             b"data",
             now,
         );
         let path = format!("/v1/heads/{machine}");
-        let body = head(machine, generation, &[("a", 4)]);
+        let body = head(machine, generation, &[(&format!("{generation}-a"), 4)]);
         assert_eq!(
             call(&depot, &sandbox, Method::Put, &path, &body, now).status,
             200
@@ -280,11 +399,12 @@ fn folding_replaces_unchanged_heads_and_keeps_blobs_still_in_use() {
     assert_eq!(commit(&full, &fold(1, &folded), 30), 200);
     assert_eq!(
         (keys("heads/s1/"), keys("heads/s2/"), keys("heads/s3/")),
-        (0, 0, 2)
+        (1, 1, 2),
+        "a mark where the next number would have been"
     );
 
     // s2 comes back with the same content before its old blobs expire.
-    publish("s2", 1, 40);
+    publish("s2", 3, 40);
     assert_eq!(commit(&full, &fold(2, &folded), HOUR + 30), 200);
     assert_eq!(
         (keys("blobs/s1/"), keys("blobs/s2/"), keys("blobs/s3/")),
@@ -320,17 +440,17 @@ fn abandoned_uploads_are_swept_eventually() {
     let depot = depot();
     let push = token(Scope::Push, "laptop");
     let put = |path: &str, body: &[u8]| call(&depot, &push, Method::Put, path, body, 0).status;
-    assert_eq!(put("/v1/blobs/laptop/abandoned/0", b"data"), 200);
+    assert_eq!(put("/v1/blobs/laptop/1-abandoned/0", b"data"), 200);
     for generation in 1..=16 {
         if generation == 16 {
             let objects = depot.store.0.borrow();
             assert!(
                 objects
                     .keys()
-                    .any(|key| key.starts_with("blobs/laptop/abandoned/"))
+                    .any(|key| key.starts_with("blobs/laptop/1-abandoned/"))
             );
         }
-        let blob = format!("b{generation}");
+        let blob = format!("{generation}-b");
         assert_eq!(put(&format!("/v1/blobs/laptop/{blob}/0"), b"data"), 200);
         assert_eq!(
             put(
@@ -345,9 +465,9 @@ fn abandoned_uploads_are_swept_eventually() {
         let prefix = format!("blobs/laptop/{blob}/");
         objects.keys().any(|key| key.starts_with(&prefix))
     };
-    assert!(!has("abandoned"));
-    assert!(has("b16"), "in use");
-    assert!(has("b15"), "a running search may still read it");
+    assert!(!has("1-abandoned"));
+    assert!(has("16-b"), "in use");
+    assert!(has("15-b"), "a running search may still read it");
 }
 
 #[test]
@@ -359,7 +479,7 @@ fn removing_a_machine_leaves_the_others() {
             &depot,
             &full,
             Method::Put,
-            &format!("/v1/blobs/{machine}/a/0"),
+            &format!("/v1/blobs/{machine}/1-a/0"),
             b"data",
             0,
         );
@@ -369,7 +489,7 @@ fn removing_a_machine_leaves_the_others() {
             &full,
             Method::Put,
             &path,
-            &head(machine, 1, &[("a", 4)]),
+            &head(machine, 1, &[("1-a", 4)]),
             0,
         );
     }
@@ -383,8 +503,152 @@ fn removing_a_machine_leaves_the_others() {
     );
     let mut keys: Vec<_> = depot.store.0.borrow().keys().cloned().collect();
     keys.retain(|key| !key.starts_with("removed/"));
-    assert_eq!(keys.len(), 2);
-    assert!(keys.iter().all(|key| key.contains("/laptop-2/")));
+    keys.retain(|key| !key.contains("/laptop-2/"));
+    assert_eq!(keys, ["heads/laptop/00000000000000000002"], "only a mark");
+    assert_eq!(depot.store.count("heads/laptop-2/"), 1);
+    assert_eq!(depot.store.count("blobs/laptop-2/"), 1);
+
+    // It can come back, but never under a number that someone may still be deleting.
+    let push = token(Scope::Push, "laptop");
+    let reply = call(&depot, &push, Method::Get, "/v1/heads/laptop", b"", 0);
+    let previous: Head = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!((previous.generation, previous.blobs.len()), (2, 0));
+    upload(&depot, "laptop", "3-a", 0);
+    assert_eq!(commit(&depot, "laptop", 1, "3-a", 0), 409);
+    assert_eq!(commit(&depot, "laptop", 3, "3-a", 0), 200);
+}
+
+#[test]
+fn a_slow_sweep_spares_what_a_later_head_uses() {
+    let depot = depot();
+    for generation in 1..=15 {
+        let blob = format!("{generation}-b");
+        upload(&depot, "laptop", &blob, 0);
+        assert_eq!(commit(&depot, "laptop", generation, &blob, 0), 200);
+    }
+    upload(&depot, "laptop", "16-b", 0);
+    upload(&depot, "laptop", "17-b", 0);
+    let push = token(Scope::Push, "laptop");
+    let body = head("laptop", 16, &[("16-b", 4)]);
+    let sixteenth = send(&depot, &push, Method::Put, "/v1/heads/laptop", &body, 0);
+    // It has seen that nothing uses 17-b.
+    let sixteenth = stall(&depot, "list blobs/laptop/", sixteenth);
+    assert_eq!(commit(&depot, "laptop", 17, "17-b", 0), 200);
+    assert_eq!(block_on(sixteenth).status, 200);
+    assert!(depot.store.has("blobs/laptop/17-b/"));
+
+    // What makes that safe: nothing can start to be used once its generation has passed.
+    upload(&depot, "laptop", "3-late", 0);
+    assert_eq!(commit(&depot, "laptop", 18, "3-late", 0), 400);
+    assert_eq!(commit(&depot, "laptop", 18, "15-b", 0), 400);
+    assert_eq!(commit(&depot, "laptop", 18, "17-b", 0), 200);
+}
+
+#[test]
+fn a_push_that_lost_cannot_take_the_place_of_a_deleted_head() {
+    let depot = depot();
+    upload(&depot, "laptop", "1-a", 0);
+    assert_eq!(commit(&depot, "laptop", 1, "1-a", 0), 200);
+    upload(&depot, "laptop", "2-slow", 0);
+    upload(&depot, "laptop", "2-fast", 0);
+    let push = token(Scope::Push, "laptop");
+    let body = head("laptop", 2, &[("2-slow", 4)]);
+    let slow = send(&depot, &push, Method::Put, "/v1/heads/laptop", &body, 0);
+    let slow = stall(&depot, "create heads/laptop/00000000000000000002", slow);
+    for generation in 2..=4 {
+        assert_eq!(commit(&depot, "laptop", generation, "2-fast", 0), 200);
+    }
+    assert!(!depot.store.has("heads/laptop/00000000000000000002"));
+    assert_eq!(block_on(slow).status, 409);
+    assert_eq!(snapshot(&depot)["laptop"], 4);
+    assert_eq!(clean_up(&depot, &push, "/v1/retired/laptop", HOUR), 200);
+    assert!(depot.store.has("blobs/laptop/2-fast/"));
+    assert!(!depot.store.has("blobs/laptop/2-slow/"));
+    assert_eq!(depot.store.count("heads/laptop/"), 1);
+}
+
+#[test]
+fn a_push_cannot_keep_using_blobs_that_were_folded_meanwhile() {
+    let depot = depot();
+    upload(&depot, "s1", "1-a", 0);
+    assert_eq!(commit(&depot, "s1", 1, "1-a", 10), 200);
+    let (push, full) = (token(Scope::Push, "s1"), token(Scope::Full, "laptop"));
+    let body = head("s1", 2, &[("1-a", 4)]);
+    let slow = send(&depot, &push, Method::Put, "/v1/heads/s1", &body, 20);
+    let slow = stall(&depot, "create heads/s1/00000000000000000002", slow);
+    commit_fold(&depot, 1, &[("s1", 1, 10)], 20);
+    assert_eq!(block_on(slow).status, 409);
+
+    // Nothing else has to be published for the blobs of folded machines to go.
+    assert_eq!(clean_up(&depot, &full, "/v1/retired", HOUR + 19), 200);
+    assert!(
+        depot.store.has("blobs/s1/1-a/"),
+        "a search may be reading it"
+    );
+    assert_eq!(clean_up(&depot, &full, "/v1/retired", HOUR + 20), 200);
+    assert!(!depot.store.has("blobs/s1/"));
+    assert_eq!(commit(&depot, "s1", 3, "1-a", HOUR + 30), 400);
+    upload(&depot, "s1", "3-a", HOUR + 30);
+    assert_eq!(commit(&depot, "s1", 3, "3-a", HOUR + 30), 200);
+}
+
+#[test]
+fn a_head_that_could_not_be_deleted_after_a_fold_is_deleted_later() {
+    let origins = [("s1", 1, 10)];
+    let folded = |failing: &str| {
+        let depot = depot();
+        upload(&depot, "s1", "1-a", 0);
+        assert_eq!(commit(&depot, "s1", 1, "1-a", 10), 200);
+        depot.store.2.replace(Some(failing.into()));
+        commit_fold(&depot, 1, &origins, 20);
+        assert!(depot.store.has("heads/s1/00000000000000000001"));
+        depot.store.2.take();
+        depot
+    };
+    let full = token(Scope::Full, "laptop");
+    for failing in ["heads/s1/", "heads/s1/00000000000000000001"] {
+        // By the next fold, or by a cleanup that publishes nothing.
+        let depot = folded(failing);
+        commit_fold(&depot, 2, &origins, 30);
+        assert!(!snapshot(&depot).contains_key("s1"));
+
+        let depot = folded(failing);
+        assert_eq!(clean_up(&depot, &full, "/v1/retired", 30), 200);
+        assert_eq!(snapshot(&depot), BTreeMap::from([("folds".into(), 1)]));
+        assert!(!depot.store.has("heads/s1/00000000000000000001"));
+        assert!(
+            depot.store.has("blobs/s1/1-a/"),
+            "a search may be reading it"
+        );
+        assert_eq!(clean_up(&depot, &full, "/v1/retired", HOUR + 30), 200);
+        assert!(!depot.store.has("blobs/s1/"));
+    }
+}
+
+#[test]
+fn unused_files_go_without_another_commit() {
+    let depot = depot();
+    for (generation, blob) in [(1, "1-a"), (2, "2-b")] {
+        upload(&depot, "laptop", blob, 0);
+        assert_eq!(commit(&depot, "laptop", generation, blob, 0), 200);
+    }
+    upload(&depot, "laptop", "2-abandoned", 0);
+    upload(&depot, "laptop", "3-under-way", 0);
+    let push = token(Scope::Push, "laptop");
+    let clean = |now| {
+        assert_eq!(clean_up(&depot, &push, "/v1/retired/laptop", now), 200);
+        ["1-a", "2-b", "2-abandoned", "3-under-way"]
+            .map(|blob| depot.store.has(&format!("blobs/laptop/{blob}/")))
+    };
+    assert_eq!(clean(HOUR - 1), [true, true, false, true]);
+    assert_eq!(depot.store.count("heads/laptop/"), 2);
+    assert_eq!(clean(HOUR), [false, true, false, true]);
+    assert_eq!(depot.store.count("heads/laptop/"), 1);
+    assert_eq!(snapshot(&depot)["laptop"], 2, "nothing was published");
+
+    let other = token(Scope::Push, "other");
+    assert_eq!(clean_up(&depot, &other, "/v1/retired/laptop", HOUR), 403);
+    assert_eq!(clean_up(&depot, &push, "/v1/retired", HOUR), 403);
 }
 
 impl Memory {

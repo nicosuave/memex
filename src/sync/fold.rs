@@ -66,6 +66,13 @@ pub(super) fn unpack(bytes: &[u8]) -> Result<Vec<Archived>> {
     postcard::from_bytes(&data::decompress(bytes)?).context("unreadable archive of folded machines")
 }
 
+/// Whether these records are exactly what this live head holds. The head was then folded, but the
+/// depot could not delete it. Its records must not be merged a second time.
+fn holds(origin: &Origin, head: &Head) -> bool {
+    (&origin.machine, origin.generation, origin.committed_at_ms)
+        == (&head.machine, head.generation, head.committed_at_ms)
+}
+
 /// `snapshot` is what the depot held a moment ago, if that is known. An outdated one is safe: the
 /// depot refuses the result if another fold came first, and keeps any head that has changed.
 pub fn fold(
@@ -83,6 +90,14 @@ pub fn fold(
         .find(|head| head.machine == FOLDS)
         .cloned()
         .unwrap_or_default();
+    let leftover = |head: &Head| {
+        let mut origins = previous.folds.iter().flat_map(|fold| &fold.origins);
+        origins.any(|origin| holds(origin, head))
+    };
+    // Folded records count until their machine publishes something else or is removed.
+    let current = |origin: &Origin| {
+        is_current(&snapshot, origin) || snapshot.heads.iter().any(|head| holds(origin, head))
+    };
     let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
     let quiet: Vec<&Head> = snapshot
         .heads
@@ -95,14 +110,10 @@ pub fn fold(
                 && idle
                 && bytes <= MAX_MACHINE_BYTES
                 && !head.files.is_empty()
+                && !leftover(head)
         })
         .collect();
-    let outdated = |fold: &Fold| {
-        !fold
-            .origins
-            .iter()
-            .all(|origin| is_current(&snapshot, origin))
-    };
+    let outdated = |fold: &Fold| !fold.origins.iter().all(current);
 
     let mut kept = previous.folds.clone();
     let mut report = FoldReport::default();
@@ -139,7 +150,8 @@ pub fn fold(
         let scratch = tempfile::tempdir_in(super::directory_of(paths)?)?;
         let inputs = Inputs {
             client: &client,
-            snapshot: &snapshot,
+            generation: head.generation,
+            current: &current,
             sources,
             rewritten,
             previous: &previous,
@@ -156,6 +168,10 @@ pub fn fold(
         report.folded += inputs.sources.len();
     }
     if kept == previous.folds {
+        // A commit would have made the depot try again to delete these.
+        if snapshot.heads.iter().any(leftover) {
+            client.clean_up(None)?;
+        }
         return Ok(FoldReport::default());
     }
     for fold in &kept {
@@ -177,7 +193,9 @@ pub fn fold(
 
 struct Inputs<'a> {
     client: &'a DepotClient,
-    snapshot: &'a Snapshot,
+    /// Of the shared head that this will be part of.
+    generation: u64,
+    current: &'a dyn Fn(&Origin) -> bool,
     sources: Vec<&'a Head>,
     rewritten: Vec<Fold>,
     previous: &'a Head,
@@ -185,17 +203,7 @@ struct Inputs<'a> {
 
 impl Inputs<'_> {
     fn merge(&self, cache: &Path, scratch: &Path) -> Result<Option<(Fold, Packed<'static>)>> {
-        let current = |origin: &Origin| {
-            // The heads being folded now were already counted through `sources`.
-            let from_source = self.sources.iter().any(|head| {
-                view::origin_of(head)
-                    == Origin {
-                        docs: 0,
-                        ..origin.clone()
-                    }
-            });
-            from_source || is_current(self.snapshot, origin)
-        };
+        let current = self.current;
         let blobs = &self.previous.blobs;
         let mut layouts = layouts(
             self.sources.iter().copied(),
@@ -203,7 +211,7 @@ impl Inputs<'_> {
             blobs,
             current,
         )?;
-        let archive = self.archive(cache, &current)?;
+        let archive = self.archive(cache)?;
         let mut files = Vec::new();
         let mut fold = Fold::default();
         if let Some((_, layout)) = layouts.pop_first() {
@@ -249,7 +257,7 @@ impl Inputs<'_> {
             });
             // The list above only names the blob; it is too long to publish.
         }
-        let packed = Packed::new(files);
+        let packed = Packed::new(files, self.generation);
         for (name, span) in &packed.spans {
             match name.strip_prefix(INDEX_FILE) {
                 Some(file) => {
@@ -323,7 +331,7 @@ impl Inputs<'_> {
     }
 
     /// The published data of every machine in the new fold.
-    fn archive(&self, cache: &Path, current: &impl Fn(&Origin) -> bool) -> Result<Vec<Archived>> {
+    fn archive(&self, cache: &Path) -> Result<Vec<Archived>> {
         let mut entries = Vec::new();
         let old: Vec<_> = self
             .rewritten
@@ -339,7 +347,7 @@ impl Inputs<'_> {
             entries.extend(unpack(&bytes)?.into_iter().filter(|entry| {
                 fold.origins
                     .iter()
-                    .any(|origin| origin.machine == entry.machine && current(origin))
+                    .any(|origin| origin.machine == entry.machine && (self.current)(origin))
             }));
         }
         let wanted: Vec<_> = self

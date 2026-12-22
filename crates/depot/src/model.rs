@@ -13,6 +13,25 @@ pub fn part_len(bytes: u64, part: u64) -> u64 {
     bytes.saturating_sub(part * PART_BYTES).min(PART_BYTES)
 }
 
+/// Name a blob that `generation` of its machine's head will be the first to use.
+///
+/// Only that head may start using it, and later ones only keep what their predecessor used. Once
+/// that generation exists, a blob its newest head does not use can therefore never be used
+/// again, however old the information of whoever deletes it is. See "Cleanup" in docs/sync.md.
+pub fn blob_name(generation: u64, contents: &str) -> String {
+    format!("{generation}-{contents}")
+}
+
+/// The generation in a blob's name. Names without one belong to no future head.
+pub(crate) fn generation_of(blob: &str) -> u64 {
+    blob.split_once('-')
+        .and_then(|(generation, _)| generation.parse().ok())
+        .unwrap_or(0)
+}
+
+/// How long an unused blob outlives the head that dropped it, for searches still reading it.
+pub const RETIRED_GRACE_MS: u64 = 60 * 60 * 1000;
+
 /// The one head that belongs to no machine. It holds [`Fold`]s, and only a token that may read
 /// everything can write it, because it decides what searches see of other machines.
 pub const FOLDS: &str = "folds";
@@ -21,7 +40,8 @@ pub const FOLDS: &str = "folds";
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Head {
     pub machine: String,
-    /// One more than the head this replaces.
+    /// One more than the head this replaces. Never starts over, even after the machine was
+    /// removed or folded.
     pub generation: u64,
     /// Tantivy's `meta.json`, opaque to the depot.
     pub meta: serde_json::Value,
@@ -30,9 +50,6 @@ pub struct Head {
     /// Published alongside the index: session lists, edits, usage and vectors, named by kind.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub data: BTreeMap<String, FileSpan>,
-    /// Opaque reminders the machine leaves for its own next push.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub notes: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folds: Vec<Fold>,
     /// Published with a `full` token, so what it says about other machines' sessions counts.

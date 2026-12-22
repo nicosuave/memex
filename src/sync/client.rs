@@ -10,6 +10,8 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 pub(super) const PARALLEL_REQUESTS: usize = 32;
 const ATTEMPTS: u32 = 4;
+/// The depot deletes a limited number of objects per request.
+const MAX_CLEANUPS: usize = 20;
 const MAX_JSON_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -73,13 +75,21 @@ impl DepotClient {
 
     pub fn remove(&self, machine: &str) -> Result<()> {
         let path = format!("heads/{machine}");
-        let response = self
-            .agent
-            .delete(format!("{}/{path}", self.base))
-            .header("Authorization", &self.authorization)
-            .call()
-            .context("contact the depot")?;
-        expect(&path, read(response)?, 200)?;
+        expect(&path, self.delete(&path)?, 200)?;
+        Ok(())
+    }
+
+    /// Have the depot delete what `machine`, or every machine, no longer uses. This publishes
+    /// nothing, and repeating or interrupting it is harmless.
+    pub fn clean_up(&self, machine: Option<&str>) -> Result<()> {
+        let path = machine.map_or("retired".into(), |machine| format!("retired/{machine}"));
+        for _ in 0..MAX_CLEANUPS {
+            let answer = retrying(|| self.delete(&path))?;
+            let answer: serde_json::Value = serde_json::from_slice(&expect(&path, answer, 200)?)?;
+            if answer["more"] != true {
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -132,6 +142,16 @@ impl DepotClient {
     /// after the snapshot naming it was taken.
     pub(super) fn take_missing(&self) -> bool {
         self.missing.swap(false, Ordering::Relaxed)
+    }
+
+    fn delete(&self, path: &str) -> Result<Answer> {
+        let response = self
+            .agent
+            .delete(format!("{}/{path}", self.base))
+            .header("Authorization", &self.authorization)
+            .call()
+            .context("contact the depot")?;
+        read(response)
     }
 
     fn put(&self, path: &str, body: &[u8]) -> Result<Answer> {

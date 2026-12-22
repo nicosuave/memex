@@ -5,10 +5,14 @@ use super::{DepotClient, SyncTarget, hex};
 use crate::config::{Paths, UserConfig};
 use crate::index::{PublishedFiles, SearchIndex};
 use anyhow::{Context, Result, bail};
-use memex_depot::{Blob, FileSpan, Head, PART_BYTES, part_count, part_len};
-use serde::Serialize;
+use memex_depot::{
+    Blob, FileSpan, Head, PART_BYTES, RETIRED_GRACE_MS, blob_name, part_count, part_len,
+};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, TryLockError};
+use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -18,6 +22,8 @@ const PARALLEL_UPLOADS: usize = 4;
 const COMMIT_ATTEMPTS: usize = 3;
 /// Small files share a blob up to about this size.
 const SHARED_BLOB_BYTES: u64 = 4 * PART_BYTES;
+/// How often a machine that may do so cleans up after all the others.
+const SWEEP_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Session lists and the like are kept apart from index files of the same name.
 const DATA: &str = "data/";
 
@@ -77,24 +83,90 @@ pub(super) struct Packed<'a> {
     uploads: BTreeMap<String, Vec<NewFile<'a>>>,
 }
 
+/// What this machine remembers between pushes. Losing it costs time, never correctness.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Memory {
+    /// When token usage was last brought up to date with the transcripts.
+    pub usage_refreshed_at_ms: Option<i64>,
+    /// By kind of item: those listed last time, and what their source was like then.
+    pub listed: BTreeMap<String, Listed>,
+    /// The head that everything unused was deleted for, as depot, machine and generation.
+    cleaned: Option<(String, String, u64)>,
+    /// The depot this machine last cleaned up as a whole, and when.
+    swept: Option<(String, u64)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Listed {
+    pub note: String,
+    /// Digests by item name.
+    pub items: BTreeMap<String, String>,
+}
+
+impl Memory {
+    fn path(directory: &Path) -> std::path::PathBuf {
+        directory.join("push.json")
+    }
+
+    fn load(directory: &Path) -> Self {
+        std::fs::read(Self::path(directory))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, directory: &Path) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(&serde_json::to_vec(self)?)?;
+        file.persist(Self::path(directory))?;
+        Ok(())
+    }
+}
+
+/// Wait until no other process publishes this index. Released when the file is dropped, however
+/// this process ends.
+fn take_turn(directory: &Path) -> Result<File> {
+    let path = directory.join("push.lock");
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            eprintln!("sync: waiting for another push of this index to finish");
+            file.lock()?;
+        }
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    }
+    Ok(file)
+}
+
 pub fn push(paths: &Paths, config: &UserConfig, freshness: Freshness) -> Result<PushReport> {
     let target = SyncTarget::resolve(&config.sync)?;
     super::check_redaction(config)?;
     let client = DepotClient::new(&target);
-    let published = SearchIndex::published_files(&paths.index)?;
+    let directory = super::directory_of(paths)?;
+    let _turn = take_turn(&directory)?;
+    let mut memory = Memory::load(&directory);
     let (mut writes, mut uploaded_bytes) = (0, 0);
     for attempt in 0..COMMIT_ATTEMPTS {
         let previous = client.head(&target.machine)?.unwrap_or_default();
         if attempt == 0 && previous.generation == 0 {
             suggest_recompression(paths);
         }
-        let known = previous
-            .data
-            .iter()
-            .map(|(name, span)| (name.clone(), span.digest.clone().unwrap_or_default()))
-            .collect();
-        let data = data::collect(paths, config, freshness, &previous.notes, &known)?;
-        let scratch = tempfile::tempdir_in(super::directory_of(paths)?)?;
+        // Read only now, and again after every conflict: a head may replace another only with
+        // an index at least as new as the one that was published there.
+        let published = SearchIndex::published_files(&paths.index)?;
+        let remembered = memory.clone();
+        let data = data::collect(paths, config, freshness, &mut memory)?;
+        if memory != remembered {
+            memory.save(&directory)?;
+        }
+        let scratch = tempfile::tempdir_in(&directory)?;
         let (head, packed) = plan(
             &target.machine,
             &previous,
@@ -109,26 +181,62 @@ pub fn push(paths: &Paths, config: &UserConfig, freshness: Freshness) -> Result<
             let (parts, bytes) = packed.upload(&client, &target.machine)?;
             writes += parts;
             uploaded_bytes += bytes;
+            if !client.commit(&head)? {
+                continue;
+            }
         }
-        if !changed || client.commit(&head)? {
-            return Ok(PushReport {
-                machine: target.machine.clone(),
-                generation: if changed {
-                    head.generation
-                } else {
-                    previous.generation
-                },
-                segments: published.segments,
-                total_bytes: head.blobs.values().map(|blob| blob.bytes).sum(),
-                uploaded_bytes,
-                writes: writes + u64::from(changed),
-            });
+        // What was published stands without this, and the next push tries again.
+        let unchanged = (!changed).then_some(&previous);
+        if let Err(error) = clean_up(&client, &target, unchanged, &mut memory, &directory) {
+            eprintln!("could not delete unused files from the depot: {error:#}");
         }
+        return Ok(PushReport {
+            machine: target.machine.clone(),
+            generation: if changed {
+                head.generation
+            } else {
+                previous.generation
+            },
+            segments: published.segments,
+            total_bytes: head.blobs.values().map(|blob| blob.bytes).sum(),
+            uploaded_bytes,
+            writes: writes + u64::from(changed),
+        });
     }
     bail!(
         "the depot kept changing during the push; is another machine named '{}'?",
         target.machine
     )
+}
+
+/// Commits clean up after themselves, but only a later one can delete what the last one stopped
+/// using. Do that here for a machine with nothing new to commit (`unchanged` is its head) and,
+/// once a day, for all the machines that no longer push.
+fn clean_up(
+    client: &DepotClient,
+    target: &SyncTarget,
+    unchanged: Option<&Head>,
+    memory: &mut Memory,
+    directory: &Path,
+) -> Result<()> {
+    let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let swept = memory.swept.as_ref();
+    let recently = swept.is_some_and(|(url, at)| {
+        *url == target.url && now.saturating_sub(*at) < SWEEP_INTERVAL_MS && *at <= now
+    });
+    if super::is_trusted(target) && !recently {
+        client.clean_up(None)?;
+        memory.swept = Some((target.url.clone(), now));
+        memory.save(directory)?;
+    }
+    let Some(head) = unchanged else { return Ok(()) };
+    let this = Some((target.url.clone(), target.machine.clone(), head.generation));
+    if head.committed_at_ms + RETIRED_GRACE_MS <= now && memory.cleaned != this {
+        client.clean_up(Some(&target.machine))?;
+        memory.cleaned = this;
+        memory.save(directory)?;
+    }
+    Ok(())
 }
 
 /// Recompressing an index replaces its files, so doing it later uploads them all again.
@@ -222,12 +330,12 @@ fn plan<'a>(
         });
     }
 
-    let packed = Packed::new(new);
+    let generation = previous.generation + 1;
+    let packed = Packed::new(new, generation);
     let mut head = Head {
         machine: machine.to_string(),
-        generation: previous.generation + 1,
+        generation,
         meta: published.meta.clone(),
-        notes: data.notes.clone(),
         blobs: packed.blobs.clone(),
         ..Head::default()
     };
@@ -247,8 +355,9 @@ fn plan<'a>(
 }
 
 impl<'a> Packed<'a> {
-    /// A blob per large group, and shared blobs for everything else.
-    pub fn new(files: Vec<NewFile<'a>>) -> Self {
+    /// A blob per large group, and shared blobs for everything else. `generation` is that of the
+    /// head that will use them.
+    pub fn new(files: Vec<NewFile<'a>>, generation: u64) -> Self {
         let mut groups: BTreeMap<String, Vec<NewFile>> = BTreeMap::new();
         let mut small = Vec::new();
         for file in files {
@@ -280,18 +389,19 @@ impl<'a> Packed<'a> {
         }
         let mut packed = Self::default();
         for files in blobs {
-            packed.add(files);
+            packed.add(files, generation);
         }
         packed
     }
 
-    fn add(&mut self, files: Vec<NewFile<'a>>) {
-        // Naming a blob by its contents lets an interrupted upload resume with no local state.
+    fn add(&mut self, files: Vec<NewFile<'a>>, generation: u64) {
+        // Naming a blob by its contents lets an interrupted upload resume with no local state,
+        // as long as nothing else was published in between.
         let mut id = Sha256::new();
         for file in &files {
             id.update(format!("{}:{}:{:?}\n", file.name, file.bytes, file.digest));
         }
-        let blob = hex(&id.finalize())[..32].to_string();
+        let blob = blob_name(generation, &hex(&id.finalize())[..32]);
         let mut offset = 0;
         for file in &files {
             let span = FileSpan {

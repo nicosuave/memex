@@ -86,6 +86,61 @@ impl Drop for Depot {
     }
 }
 
+/// Forwards to a depot, calling `before` first with each request's method and path. A status it
+/// returns is the answer. Stops when dropped.
+struct Proxy {
+    url: String,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Proxy {
+    fn new(
+        depot: &Depot,
+        before: impl Fn(&str, &str) -> Option<u16> + Send + Sync + 'static,
+    ) -> Self {
+        use axum::body::Bytes;
+        use axum::http::{HeaderMap, Method, StatusCode, Uri};
+        let (target, before) = (depot.url.clone(), Arc::new(before));
+        let forward = move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| async move {
+            let forwarded = tokio::task::spawn_blocking(move || {
+                if let Some(status) = before(method.as_str(), uri.path()) {
+                    return (StatusCode::from_u16(status).unwrap(), Vec::new());
+                }
+                let mut request = ureq::http::Request::builder()
+                    .method(method.as_str())
+                    .uri(format!("{target}{}", uri.path()));
+                for name in ["authorization", "range"] {
+                    if let Some(value) = headers.get(name) {
+                        request = request.header(name, value.as_bytes());
+                    }
+                }
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .allow_non_standard_methods(true)
+                    .build()
+                    .into();
+                let mut answer = agent.run(request.body(&body[..]).unwrap()).unwrap();
+                let status = StatusCode::from_u16(answer.status().as_u16()).unwrap();
+                (status, answer.body_mut().read_to_vec().unwrap())
+            });
+            forwarded.await.unwrap()
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new()
+            .fallback(forward)
+            .layer(axum::extract::DefaultBodyLimit::disable());
+        runtime.spawn(async move { axum::serve(listener, router).await });
+        Self {
+            url,
+            _runtime: runtime,
+        }
+    }
+}
+
 struct Machine {
     name: String,
     home: Arc<TempDir>,
@@ -126,6 +181,11 @@ impl Machine {
         )
         .unwrap();
         Self { name, home, root }
+    }
+
+    fn configure(&self, change: impl Fn(String) -> String) {
+        let config = self.root.join("config.toml");
+        fs::write(&config, change(fs::read_to_string(&config).unwrap())).unwrap();
     }
 
     fn say(&self, session: &str, turn: usize, text: &str) {
@@ -422,6 +482,104 @@ fn history_that_could_not_be_made_durable_is_not_published() {
     let refused = machine.try_run(&["sync", "push"]).unwrap_err();
     assert!(refused.contains("persist command failed"), "{refused}");
     assert!(!data.path().join("heads").exists());
+}
+
+#[test]
+fn a_push_that_loses_publishes_what_is_current_by_then() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Arc::new(Machine::new(&depot, "author", "push", REDACTED));
+    author.say("rho", 1, "a potoroo from before the push");
+    let (indexing, lost) = (author.clone(), Mutex::new(false));
+    let proxy = Proxy::new(&depot, move |method, path| {
+        let first = method == "PUT"
+            && path.starts_with("/v1/heads/")
+            && !std::mem::replace(&mut *lost.lock().unwrap(), true);
+        first.then(|| {
+            indexing.say("rho", 2, "a potoroo from during the push");
+            indexing.output(&["index"]);
+            409
+        })
+    });
+    author.configure(|config| config.replace(&depot.url, &proxy.url));
+    author.push();
+    assert_eq!(reader.find("potoroo").len(), 2);
+}
+
+#[test]
+fn pushes_of_one_index_take_turns() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.say("sigma", 1, "a bettong from the first push");
+    let (stalled, is_stalled) = std::sync::mpsc::channel();
+    let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+    let first = Mutex::new(Some((stalled, may_go_on)));
+    let proxy = Proxy::new(&depot, move |method, path| {
+        let commits = method == "PUT" && path.starts_with("/v1/heads/");
+        // Taken out first, so that the second push does not wait for the lock.
+        let hold = commits.then(|| first.lock().unwrap().take()).flatten();
+        if let Some((stalled, may_go_on)) = hold {
+            stalled.send(()).unwrap();
+            let _ = may_go_on.recv();
+        }
+        None
+    });
+    author.configure(|config| config.replace(&depot.url, &proxy.url));
+    let start = || {
+        let mut push = author.command(&["sync", "push"]);
+        push.stdout(Stdio::null()).stderr(Stdio::piped());
+        push.spawn().unwrap()
+    };
+    let mut slow = start();
+    is_stalled.recv().unwrap();
+    author.say("sigma", 2, "a bettong from the second push");
+    let mut fast = start();
+    // Until it waits for the slow one, or is done because it did not.
+    let mut said = BufReader::new(fast.stderr.take().unwrap()).lines();
+    let waited = said.any(|line| line.unwrap().contains("waiting for another push"));
+    go_on.send(()).unwrap();
+    said.for_each(drop);
+    assert!(slow.wait().unwrap().success() && fast.wait().unwrap().success());
+    assert_eq!(reader.find("bettong").len(), 2);
+    assert!(waited);
+}
+
+#[test]
+fn a_push_with_nothing_new_deletes_what_the_last_one_stopped_using() {
+    let depot = Depot::start();
+    let Some((_, data)) = &depot.server else {
+        return; // Time passes by editing the depot's files.
+    };
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.say("tau", 1, "a dunnart plan");
+    author.push();
+    author.output(&["session", "tag", "add", "tau", "first"]);
+    author.push();
+    author.output(&["session", "tag", "add", "tau", "second"]);
+    assert_eq!(author.push()["generation"], 3);
+    let blobs = data.path().join("blobs").join(&author.name);
+    let count = || fs::read_dir(&blobs).unwrap().count();
+    let before = count();
+    let heads = data.path().join("heads").join(&author.name);
+    let newest = heads.join(format!("{:020}", 3));
+    let mut head: Value = serde_json::from_slice(&fs::read(&newest).unwrap()).unwrap();
+    let earlier = |at: &mut Value| *at = json!(at.as_u64().unwrap() - 2 * 60 * 60 * 1000);
+    let retired = head["retired"].as_array().unwrap().len();
+    assert!(retired > 0, "{head}");
+    earlier(&mut head["committed_at_ms"]);
+    for entry in head["retired"].as_array_mut().unwrap() {
+        earlier(&mut entry["at_ms"]);
+    }
+    fs::write(&newest, head.to_string()).unwrap();
+
+    let push = author.push();
+    assert_eq!(
+        (&push["writes"], &push["generation"]),
+        (&json!(0), &json!(3))
+    );
+    assert_eq!(count(), before - retired);
+    assert_eq!(fs::read_dir(&heads).unwrap().count(), 1);
 }
 
 #[test]
@@ -795,6 +953,101 @@ fn usage_adds_up_when_machines_use_the_same_paths() {
 }
 
 #[test]
+fn corrected_usage_replaces_what_was_published() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.say("upsilon", 1, "how much was it");
+    author.reply("upsilon", 2, "that much", 700);
+    author.push();
+    // By itself, so that it is not sent again just because files stored with it changed.
+    author.configure(|config| format!("token_usage = true\n{config}"));
+    author.push();
+    let report = |machine: &Machine, id: &str| {
+        let report = machine
+            .run(&["usage", "--machine", id, "--format", "json"])
+            .remove(0);
+        ["total_tokens", "known_cost_usd"].map(|name| report[name].clone())
+    };
+    let before = report(&reader, &author.id());
+    assert_eq!(before[0], 710);
+    // Seven more tokens in and one less out, which weighted sums once took for the same.
+    let transcript = author
+        .home
+        .path()
+        .join(".claude/projects/-tmp-sync/upsilon.jsonl");
+    let corrected = fs::read_to_string(&transcript)
+        .unwrap()
+        .replace("\"input_tokens\":10", "\"input_tokens\":17")
+        .replace("\"output_tokens\":700", "\"output_tokens\":699");
+    fs::write(&transcript, corrected).unwrap();
+    author.push();
+    let after = report(&reader, &author.id());
+    assert_eq!(after[0], 716);
+    assert_ne!(after[1], before[1]);
+    assert_eq!(after, report(&author, "local"));
+    assert_eq!(author.push()["writes"], 0);
+}
+
+#[test]
+fn background_pushes_measure_usage_hourly_even_if_there_is_none() {
+    let depot = Depot::start();
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.say("phi", 1, "nothing measured yet");
+    author.push();
+    author.configure(|config| format!("token_usage = true\n{config}"));
+    let background = || author.run(&["sync", "push", "--no-index"]).remove(0);
+    assert_eq!(background()["writes"], 0, "measured, but found nothing");
+    author.reply("phi", 2, "some usage", 700);
+    assert_eq!(background()["writes"], 0, "not measured again so soon");
+    assert_eq!(author.push()["writes"], 2, "unless someone is waiting");
+}
+
+#[test]
+fn a_machine_whose_head_outlived_a_merge_is_not_merged_again() {
+    let depot = Depot::start();
+    let Some((_, data)) = &depot.server else {
+        return; // The failure is made by restoring the depot's files.
+    };
+    let laptop = Machine::new(&depot, "laptop", "full", REDACTED);
+    let sandbox = |session: &str| {
+        let sandbox = Machine::new(&depot, "box", "push", REDACTED);
+        sandbox.say(session, 1, &format!("a quoll in {session}"));
+        sandbox.push();
+        sandbox
+    };
+    let (first, _second) = (sandbox("chi"), sandbox("psi"));
+    let fold = |least: &str| {
+        let args = ["sync", "fold", "--idle-minutes", "0", "--min-machines"];
+        laptop.run(&[&args[..], &[least]].concat()).remove(0)
+    };
+    let heads = data.path().join("heads").join(&first.name);
+    let [head, mark] = [1, 2].map(|generation| heads.join(format!("{generation:020}")));
+    let published = fs::read(&head).unwrap();
+    assert_eq!(fold("2")["folded"], 2);
+    assert!(!head.exists() && mark.exists());
+    let deletion_failed = || {
+        fs::write(&head, &published).unwrap();
+        fs::remove_file(&mark).unwrap();
+    };
+    deletion_failed();
+    assert_eq!(laptop.find("quoll").len(), 2);
+    let report = fold("1");
+    assert_eq!(
+        (&report["folded"], &report["writes"]),
+        (&json!(0), &json!(0))
+    );
+    assert!(!head.exists() && mark.exists(), "deleted after all");
+
+    deletion_failed();
+    let _third = sandbox("omega");
+    assert_eq!(fold("1")["folded"], 1);
+    assert!(!head.exists() && mark.exists(), "deleted after all");
+    assert_eq!(laptop.find("quoll").len(), 3);
+    assert_eq!(laptop.sessions(&[]).len(), 3);
+}
+
+#[test]
 fn merging_sandboxes_changes_nothing_a_search_can_see() {
     let depot = Depot::start();
     let laptop = Machine::new(&depot, "laptop", "full", REDACTED);
@@ -1145,6 +1398,35 @@ fn the_daemon_uploads_when_things_go_quiet_and_when_it_stops() {
     assert!(at_start && when_quiet && indexed);
     assert!(stopped.success() && exit.success(), "{exit}");
     assert_eq!(reader.find("quokka").len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_daemon_uploads_new_tags_when_it_stops() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author
+        .configure(|config| format!("{config}flush_interval = \"1h\"\nflush_on_shutdown = true\n"));
+    author.say("mu", 1, "a mulgara from before");
+    let mut daemon = author
+        .command(&["daemon", "run", "--watch-mode", "poll"])
+        .args(["--poll-interval", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while reader.find("mulgara").is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    author.output(&["session", "tag", "add", "mu", "late"]);
+    let stopped = Command::new("kill")
+        .arg(daemon.id().to_string())
+        .status()
+        .unwrap();
+    assert!(stopped.success() && daemon.wait().unwrap().success());
+    assert_eq!(reader.sessions(&["--tag", "late"]).len(), 1);
 }
 
 fn contains(directory: &Path, needle: &[u8]) -> bool {

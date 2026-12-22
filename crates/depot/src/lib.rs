@@ -8,7 +8,8 @@ mod service;
 mod token;
 
 pub use model::{
-    Blob, FOLDS, FileSpan, Fold, Head, Origin, PART_BYTES, Retired, Snapshot, part_count, part_len,
+    Blob, FOLDS, FileSpan, Fold, Head, Origin, PART_BYTES, RETIRED_GRACE_MS, Retired, Snapshot,
+    blob_name, part_count, part_len,
 };
 pub use service::{Depot, Method, Reply, Request};
 pub use token::{Claims, Scope, mint, peek, verify};
