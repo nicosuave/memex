@@ -3296,7 +3296,7 @@ fn run_index_compact(root: Option<PathBuf>, recompress: bool) -> Result<()> {
     }
     compact_once(
         &paths,
-        crate::machine::unix_now(),
+        crate::machine::unix_now,
         crate::index::MIN_RECLAIM_BYTES,
         || {},
     )
@@ -3305,30 +3305,43 @@ fn run_index_compact(root: Option<PathBuf>, recompress: bool) -> Result<()> {
 /// `before_publication` runs after a merge, while other processes can still change the index.
 fn compact_once(
     paths: &Paths,
-    now: u64,
+    clock: impl Fn() -> u64,
     min_reclaim_bytes: u64,
     before_publication: impl FnOnce(),
 ) -> Result<()> {
     let mut backoff = ReclaimBackoff::load(&paths.state);
     let rule = |backoff: &ReclaimBackoff| ReclaimRule {
         min_bytes: min_reclaim_bytes,
-        ..backoff.rule(now)
+        ..backoff.rule(clock())
     };
     let (index, base) = stage_compaction(paths)?;
     let reclaim = index.segment_to_reclaim(&rule(&backoff))?;
-    let merged = if let Some(segment) = reclaim {
-        backoff.start(segment, now);
+    if let Some(segment) = reclaim {
+        backoff.start(segment, clock());
         backoff.save(&paths.state)?;
-        index.merge_segments(&[segment])?;
-        1
-    } else {
-        index.compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)?
-    };
-    if merged > 0 {
-        before_publication();
     }
-    let _lease = IngestLease::acquire(paths, "compaction", INGEST_LEASE_TIMEOUT)?;
-    let discarded = merged > 0 && !index.publish_compaction(&base)?;
+    let merge_and_publish = || -> Result<_> {
+        let merged = if let Some(segment) = reclaim {
+            index.merge_segments(&[segment])?;
+            1
+        } else {
+            index.compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)?
+        };
+        if merged > 0 {
+            before_publication();
+        }
+        let lease = IngestLease::acquire(paths, "compaction", INGEST_LEASE_TIMEOUT)?;
+        let discarded = merged > 0 && !index.publish_compaction(&base)?;
+        Ok((merged, discarded, lease))
+    };
+    let outcome = merge_and_publish();
+    if let Some(segment) = reclaim
+        && !matches!(outcome, Ok((_, false, _)))
+    {
+        backoff.wait_from(segment, clock());
+        backoff.save(&paths.state)?;
+    }
+    let (merged, discarded, _lease) = outcome?;
     // Recheck even after a no-op. An append may have created a new tier
     // while the merge ran without the ingest lease.
     let current = SearchIndex::open_existing(&paths.index)?;
@@ -3340,6 +3353,9 @@ fn compact_once(
     } else {
         crate::machine::clear_compaction_pending(paths)?;
     }
+    // Our own leases kept publication from deleting the generation it replaced.
+    drop((index, base));
+    SearchIndex::remove_superseded_generations(&paths.index)?;
     if discarded {
         println!("compaction skipped: merge inputs changed");
     } else {
@@ -3391,6 +3407,9 @@ fn recompress_index(paths: &Paths) -> Result<()> {
             skipped += 1;
         }
     }
+    // The largest segment comes last, and our own leases kept its publication from deleting the
+    // generation it replaced.
+    SearchIndex::remove_superseded_generations(&paths.index)?;
     anyhow::ensure!(
         skipped == 0,
         "{skipped} segments changed while they were rewritten; run the command again"
@@ -9685,6 +9704,97 @@ mod tests {
         assert!(!crate::machine::compaction_pending(&paths));
     }
 
+    fn publish_numbered(paths: &Paths, settings: tantivy::IndexSettings, add: u64, delete: u64) {
+        let mut index = SearchIndex::open_or_create_for_continuous_ingest(&paths.index).unwrap();
+        *index.index.settings_mut() = settings;
+        let doc_id = index.index.schema().get_field("doc_id").unwrap();
+        let mut writer = index.writer_for_ingest(Some(1024)).unwrap();
+        for id in 0..add {
+            let mut document = tantivy::TantivyDocument::default();
+            document.add_u64(doc_id, id);
+            writer.add_document(document).unwrap();
+        }
+        for id in 0..delete {
+            writer.delete_term(tantivy::Term::from_field_u64(doc_id, id));
+        }
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        index.publish_generation().unwrap();
+    }
+
+    fn store_files(directory: &Path) -> usize {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| match path.is_dir() {
+                true => store_files(&path),
+                false => usize::from(path.extension().is_some_and(|kind| kind == "store")),
+            })
+            .sum()
+    }
+
+    #[test]
+    fn rewriting_the_only_segment_deletes_the_old_one_once_no_reader_needs_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = |name| Paths::new(Some(temp.path().join(name))).unwrap();
+
+        let paths = root("recompress");
+        paths.ensure_dirs().unwrap();
+        publish_numbered(&paths, tantivy::IndexSettings::default(), 10, 0);
+        let stored = store_files(&paths.index);
+        let reader = SearchIndex::open_existing(&paths.index).unwrap();
+        recompress_index(&paths).unwrap();
+        assert!(store_files(&paths.index) > stored);
+        assert_eq!(reader.doc_count().unwrap(), 10);
+        drop(reader);
+        SearchIndex::remove_superseded_generations(&paths.index).unwrap();
+        assert_eq!(store_files(&paths.index), stored);
+
+        for (name, reclaim) in [("recompress-alone", false), ("reclaim", true)] {
+            let paths = root(name);
+            paths.ensure_dirs().unwrap();
+            publish_numbered(&paths, tantivy::IndexSettings::default(), 10, 5);
+            if reclaim {
+                compact_once(&paths, || 0, 1, || {}).unwrap();
+            } else {
+                recompress_index(&paths).unwrap();
+            }
+            let current = SearchIndex::open_existing(&paths.index).unwrap();
+            assert_eq!(current.doc_count().unwrap(), 5);
+            assert_eq!(store_files(&paths.index), stored, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_reclaim_waits_from_when_it_failed_not_from_when_it_started() {
+        const HOUR: u64 = 60 * 60;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(Some(temp.path().to_path_buf())).unwrap();
+        paths.ensure_dirs().unwrap();
+        publish_numbered(&paths, tantivy::IndexSettings::default(), 10, 5);
+        let now = std::cell::Cell::new(1_000_000);
+        // A rewrite that outlasts its own wait, and loses its input meanwhile.
+        let slow_and_discarded = || {
+            now.set(now.get() + 3 * HOUR);
+            let deleted = SearchIndex::open_existing(&paths.index).unwrap();
+            let deleted = 10 - deleted.doc_count().unwrap() as u64;
+            publish_numbered(&paths, tantivy::IndexSettings::default(), 0, deleted + 1);
+        };
+        for wait in [HOUR, 2 * HOUR] {
+            compact_once(&paths, || now.get(), 1, slow_and_discarded).unwrap();
+            assert!(!crate::machine::compaction_pending(&paths));
+            let waiting = |at| {
+                !ReclaimBackoff::load(&paths.state)
+                    .rule(at)
+                    .waiting
+                    .is_empty()
+            };
+            assert!(waiting(now.get() + wait - 1));
+            assert!(!waiting(now.get() + wait));
+            now.set(now.get() + wait);
+        }
+    }
+
     #[test]
     fn a_discarded_reclaim_waits_longer_each_time_without_holding_up_merges() {
         const HOUR: u64 = 60 * 60;
@@ -9712,7 +9822,7 @@ mod tests {
             let index = SearchIndex::open_existing(&paths.index).unwrap();
             index.index.searchable_segment_ids().unwrap()
         };
-        let compact = |now, during: &dyn Fn()| compact_once(&paths, now, 1, during).unwrap();
+        let compact = |now, during: &dyn Fn()| compact_once(&paths, || now, 1, during).unwrap();
         let backoff_file = paths.state.join("compaction-backoff.json");
         let unexpected = || panic!("rewrote a segment that should wait");
 
