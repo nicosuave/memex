@@ -683,10 +683,17 @@ pub struct SyncConfig {
     pub machine: Option<String>,
     /// Include the depot in searches (default true when the token can read).
     pub search: Option<bool>,
-    /// Publish from the daemon (default true).
+    /// Publish from the daemon (default true). The `flush_*` keys say when; whichever comes
+    /// first counts.
     pub auto: Option<bool>,
-    /// Minutes between automatic pushes (default 5).
-    pub every_minutes: Option<u64>,
+    /// Longest wait between uploads, such as "5m" (the default).
+    pub flush_interval: Option<String>,
+    /// Upload once the index has grown by this much, such as "16MB" (default: no limit).
+    pub flush_size: Option<String>,
+    /// Upload once nothing new has been indexed for this long, such as "1m" (default: off).
+    pub flush_idle: Option<String>,
+    /// Upload what is left when the daemon stops (default false).
+    pub flush_on_shutdown: Option<bool>,
     /// Publish even though `[redaction] enabled` is off (default false).
     pub allow_unredacted: Option<bool>,
 }

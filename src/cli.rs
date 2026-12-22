@@ -2755,6 +2755,7 @@ fn run_poll_loop(
         }
         std::io::stdout().flush().ok();
     }
+    sync.shut_down(&paths);
     worker.stop()?;
     Ok(())
 }
@@ -2939,6 +2940,7 @@ fn run_event_loop(
         std::thread::sleep(Duration::from_millis(250));
         std::io::stdout().flush().ok();
     }
+    sync.shut_down(&paths);
     worker.stop()?;
     Ok(())
 }

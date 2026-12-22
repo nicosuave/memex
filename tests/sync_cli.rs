@@ -1103,6 +1103,50 @@ fn the_daemon_publishes_by_itself() {
     assert_eq!(found, 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn the_daemon_uploads_when_things_go_quiet_and_when_it_stops() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    let config = author.root.join("config.toml");
+    let mut settings = fs::read_to_string(&config).unwrap();
+    settings.push_str("flush_interval = \"1h\"\nflush_idle = \"10s\"\nflush_on_shutdown = true\n");
+    fs::write(&config, settings).unwrap();
+    author.say("mu", 1, "a mulgara from before");
+    let mut daemon = author
+        .command(&["daemon", "run", "--watch-mode", "poll"])
+        .args(["--poll-interval", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let appears = |machine: &Machine, place: &str, query: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let search = ["search", query, "--machine", place, "--format", "jsonl"];
+        while machine.run(&search).is_empty() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        true
+    };
+    let at_start = appears(&reader, "sync", "mulgara");
+    author.say("mu", 2, "a bilby long before the hour is over");
+    let when_quiet = appears(&reader, "sync", "bilby");
+    author.say("mu", 3, "a quokka just before the end");
+    let indexed = appears(&author, "local", "quokka");
+    let stopped = Command::new("kill")
+        .arg(daemon.id().to_string())
+        .status()
+        .unwrap();
+    let exit = daemon.wait().unwrap();
+    assert!(at_start && when_quiet && indexed);
+    assert!(stopped.success() && exit.success(), "{exit}");
+    assert_eq!(reader.find("quokka").len(), 1);
+}
+
 fn contains(directory: &Path, needle: &[u8]) -> bool {
     fs::read_dir(directory).unwrap().flatten().any(|entry| {
         let path = entry.path();

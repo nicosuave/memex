@@ -32,6 +32,15 @@ impl PublishedFiles {
 }
 
 impl SearchIndex {
+    /// Only [`PublishedFiles::files`], which is cheap enough to ask for every few seconds.
+    pub fn published_sizes(dir: &Path) -> Result<Vec<(String, u64)>> {
+        let generation = resolve_current_generation(dir).context("no published index")?;
+        let _lease = acquire_generation_lease(&generation)?;
+        let root = storage::index_root(&generation);
+        let index = Index::open(storage::open_directory(root, &generation)?)?;
+        file_sizes(&index, &*storage::open_directory(root, &generation)?)
+    }
+
     pub fn published_files(dir: &Path) -> Result<PublishedFiles> {
         loop {
             let Some(generation) = resolve_current_generation(dir) else {
@@ -58,8 +67,23 @@ fn published_generation(generation: &Path) -> Result<PublishedFiles> {
     let root = storage::index_root(generation);
     let directory = storage::open_directory(root, generation)?;
     let index = Index::open(storage::open_directory(root, generation)?)?;
+    let files = file_sizes(&index, &*directory)?;
+    let meta = serde_json::from_slice(&directory.atomic_read(Path::new("meta.json"))?)?;
+    let hot = hot_ranges(storage::open_directory(root, generation)?, &files)?;
+    Ok(PublishedFiles {
+        meta,
+        segments: index.searchable_segment_metas()?.len(),
+        files,
+        hot,
+        directory,
+        _lease: lease,
+    })
+}
+
+/// File names and sizes, in name order.
+fn file_sizes(index: &Index, directory: &dyn Directory) -> Result<Vec<(String, u64)>> {
     let mut files = Vec::new();
-    for path in committed_files(&index)? {
+    for path in committed_files(index)? {
         let Some(name) = path.to_str() else { continue };
         // Tantivy also lists components a segment does not have.
         if metadata_name(name) || !directory.exists(&path)? {
@@ -71,16 +95,7 @@ fn published_generation(generation: &Path) -> Result<PublishedFiles> {
         ));
     }
     files.sort();
-    let meta = serde_json::from_slice(&directory.atomic_read(Path::new("meta.json"))?)?;
-    let hot = hot_ranges(storage::open_directory(root, generation)?, &files)?;
-    Ok(PublishedFiles {
-        meta,
-        segments: index.searchable_segment_metas()?.len(),
-        files,
-        hot,
-        directory,
-        _lease: lease,
-    })
+    Ok(files)
 }
 
 fn metadata_name(name: &str) -> bool {

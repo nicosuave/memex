@@ -67,8 +67,26 @@ If the index was created by Memex 0.41 or older, run `memex index compact --reco
 add `[sync]`. It makes the index much smaller, but replaces its files, so running it later uploads
 everything again. See [index storage](index-storage.md) for what to upgrade first.
 
-The daemon then publishes every five minutes. Set `every_minutes` to change that, or
-`auto = false` to publish only when you run `memex sync push`.
+The daemon then uploads every five minutes. `memex sync push` uploads right away.
+
+### When to upload
+
+Under `[sync]`, set any of these. Whichever comes first starts an upload:
+
+```toml
+flush_interval = "30m"     # at the latest after this long (default "5m")
+flush_idle = "1m"          # once nothing new has been indexed for this long (default: off)
+flush_size = "16MB"        # once the index has grown by this much (default: off)
+flush_on_shutdown = true   # upload what is left when the daemon stops (default false)
+```
+
+A long `flush_interval` with a short `flush_idle` writes the least: one upload soon after a session
+goes quiet instead of several while it runs. Until then, other machines do not see it, and it exists
+only on this one.
+
+Times are in `s`, `m`, `h` or `d` and at least `10s`; sizes are in `KB`, `MB` or `GB`. An upload
+with nothing new writes nothing. At shutdown, an upload that takes longer than ten seconds is
+abandoned and made at the next start. With `auto = false`, only `memex sync push` uploads.
 
 A sandbox usually has no daemon. Run `memex sync push` as its last step, or whenever you want its
 history saved.

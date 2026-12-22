@@ -120,6 +120,8 @@ pub(super) fn run(args: SyncArgs) -> Result<()> {
                 Freshness::Now
             };
             let target = SyncTarget::resolve(&config.sync)?;
+            // Only the daemon uses these, but it can only log a mistake.
+            crate::sync::schedule::Flush::resolve(&config.sync)?;
             // Neither exchanging edits nor merging may keep new history from being published.
             // The next push tries again.
             let snapshot = crate::sync::is_trusted(&target)
