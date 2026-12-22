@@ -52,27 +52,30 @@ struct Answer {
     body: Vec<u8>,
 }
 
+pub(super) fn agent() -> Agent {
+    #[cfg(unix)]
+    allow_connections();
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        // Credentials go to the configured host and nowhere else.
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(120)))
+        .max_idle_connections(PARALLEL_REQUESTS)
+        .max_idle_connections_per_host(PARALLEL_REQUESTS)
+        .build()
+        .new_agent()
+}
+
 impl DepotClient {
     pub fn new(target: &SyncTarget) -> Self {
-        #[cfg(unix)]
-        allow_connections();
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::NativeTls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .build();
-        let agent = Agent::config_builder()
-            .tls_config(tls)
-            .http_status_as_error(false)
-            // The token goes to the configured host and nowhere else.
-            .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(120)))
-            .max_idle_connections(PARALLEL_REQUESTS)
-            .max_idle_connections_per_host(PARALLEL_REQUESTS)
-            .build()
-            .new_agent();
         Self {
-            agent,
+            agent: agent(),
             base: format!("{}/v1", target.url),
             authorization: format!("Bearer {}", target.token),
             missing: Arc::default(),

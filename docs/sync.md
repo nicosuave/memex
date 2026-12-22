@@ -1,7 +1,8 @@
 # Sync
 
 Sync lets machines search each other's history through a **depot**: a small server you host
-yourself, on Modal, or on Cloudflare. All three run the same code and pass the same tests.
+yourself, in a container, on Cloudflare, or on Modal. It keeps everything in a directory or in an
+S3 bucket. All of them run the same code and pass the same tests.
 
 ## Set up
 
@@ -15,6 +16,35 @@ memex sync serve --data ~/memex-depot --listen 100.64.0.1:4711
 
 The secret is created in the data directory on first run. Put HTTPS in front of it, or listen on
 a Tailscale address: clients refuse plain HTTP anywhere else.
+
+**A container**, on any host that runs them:
+
+```bash
+export MEMEX_DEPOT_SECRET=$(openssl rand -hex 32)
+docker run -d -p 4711:4711 -v memex-depot:/data -e MEMEX_DEPOT_SECRET \
+  ghcr.io/nicosuave/memex-depot
+```
+
+It listens on `PORT` if the host sets that, and keeps everything in `/data`, so mount a disk there.
+Hosts without permanent disks can use a bucket.
+
+**An S3 bucket** can take the place of the directory, for the server and for the container:
+
+```bash
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=us-east-1
+export AWS_ENDPOINT_URL_S3=https://ACCOUNT.r2.cloudflarestorage.com   # unless it is Amazon's
+export MEMEX_DEPOT_SECRET=...                                         # not kept in the bucket
+memex sync serve --data s3://bucket/prefix --listen 100.64.0.1:4711
+```
+
+For the container, pass these with `-e`, and the location as `MEMEX_DEPOT_DATA`. The keys must be
+allowed to read, write, list and delete. Only the server needs them, and several servers can share
+a bucket.
+
+The storage has to support writes that never replace an object (`If-None-Match: *`), or two
+uploads at once could undo each other. Amazon S3, R2 and RustFS do. The server tries it when
+it starts, and stops if the storage does not. It also has to be fast at small reads, because a
+search makes hundreds: keep the server close to the bucket.
 
 **Modal**
 
@@ -33,7 +63,7 @@ wrangler deploy
 ```
 
 Keep a copy of the secret: creating tokens needs it. Then make a token for each machine, with
-`MEMEX_DEPOT_SECRET` set or `--data` pointing at a self-hosted depot's directory:
+`MEMEX_DEPOT_SECRET` set or `--data` pointing at the directory of your own server:
 
 ```bash
 memex sync token --machine laptop --scope full

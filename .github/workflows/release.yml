@@ -192,3 +192,31 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           files: artifacts/*
 
+  release-depot-image:
+    # Separate from `release` so that problems here never block the CLI assets it downloads.
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/memex-depot
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Build and push
+        run: |
+          version="${RELEASE_TAG#v}"
+          tags=(-t "$IMAGE:$version")
+          # Building an older tag again must not make it the default.
+          if [ "$(gh release view --json tagName --jq .tagName)" = "$RELEASE_TAG" ]; then
+            tags+=(-t "$IMAGE:latest")
+          fi
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker run --privileged --rm tonistiigi/binfmt --install arm64
+          docker buildx create --use
+          docker buildx build --push --platform linux/amd64,linux/arm64 \
+            --build-arg MEMEX_VERSION="$version" "${tags[@]}" deploy/container

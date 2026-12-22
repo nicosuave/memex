@@ -1,5 +1,6 @@
-//! Host a depot over a directory: a home server, a VPS, or a Modal Volume.
+//! Host a depot over a directory, such as on a home server or a Modal Volume, or over a bucket.
 
+use super::bucket::{Bucket, is_bucket};
 use anyhow::{Context, Result, anyhow, bail};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -11,8 +12,12 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 pub const SECRET_VARIABLE: &str = "MEMEX_DEPOT_SECRET";
+/// Requests answered at once. Each takes a blocking thread and may wait for others that read from
+/// a bucket, so this stays well below the 512 such threads that Tokio allows.
+const PARALLEL_ANSWERS: usize = 128;
 
 pub struct Files {
     root: PathBuf,
@@ -137,6 +142,9 @@ pub fn secret(data: &Path, create: bool) -> Result<Vec<u8>> {
     if let Ok(secret) = std::env::var(SECRET_VARIABLE) {
         return Ok(secret.trim().as_bytes().to_vec());
     }
+    if is_bucket(data) {
+        bail!("set {SECRET_VARIABLE}: a depot's secret is not kept in its bucket");
+    }
     let path = data.join("secret");
     if !path.exists() {
         if !create {
@@ -157,15 +165,23 @@ pub fn secret(data: &Path, create: bool) -> Result<Vec<u8>> {
     Ok(secret.trim_ascii().to_vec())
 }
 
-pub fn router(depot: Depot<Files>) -> axum::Router {
-    axum::Router::new()
-        .fallback(answer)
-        .layer(DefaultBodyLimit::max(PART_BYTES as usize + 1))
-        .with_state(Arc::new(depot))
+struct Server<S> {
+    depot: Depot<S>,
+    turns: Arc<Semaphore>,
 }
 
-async fn answer(
-    State(depot): State<Arc<Depot<Files>>>,
+fn router<S: Store + Send + Sync + 'static>(depot: Depot<S>) -> axum::Router {
+    axum::Router::new()
+        .fallback(answer::<S>)
+        .layer(DefaultBodyLimit::max(PART_BYTES as usize + 1))
+        .with_state(Arc::new(Server {
+            depot,
+            turns: Arc::new(Semaphore::new(PARALLEL_ANSWERS)),
+        }))
+}
+
+async fn answer<S: Store + Send + Sync + 'static>(
+    State(server): State<Arc<Server<S>>>,
     method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
@@ -177,11 +193,16 @@ async fn answer(
         "DELETE" => Method::Delete,
         _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
     };
+    let Ok(turn) = server.turns.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     // File access blocks, so it runs off the async threads.
     let runtime = tokio::runtime::Handle::current();
     let reply = tokio::task::spawn_blocking(move || {
+        // Kept until the work is done, even if the client is gone before that.
+        let _turn = turn;
         let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
-        runtime.block_on(depot.handle(Request {
+        runtime.block_on(server.depot.handle(Request {
             method,
             path: uri.path(),
             authorization: text(header::AUTHORIZATION),
@@ -204,11 +225,21 @@ async fn answer(
 }
 
 pub fn run(data: &Path, listen: &str, persist_command: Option<String>) -> Result<()> {
-    let depot = Depot {
-        secret: secret(data, true)?,
-        store: Files::new(data, persist_command)?,
-    };
+    let secret = secret(data, true)?;
     let runtime = tokio::runtime::Runtime::new()?;
+    let router = if is_bucket(data) {
+        if persist_command.is_some() {
+            bail!("--persist-command is for directories: a bucket needs none");
+        }
+        let store = Bucket::from_environment(data)?;
+        runtime
+            .block_on(store.check())
+            .with_context(|| format!("use {}", data.display()))?;
+        router(Depot { store, secret })
+    } else {
+        let store = Files::new(data, persist_command)?;
+        router(Depot { store, secret })
+    };
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(listen)
             .await
@@ -218,11 +249,25 @@ pub fn run(data: &Path, listen: &str, persist_command: Option<String>) -> Result
             data.display(),
             listener.local_addr()?
         );
-        axum::serve(listener, router(depot))
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+        axum::serve(listener, router)
+            .with_graceful_shutdown(asked_to_stop())
             .await?;
         Ok(())
     })
+}
+
+/// By Ctrl-C, or by a service manager or container host.
+async fn asked_to_stop() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
