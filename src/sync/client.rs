@@ -1,18 +1,43 @@
 use super::SyncTarget;
 use anyhow::{Context, Result, anyhow, bail};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use memex_depot::{Head, PART_BYTES, Snapshot};
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
-pub(super) const PARALLEL_REQUESTS: usize = 32;
+/// Enough for each step of a search to take about one trip to the depot.
+pub(super) const PARALLEL_REQUESTS: usize = 128;
+/// Fetch up to this many unasked-for bytes between two ranges where that saves a request. Depots
+/// answer a limited number of requests per second, so a request costs more than these bytes.
+pub(super) const GAP_BYTES: u64 = 128 * 1024;
 const ATTEMPTS: u32 = 4;
 /// The depot deletes a limited number of objects per request.
 const MAX_CLEANUPS: usize = 20;
 const MAX_JSON_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Holds one item per read under way in this process.
+static READS: LazyLock<(Sender<()>, Receiver<()>)> = LazyLock::new(|| bounded(PARALLEL_REQUESTS));
+
+/// macOS lets background processes have only 256 files and connections open, unless they ask.
+#[cfg(unix)]
+fn allow_connections() {
+    const WANTED: libc::rlim_t = 2048;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls only read or write `limit`.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < WANTED {
+            limit.rlim_cur = WANTED.min(limit.rlim_max);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct DepotClient {
@@ -29,6 +54,8 @@ struct Answer {
 
 impl DepotClient {
     pub fn new(target: &SyncTarget) -> Self {
+        #[cfg(unix)]
+        allow_connections();
         let tls = TlsConfig::builder()
             .provider(TlsProvider::NativeTls)
             .root_certs(RootCerts::PlatformVerifier)
@@ -116,14 +143,17 @@ impl DepotClient {
             let path = format!("blobs/{machine}/{blob}/{part}");
             let bytes = format!("bytes={}-{}", at - base, end - 1 - base);
             let answer = retrying(|| {
-                let response = self
+                READS.0.send(())?;
+                let answer = self
                     .agent
                     .get(format!("{}/{path}", self.base))
                     .header("Authorization", &self.authorization)
                     .header("Range", &bytes)
                     .call()
-                    .context("contact the depot")?;
-                read(response)
+                    .context("contact the depot")
+                    .and_then(read);
+                READS.1.recv()?;
+                answer
             })?;
             if answer.status == 404 {
                 self.missing.store(true, Ordering::Relaxed);

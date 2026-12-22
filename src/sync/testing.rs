@@ -1,6 +1,7 @@
 //! A depot in memory, for tests that decide what each reader finds, and when.
 
 use super::client::DepotClient;
+use super::pages::Pages;
 use super::{Depot, SyncTarget, hex};
 use crate::config::Paths;
 use axum::extract::{Path as Route, State};
@@ -19,6 +20,7 @@ struct Contents {
     blobs: Mutex<HashMap<String, Vec<u8>>>,
     before: Mutex<HashMap<String, Action>>,
     sent: AtomicU64,
+    requests: AtomicU64,
 }
 
 pub(super) struct FakeDepot {
@@ -85,6 +87,11 @@ impl FakeDepot {
         self.contents.sent.swap(0, Ordering::SeqCst)
     }
 
+    /// Requests for blobs since the last call.
+    pub fn take_requests(&self) -> u64 {
+        self.contents.requests.swap(0, Ordering::SeqCst)
+    }
+
     /// What the machine `reader`, which keeps its files in `root`, sees of `heads`.
     pub fn seen_by(&self, reader: &str, root: &Path, only: Option<&str>, heads: &[Head]) -> Depot {
         let target = SyncTarget {
@@ -92,9 +99,13 @@ impl FakeDepot {
             token: "token".into(),
             machine: reader.into(),
         };
+        let client = DepotClient::new(&target);
+        let cache = root.join("sync").join("cache");
+        let pages = Pages::open(client.clone(), &cache, heads);
         Depot {
-            client: DepotClient::new(&target),
-            cache: root.join("sync").join("cache"),
+            client,
+            cache,
+            pages: Arc::new(pages),
             paths: Paths::new(Some(root.to_path_buf())).unwrap(),
             snapshot: Snapshot {
                 heads: heads.to_vec(),
@@ -118,6 +129,7 @@ async fn read(
     headers: HeaderMap,
 ) -> (StatusCode, Vec<u8>) {
     let range = headers["range"].to_str().unwrap().to_string();
+    contents.requests.fetch_add(1, Ordering::SeqCst);
     // Actions make requests of their own.
     let sent = tokio::task::spawn_blocking(move || {
         let action = contents.before.lock().unwrap().remove(&blob);

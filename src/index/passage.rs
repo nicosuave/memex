@@ -8,7 +8,7 @@ use tantivy::postings::{Postings, SegmentPostings};
 use tantivy::query::Bm25Weight;
 use tantivy::query_grammar::{UserInputAst, UserInputLeaf};
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{DocAddress, DocSet, Index, Searcher, Term};
+use tantivy::{DocAddress, DocSet, Index, Searcher, SegmentReader, Term};
 
 pub(super) const CANDIDATES: usize = 100;
 const MIN_TOKENS: u32 = 128;
@@ -65,15 +65,17 @@ fn phrases(index: &Index, searcher: &Searcher, field: Field, query: &str) -> Res
     Ok(phrases)
 }
 
-pub(super) fn rerank(
-    index: &Index,
+/// A segment, and records in it: their numbers, and their places among the candidates.
+type InSegment<'a> = (&'a SegmentReader, Vec<(u32, usize)>);
+
+/// By segment, the candidates that are long enough tool output.
+pub(super) fn eligible<'a>(
     fields: &IndexFields,
-    searcher: &Searcher,
-    query: &str,
-    candidates: &mut [(RelevanceOrder, DocAddress)],
-) -> Result<()> {
+    searcher: &'a Searcher,
+    candidates: impl Iterator<Item = DocAddress>,
+) -> Result<Vec<InSegment<'a>>> {
     let mut segments = vec![Vec::new(); searcher.segment_readers().len()];
-    for (rank, (_, addr)) in candidates.iter().enumerate() {
+    for (rank, addr) in candidates.enumerate() {
         segments[addr.segment_ord as usize].push((addr.doc_id, rank));
     }
     let role = Term::from_field_text(fields.role, "tool_result");
@@ -95,6 +97,18 @@ pub(super) fn rerank(
             eligible.push((segment, docs));
         }
     }
+    Ok(eligible)
+}
+
+pub(super) fn rerank(
+    index: &Index,
+    fields: &IndexFields,
+    searcher: &Searcher,
+    query: &str,
+    candidates: &mut [(RelevanceOrder, DocAddress)],
+) -> Result<()> {
+    let addresses = candidates.iter().map(|(_, address)| *address);
+    let eligible = eligible(fields, searcher, addresses)?;
     if eligible.is_empty() {
         return Ok(());
     }

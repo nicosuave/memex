@@ -442,9 +442,29 @@ fn search_depot(
     let mut options = spec.query_options();
     // Most searches need only the index, so the session catalog is fetched on demand.
     let grouping = spec.project_grouping.unwrap_or(ProjectGrouping::Flat);
-    let catalog_projects = grouping != ProjectGrouping::Flat || has_moved_sessions(depot)?;
+    let has_catalog_projects = || {
+        if grouping == ProjectGrouping::Flat {
+            return has_moved_sessions(depot);
+        }
+        depot.catalog()?;
+        Ok(true)
+    };
+    let selects_sessions = spec.cwd.is_some() || !spec.tags.is_empty();
+    if options.project.is_none() && !selects_sessions {
+        // The catalog only names the projects of hits here, so it can come at the same time.
+        let (hits, catalog_projects) = std::thread::scope(|threads| {
+            let catalog_projects = threads.spawn(has_catalog_projects);
+            let hits = ranked_hits(depot, config, spec, &options, None);
+            let catalog_projects = catalog_projects
+                .join()
+                .map_err(|_| anyhow!("reading the session catalog panicked"));
+            anyhow::Ok((hits?, catalog_projects??))
+        })?;
+        return finish_hits(depot, spec, hits, catalog_projects.then_some(grouping));
+    }
+    let catalog_projects = has_catalog_projects()?;
     let project = options.project.take_if(|_| catalog_projects);
-    let scope = if project.is_some() || spec.cwd.is_some() || !spec.tags.is_empty() {
+    let scope = if project.is_some() || selects_sessions {
         let store = catalog_store(depot)?.with_tags(spec.tags.clone());
         let mut scope = MachineSessions::new();
         for (machine, key) in
@@ -465,21 +485,41 @@ fn search_depot(
     } else {
         None
     };
-    let scope = scope.as_ref();
+    let hits = ranked_hits(depot, config, spec, &options, scope.as_ref())?;
+    finish_hits(depot, spec, hits, catalog_projects.then_some(grouping))
+}
+
+fn ranked_hits(
+    depot: &Depot,
+    config: &UserConfig,
+    spec: &SearchSpec,
+    options: &QueryOptions,
+    scope: Option<&CatalogScope>,
+) -> Result<Vec<LocatedRecord>> {
     let indexes = depot.indexes()?;
     let hits = match spec.mode {
         SearchMode::Semantic | SearchMode::Hybrid if !spec.query.trim().is_empty() => {
-            meaning_hits(depot, indexes, config, spec, &options, scope)?
+            meaning_hits(depot, indexes, config, spec, options, scope)?
         }
         _ => None,
     };
     let mut hits = match hits {
         Some(hits) => hits,
         // As on any machine without vectors, words still find something.
-        None => word_hits(indexes, &options, spec.multi_query_origin, scope)?,
+        None => word_hits(indexes, options, spec.multi_query_origin, scope)?,
     };
-    finish_ranking(&mut hits, spec, &options);
-    if catalog_projects {
+    finish_ranking(&mut hits, spec, options);
+    Ok(hits)
+}
+
+/// `catalog_projects` is set if the catalog knows better than the index what project a hit is in.
+fn finish_hits(
+    depot: &Depot,
+    spec: &SearchSpec,
+    mut hits: Vec<LocatedRecord>,
+    catalog_projects: Option<ProjectGrouping>,
+) -> Result<Vec<LocatedRecord>> {
+    if let Some(grouping) = catalog_projects {
         let store = catalog_store(depot)?;
         for hit in &mut hits {
             if let Some(project) = store.project_on_machine(&hit.machine, &hit.record, grouping)? {
