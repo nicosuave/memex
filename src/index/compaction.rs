@@ -1,3 +1,4 @@
+use super::reclaim_backoff::ReclaimRule;
 use super::*;
 use tantivy::{HasLen, SegmentComponent, SegmentMeta};
 
@@ -10,7 +11,7 @@ const MIN_BACKGROUND_PEERS: usize = 4;
 /// document costs copying at most 7/3 live ones over time, the largest segment included.
 const RECLAIM_DELETED_SHARE: f64 = 0.3;
 /// Leave segments with less than this to gain to peer merges, which also drop deletions.
-pub(super) const MIN_RECLAIM_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MIN_RECLAIM_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The docstore footer is a `u32` version, a `u64` offset, a `u8` codec and 15 reserved bytes.
 const STORE_FOOTER_BYTES: usize = 28;
@@ -35,8 +36,8 @@ impl SearchIndex {
         Ok(self.small_segments(keep_largest)?.len())
     }
 
-    pub(crate) fn needs_compaction(&self) -> Result<bool> {
-        Ok(self.has_background_tier()? || self.reclaimable_segment(MIN_RECLAIM_BYTES)?.is_some())
+    pub(crate) fn needs_compaction(&self, rule: &ReclaimRule) -> Result<bool> {
+        Ok(self.has_background_tier()? || self.reclaimable_segment(rule)?.is_some())
     }
 
     fn has_background_tier(&self) -> Result<bool> {
@@ -61,13 +62,14 @@ impl SearchIndex {
     /// The cheapest segment to rewrite among those with enough deletions. Neither the retained
     /// segments nor the peer rule applies: a mostly deleted segment keeps its full size, so it
     /// may never find peers.
-    pub(super) fn reclaimable_segment(&self, min_bytes: u64) -> Result<Option<SegmentId>> {
+    pub(super) fn reclaimable_segment(&self, rule: &ReclaimRule) -> Result<Option<SegmentId>> {
         let mut segments = self.index.searchable_segment_metas()?;
         segments.sort_by_key(SegmentMeta::num_docs);
         for segment in segments {
             let deleted = f64::from(segment.num_deleted_docs()) / f64::from(segment.max_doc());
-            if deleted >= RECLAIM_DELETED_SHARE
-                && self.segment_bytes(&segment)? as f64 * deleted >= min_bytes as f64
+            if !rule.waiting.contains(&segment.id())
+                && deleted >= RECLAIM_DELETED_SHARE
+                && self.segment_bytes(&segment)? as f64 * deleted >= rule.min_bytes as f64
             {
                 return Ok(Some(segment.id()));
             }
@@ -75,16 +77,13 @@ impl SearchIndex {
         Ok(None)
     }
 
-    /// One unit of background work. A full tier goes first, so a large rewrite that keeps
-    /// losing to concurrent deletions cannot hold up small merges.
-    pub(crate) fn compact_step(&self) -> Result<usize> {
-        if !self.has_background_tier()?
-            && let Some(segment) = self.reclaimable_segment(MIN_RECLAIM_BYTES)?
-        {
-            self.merge_segments(&[segment])?;
-            return Ok(1);
+    /// The segment to rewrite on its own, unless a tier is due. Tiers go first, so a large
+    /// rewrite that keeps losing to concurrent deletions cannot hold up small merges.
+    pub(crate) fn segment_to_reclaim(&self, rule: &ReclaimRule) -> Result<Option<SegmentId>> {
+        if self.has_background_tier()? {
+            return Ok(None);
         }
-        self.compact_small_segments(COMPACTION_RETAINED_SEGMENTS)
+        self.reclaimable_segment(rule)
     }
 
     /// Segments whose documents are not zstd-compressed, smallest first.
@@ -151,7 +150,7 @@ impl SearchIndex {
         Ok(peers.len())
     }
 
-    pub(super) fn merge_segments(&self, segments: &[SegmentId]) -> Result<()> {
+    pub(crate) fn merge_segments(&self, segments: &[SegmentId]) -> Result<()> {
         let mut writer: IndexWriter = self.index.writer_with_num_threads(1, 64_000_000)?;
         writer.set_merge_policy(Box::new(NoMergePolicy));
         writer.merge(segments).wait()?;

@@ -5,7 +5,10 @@ mod compaction;
 mod docstore_tests;
 mod passage;
 mod proximity;
+pub(crate) mod reclaim_backoff;
 mod storage;
+
+pub(crate) use compaction::MIN_RECLAIM_BYTES;
 
 use crate::state::SessionScope;
 use crate::types::{Record, RecordLinks, SourceFilter};
@@ -3770,7 +3773,10 @@ mod tests {
             .unwrap();
         append.publish_generation().unwrap();
         let base = SearchIndex::open_existing(tmp.path()).unwrap();
-        assert!(base.needs_compaction().unwrap());
+        assert!(
+            base.needs_compaction(&reclaim_backoff::ReclaimBackoff::default().rule(0))
+                .unwrap()
+        );
         let merge = SearchIndex::open_or_create_for_ingest(tmp.path()).unwrap();
         assert_eq!(
             merge
@@ -3788,7 +3794,11 @@ mod tests {
                 .contains(&heavy)
         );
         assert_eq!(current.doc_count().unwrap(), 320);
-        assert!(!current.needs_compaction().unwrap());
+        assert!(
+            !current
+                .needs_compaction(&reclaim_backoff::ReclaimBackoff::default().rule(0))
+                .unwrap()
+        );
     }
 
     #[test]

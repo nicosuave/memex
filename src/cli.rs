@@ -1,6 +1,7 @@
 use crate::analytics::{AnalyticsStore, analytics_path, backfill_from_index};
 use crate::config::{Paths, UserConfig};
 use crate::embed::{EmbedRuntimeConfig, ModelChoice};
+use crate::index::reclaim_backoff::{ReclaimBackoff, ReclaimRule};
 use crate::index::{IndexRevision, QueryOptions, SearchIndex};
 use crate::ingest::{IngestOptions, ingest_all, ingest_dirty};
 use crate::lease::{INGEST_LEASE_TIMEOUT, IngestLease};
@@ -3292,26 +3293,60 @@ fn run_index_compact(root: Option<PathBuf>, recompress: bool) -> Result<()> {
     if recompress {
         return recompress_index(&paths);
     }
-    let (index, base) = stage_compaction(&paths)?;
-    let merged = index.compact_step()?;
-    let _lease = IngestLease::acquire(&paths, "compaction", INGEST_LEASE_TIMEOUT)?;
-    if merged > 0 && !index.publish_compaction(&base)? {
-        println!("compaction skipped: merge inputs changed");
-        crate::machine::note_compaction_pending(&paths)?;
-        return Ok(());
+    compact_once(
+        &paths,
+        crate::machine::unix_now(),
+        crate::index::MIN_RECLAIM_BYTES,
+        || {},
+    )
+}
+
+/// `before_publication` runs after a merge, while other processes can still change the index.
+fn compact_once(
+    paths: &Paths,
+    now: u64,
+    min_reclaim_bytes: u64,
+    before_publication: impl FnOnce(),
+) -> Result<()> {
+    let mut backoff = ReclaimBackoff::load(&paths.state);
+    let rule = |backoff: &ReclaimBackoff| ReclaimRule {
+        min_bytes: min_reclaim_bytes,
+        ..backoff.rule(now)
+    };
+    let (index, base) = stage_compaction(paths)?;
+    let reclaim = index.segment_to_reclaim(&rule(&backoff))?;
+    let merged = if let Some(segment) = reclaim {
+        backoff.start(segment, now);
+        backoff.save(&paths.state)?;
+        index.merge_segments(&[segment])?;
+        1
+    } else {
+        index.compact_small_segments(crate::index::COMPACTION_RETAINED_SEGMENTS)?
+    };
+    if merged > 0 {
+        before_publication();
     }
+    let _lease = IngestLease::acquire(paths, "compaction", INGEST_LEASE_TIMEOUT)?;
+    let discarded = merged > 0 && !index.publish_compaction(&base)?;
     // Recheck even after a no-op. An append may have created a new tier
     // while the merge ran without the ingest lease.
     let current = SearchIndex::open_existing(&paths.index)?;
-    if current.needs_compaction()? {
-        crate::machine::note_compaction_pending(&paths)?;
+    backoff.keep_only(&current.index.searchable_segment_ids()?);
+    backoff.save(&paths.state)?;
+    let retry_merge = discarded && reclaim.is_none();
+    if retry_merge || current.needs_compaction(&rule(&backoff))? {
+        crate::machine::note_compaction_pending(paths)?;
     } else {
-        crate::machine::clear_compaction_pending(&paths)?;
+        crate::machine::clear_compaction_pending(paths)?;
     }
-    println!(
-        "compacted {merged} segments; {} remain",
-        current.segment_count()?
-    );
+    if discarded {
+        println!("compaction skipped: merge inputs changed");
+    } else {
+        println!(
+            "compacted {merged} segments; {} remain",
+            current.segment_count()?
+        );
+    }
     Ok(())
 }
 
@@ -9632,6 +9667,91 @@ mod tests {
             2
         );
         assert!(!crate::machine::compaction_pending(&paths));
+    }
+
+    #[test]
+    fn a_discarded_reclaim_waits_longer_each_time_without_holding_up_merges() {
+        const HOUR: u64 = 60 * 60;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(Some(temp.path().to_path_buf())).unwrap();
+        paths.ensure_dirs().unwrap();
+        let change = |add: std::ops::Range<u64>, delete: std::ops::Range<u64>| {
+            let mut index =
+                SearchIndex::open_or_create_for_continuous_ingest(&paths.index).unwrap();
+            let doc_id = index.index.schema().get_field("doc_id").unwrap();
+            let mut writer = index.writer_for_ingest(Some(1024)).unwrap();
+            for id in add {
+                let mut document = tantivy::TantivyDocument::default();
+                document.add_u64(doc_id, id);
+                writer.add_document(document).unwrap();
+            }
+            for id in delete {
+                writer.delete_term(tantivy::Term::from_field_u64(doc_id, id));
+            }
+            writer.commit().unwrap();
+            writer.wait_merging_threads().unwrap();
+            index.publish_generation().unwrap();
+        };
+        let segments = || {
+            let index = SearchIndex::open_existing(&paths.index).unwrap();
+            index.index.searchable_segment_ids().unwrap()
+        };
+        let compact = |now, during: &dyn Fn()| compact_once(&paths, now, 1, during).unwrap();
+        let backoff_file = paths.state.join("compaction-backoff.json");
+        let unexpected = || panic!("rewrote a segment that should wait");
+
+        change(0..300, 0..150);
+        let large = segments()[0];
+        // An unreadable file must not stop compaction.
+        std::fs::write(&backoff_file, "not json").unwrap();
+
+        let mut now = 1_000_000;
+        for (attempt, hours) in [1, 2, 4, 8, 16, 24, 24].into_iter().enumerate() {
+            crate::machine::note_compaction_pending(&paths).unwrap();
+            let next = 150 + attempt as u64;
+            compact(now, &|| {
+                // Already recorded, in case this process dies here.
+                let recorded = ReclaimBackoff::load(&paths.state);
+                assert!(recorded.rule(now).waiting.contains(&large));
+                change(0..0, next..next + 1);
+            });
+            assert_eq!(segments(), [large]);
+            assert!(!crate::machine::compaction_pending(&paths));
+            now += hours * HOUR;
+            compact(now - 1, &unexpected);
+            assert_eq!(segments(), [large]);
+        }
+
+        // Go back into the last wait: a full tier still merges, and the large segment stays.
+        for id in 1000..1011 {
+            change(id..id + 1, 0..0);
+        }
+        let merged = std::cell::Cell::new(false);
+        compact(now - 1, &|| merged.set(true));
+        assert!(merged.get());
+        assert!(segments().len() < 12);
+        assert!(segments().contains(&large));
+        assert!(!crate::machine::compaction_pending(&paths));
+
+        compact(now, &|| {});
+        assert!(!segments().contains(&large));
+        assert!(!backoff_file.exists());
+        let index = SearchIndex::open_existing(&paths.index).unwrap();
+        assert_eq!(index.doc_count().unwrap(), 300 - 157 + 11);
+    }
+
+    #[test]
+    fn one_segments_wait_does_not_block_another() {
+        let ids = [(); 2].map(|()| tantivy::SegmentId::generate_random());
+        let mut backoff = ReclaimBackoff::default();
+        backoff.start(ids[0], 100);
+        let waiting = |now| backoff.rule(now).waiting;
+        assert_eq!(waiting(101), HashSet::from([ids[0]]));
+        assert!(waiting(100 + 60 * 60).is_empty());
+        // The clock was moved back by more than any wait.
+        let mut later = ReclaimBackoff::default();
+        later.start(ids[1], 10_000_000);
+        assert!(later.rule(100).waiting.is_empty());
     }
 
     #[test]
