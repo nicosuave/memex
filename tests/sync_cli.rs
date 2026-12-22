@@ -316,6 +316,25 @@ impl Machine {
             .collect()
     }
 
+    /// How many synced sessions `filters` accept.
+    fn count(&self, filters: &[&str]) -> Value {
+        let count = ["sessions", "--machine", "sync", "--count"];
+        self.run(&[&count, filters, &["--format", "json"]].concat())[0]["total"].clone()
+    }
+
+    /// The total of a chart of all synced activity that `filters` accept.
+    fn charted(&self, metric: &str, filters: &[&str]) -> u64 {
+        let chart = ["activity", "--machine", "sync", "--range", "all"];
+        let format = ["--metric", metric, "--format", "json"];
+        let chart = self.run(&[&chart, filters, &format].concat());
+        let points = chart[0]["points"].as_array();
+        points
+            .unwrap_or_else(|| panic!("{chart:?}"))
+            .iter()
+            .map(|point| point["value"].as_u64().unwrap())
+            .sum()
+    }
+
     fn push(&self) -> Value {
         self.run(&["sync", "push"]).remove(0)
     }
@@ -667,6 +686,276 @@ fn results_name_their_machine_and_can_be_limited_to_it() {
     assert!(unknown.contains("no machine named 'nobody'"), "{unknown}");
 }
 
+/// Two machines with a session of the same id at the same path, but each with its own message,
+/// directory and token usage.
+fn namesakes(depot: &Depot, said: [&str; 2]) -> [Machine; 2] {
+    namesakes_with(depot, said, REDACTED, |_| {})
+}
+
+/// As [`namesakes`], with something done on each machine before it publishes for the last time.
+fn namesakes_with(
+    depot: &Depot,
+    said: [&str; 2],
+    config: &str,
+    prepare: impl Fn(&Machine),
+) -> [Machine; 2] {
+    let home = Arc::new(tempfile::tempdir().unwrap());
+    let usage = format!("token_usage = true\n{config}");
+    let mut tokens = 90;
+    let mut said = said.iter();
+    ["one", "two"].map(|name| {
+        let transcript = home.path().join(".claude/projects/-tmp-sync/twin.jsonl");
+        let _ = fs::remove_file(transcript);
+        let machine = Machine::at(home.clone(), depot, name, "push", &usage);
+        machine.record(
+            "twin",
+            json!({
+                "type": "user",
+                "uuid": "twin-1",
+                "parentUuid": Value::Null,
+                "sessionId": "twin",
+                "isSidechain": false,
+                "cwd": format!("/srv/{name}"),
+                "timestamp": "2026-07-26T17:00:01Z",
+                "message": { "content": said.next().unwrap() }
+            }),
+        );
+        machine.reply("twin", 2, "understood", tokens);
+        machine.push();
+        prepare(&machine);
+        machine.push();
+        tokens += 900;
+        machine
+    })
+}
+
+#[test]
+fn namesakes_on_two_machines_are_not_mixed_up() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let [one, two] = namesakes(&depot, ["koala alpha", "koala bravo"]);
+    let alpha = (one.id(), "koala alpha".to_string());
+    let bravo = (two.id(), "koala bravo".to_string());
+
+    let mut hits = reader.hits(&["koala", "--machine", "sync"]);
+    hits.sort();
+    assert_eq!(hits, [alpha.clone(), bravo.clone()]);
+    for (word, expected) in [("alpha", &alpha), ("bravo", &bravo)] {
+        let hits = reader.hits(&[word, "--machine", "sync", "--limit", "1"]);
+        assert_eq!(hits, [expected.clone()]);
+    }
+    // Only one of them ran there, although the index has both under the same name.
+    for (directory, expected) in [("/srv/one", &alpha), ("/srv/two", &bravo)] {
+        let hits = reader.hits(&["koala", "--machine", "sync", "--cwd", directory]);
+        assert_eq!(hits, [expected.clone()], "{directory}");
+    }
+}
+
+#[test]
+fn a_session_on_two_machines_is_not_mixed_or_guessed() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let [one, two] = namesakes(&depot, ["koala alpha", "koala bravo"]);
+    let solo = Machine::new(&depot, "solo", "push", REDACTED);
+    solo.say("alone", 1, "koala charlie");
+    solo.push();
+    let search = ["search", "alpha", "--machine", "sync", "--format", "jsonl"];
+    let hit = reader.run(&search).remove(0);
+    let text = |name: &str| hit[name].as_str().unwrap();
+    let (record, path) = (text("record_id"), text("source_path"));
+    let on =
+        |machine: &str, args: &[&str]| reader.try_output(&[args, &["--machine", machine]].concat());
+
+    let reads: [&[&str]; 7] = [
+        &["session", "twin"],
+        &["session", "twin", "--source-path", path],
+        &["session", "twin", "--full"],
+        &["session", "twin", "--full", "--limit", "5", "--page-info"],
+        &["show", "--record-id", record],
+        &["context", "--record-id", record],
+        &["transfer", "twin", "--to", "claude", "--dry-run"],
+    ];
+    for read in reads {
+        let refused = on("sync", read).unwrap_err();
+        assert!(
+            refused.contains("is on several machines"),
+            "{read:?}: {refused}"
+        );
+        for machine in [&one, &two] {
+            assert!(refused.contains(&machine.id()), "{read:?}: {refused}");
+        }
+    }
+    // A hit names its machine, so following one is never refused.
+    assert_eq!(text("machine"), one.id());
+    for read in &reads[..6] {
+        let found = on(text("machine"), read).unwrap();
+        assert!(found.contains("koala alpha"), "{read:?}: {found}");
+        assert!(!found.contains("koala bravo"), "{read:?}: {found}");
+    }
+    let found = on("sync", &["session", "alone"]).unwrap();
+    assert!(found.contains("koala charlie"), "{found}");
+
+    // The others in a batch are still read.
+    let mut batch = reader
+        .command(&["session", "batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut requests = batch.stdin.take().unwrap();
+    for session in ["twin", "alone"] {
+        let request = json!({ "machine": "sync", "session_id": session, "limit": 5 });
+        writeln!(requests, "{request}").unwrap();
+    }
+    drop(requests);
+    let output = String::from_utf8(batch.wait_with_output().unwrap().stdout).unwrap();
+    assert!(output.contains("is on several machines"), "{output}");
+    assert!(output.contains("koala charlie"), "{output}");
+    assert!(!output.contains("koala alpha"), "{output}");
+}
+
+#[test]
+fn activity_is_counted_on_the_machine_it_happened_on() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let _machines = namesakes(&depot, ["an echidna and a brolga", "a second brolga"]);
+    // (sessions counted, sessions charted, tokens charted)
+    let seen = |query: &str| {
+        let filters = ["--query", query];
+        (
+            reader.count(&filters),
+            reader.charted("sessions", &filters),
+            reader.charted("tokens", &filters),
+        )
+    };
+    assert_eq!(seen("echidna"), (json!(1), 1, 100));
+    assert_eq!(seen("brolga"), (json!(2), 2, 1100));
+    assert_eq!(seen("second"), (json!(1), 1, 1000));
+    assert_eq!(seen("cassowary"), (json!(0), 0, 0));
+}
+
+#[test]
+fn memories_and_sql_are_not_asked_of_synced_machines() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author.say("chi", 1, "a lyrebird elsewhere");
+    author.push();
+    // Everything else still includes them, without complaining about what they do not have.
+    let everything = [
+        "search",
+        "lyrebird",
+        "--content",
+        "all",
+        "--format",
+        "jsonl",
+    ];
+    let output = reader.command(&everything).output().unwrap();
+    let (found, warnings) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(found.contains("a lyrebird elsewhere"), "{found}{warnings}");
+    assert!(!warnings.contains("unavailable"), "{warnings}");
+    let only = [&everything[..], &["--machine", "sync"]].concat();
+    assert_eq!(reader.run(&only).len(), 1);
+
+    // An unreachable depot proves that nothing is requested from it.
+    let config = fs::read_to_string(reader.root.join("config.toml")).unwrap();
+    let unreachable = config.replace(&depot.url, "http://127.0.0.1:1");
+    fs::write(reader.root.join("config.toml"), unreachable).unwrap();
+    assert!(
+        reader
+            .try_run(&["search", "lyrebird", "--machine", "sync"])
+            .is_err()
+    );
+    let memories = ["search", "lyrebird", "--content", "memories"];
+    assert!(
+        reader
+            .run(&[&memories[..], &["--format", "jsonl"]].concat())
+            .is_empty()
+    );
+    let refused = reader
+        .try_run(&[&memories[..], &["--machine", "sync"]].concat())
+        .unwrap_err();
+    assert!(
+        refused.contains("'sync' does not support memories"),
+        "{refused}"
+    );
+
+    // Needs a DuckDB library, which not every machine that runs the tests has.
+    let sql = |machine: &[&str]| reader.try_output(&[&["sql", "select 1"], machine].concat());
+    match sql(&[]) {
+        Err(error) if error.contains("DuckDB shared library") => {}
+        result => {
+            result.unwrap();
+            let refused = sql(&["--machine", "sync"]).unwrap_err();
+            assert!(refused.contains("'sync' does not support SQL"), "{refused}");
+        }
+    }
+}
+
+#[test]
+fn a_moved_session_is_found_under_its_new_project_only() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "full", REDACTED);
+    let usage = format!("token_usage = true\n{REDACTED}");
+    let author = Machine::new(&depot, "author", "push", &usage);
+    author.say("psi", 1, "the wombat that moves");
+    author.reply("psi", 2, "moving", 90);
+    author.say("omega", 1, "the wombat that stays");
+    author.push();
+
+    // (project, session) of every hit.
+    let hits = |filters: &[&str]| {
+        let search = ["search", "wombat", "--machine", "sync", "--format", "jsonl"];
+        let mut hits: Vec<_> = reader
+            .run(&[&search[..], filters].concat())
+            .iter()
+            .map(|hit| {
+                let text = |name: &str| hit[name].as_str().unwrap().to_string();
+                (text("project"), text("session_id"))
+            })
+            .collect();
+        hits.sort();
+        hits
+    };
+    let old = hits(&[])[0].0.clone();
+    let stays = (old.clone(), "omega".to_string());
+    assert_eq!(
+        hits(&["--project", &old]),
+        [stays.clone(), (old.clone(), "psi".into())]
+    );
+
+    let set_project = [
+        "session",
+        "set-project",
+        "psi",
+        "NewName",
+        "--machine",
+        "sync",
+    ];
+    reader.run(&set_project);
+    let moved = ("NewName".to_string(), "psi".to_string());
+    assert_eq!(hits(&["--project", "NewName"]), [moved.clone()]);
+    assert_eq!(hits(&["--project", &old]), [stays.clone()]);
+    assert_eq!(hits(&[]), [moved, stays]);
+
+    let seen = |project: &str| {
+        let filters = ["--project", project];
+        let queried = [&filters[..], &["--query", "wombat"]].concat();
+        (
+            reader.count(&queried),
+            reader.charted("sessions", &queried),
+            reader.charted("tokens", &queried),
+            reader.charted("tokens", &filters),
+        )
+    };
+    assert_eq!(seen("NewName"), (json!(1), 1, 100, 100));
+    assert_eq!(seen(&old), (json!(1), 1, 0, 0));
+}
+
 #[test]
 fn session_lists_tags_and_usage_are_shared() {
     let depot = Depot::start();
@@ -731,43 +1020,11 @@ fn session_lists_tags_and_usage_are_shared() {
     assert_eq!(tokens(&author.id()), 810);
     assert_eq!(author.push()["writes"], 0);
 
-    let count = |filters: &[&str]| {
-        let count = [
-            "sessions",
-            "--machine",
-            "sync",
-            "--count",
-            "--format",
-            "json",
-        ];
-        reader.run(&[&count, filters].concat())[0]["total"].clone()
-    };
     assert_eq!(
-        (count(&[]), count(&["--query", "pademelon"])),
+        (reader.count(&[]), reader.count(&["--query", "pademelon"])),
         (json!(2), json!(1))
     );
-    let charted = |metric: &str, query: &str| -> u64 {
-        let chart = reader.run(&[
-            "activity",
-            "--machine",
-            "sync",
-            "--metric",
-            metric,
-            "--range",
-            "all",
-            "--query",
-            query,
-            "--format",
-            "json",
-        ]);
-        let points = chart[0]["points"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{chart:?}"));
-        points
-            .iter()
-            .map(|point| point["value"].as_u64().unwrap())
-            .sum()
-    };
+    let charted = |metric: &str, query: &str| reader.charted(metric, &["--query", query]);
     assert_eq!((charted("sessions", ""), charted("tokens", "")), (2, 810));
     assert_eq!(
         (
@@ -1366,6 +1623,36 @@ fn searches_by_meaning_cover_other_machines() {
     check();
     reader.run(&["sync", "fold", "--min-machines", "2", "--idle-minutes", "0"]);
     check();
+}
+
+#[test]
+fn a_search_by_meaning_filters_each_machine_before_it_ranks() {
+    let depot = Depot::start();
+    let model = format!(
+        "embeddings = \"remote\"\nmodel = \"topics\"\nembedding_base_url = {:?}\n{REDACTED}",
+        embedding_server()
+    );
+    let reader = Machine::new(&depot, "reader", "read", &model);
+    let said = [
+        "tuning the postgres pool",
+        "choosing a palette for the chart",
+    ];
+    let [one, two] = namesakes_with(&depot, said, &model, |machine| {
+        machine.output(&["index", "embed"]);
+    });
+    // The session of the same name in the other directory is nearer, and must not take the place.
+    for mode in ["--semantic", "--hybrid"] {
+        for (directory, machine, text) in [("/srv/one", &one, said[0]), ("/srv/two", &two, said[1])]
+        {
+            let filters = ["--cwd", directory, "--role", "user", "--limit", "1"];
+            let search = [&["database", mode, "--machine", "sync"][..], &filters].concat();
+            assert_eq!(
+                reader.hits(&search),
+                [(machine.id(), text.to_string())],
+                "{search:?}"
+            );
+        }
+    }
 }
 
 /// Passes requests on to a depot, and counts the bytes of blobs and of everything else it returns.

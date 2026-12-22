@@ -23,12 +23,12 @@ pub use push::{PushReport, push};
 pub use vectors::PublishedVectors;
 
 use crate::config::{Paths, SyncConfig, UserConfig};
-use crate::index::{QueryOptions, SearchIndex};
-use crate::session_meta::SessionMetaStore;
+use crate::index::{QueryOptions, SearchIndex, SessionScopeKey};
+use crate::session_meta::{SessionMetaStore, session_meta_path};
 use crate::usage::HourlyUsage;
 use anyhow::{Context, Result, anyhow, bail};
 use memex_depot::{FOLDS, Fold, Head, Origin, Scope, Snapshot};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tantivy::DocAddress;
@@ -322,8 +322,26 @@ impl Depot {
             .ok_or_else(|| anyhow!("published session lists are unavailable"))
     }
 
-    /// Hourly token usage of the shown machines.
-    pub(crate) fn usage(&self) -> Result<Arc<Vec<HourlyUsage>>> {
+    /// Whether anyone changed a tag or project, so that the catalog can differ from the index.
+    pub(crate) fn has_edits(&self) -> Result<bool> {
+        if session_meta_path(&self.paths.state).exists()
+            && !SessionMetaStore::open(&self.paths.state)?
+                .edits()?
+                .is_empty()
+        {
+            return Ok(true);
+        }
+        let published = mirror::items(self, |machine, trusted, kind| {
+            kind == data::EDITS && (trusted || self.selected(machine))
+        })?;
+        Ok(!published.is_empty())
+    }
+
+    /// Hourly token usage of the shown machines, as far as `wanted` accepts a machine's hour.
+    pub(crate) fn usage(
+        &self,
+        wanted: impl Fn(&str, &HourlyUsage) -> bool,
+    ) -> Result<Arc<Vec<HourlyUsage>>> {
         let items = mirror::items(self, |machine, _, kind| {
             self.selected(machine) && kind == data::USAGE
         })?;
@@ -332,7 +350,12 @@ impl Depot {
             .iter()
             .zip(mirror::read_cached(self, &self.cache, &items)?)
         {
-            hours.extend(data::decode::<HourlyUsage>(&item.machine, &bytes)?);
+            let published = data::decode::<HourlyUsage>(&item.machine, &bytes)?;
+            hours.extend(
+                published
+                    .into_iter()
+                    .filter(|hour| wanted(&item.machine, hour)),
+            );
         }
         Ok(Arc::new(hours))
     }
@@ -351,8 +374,16 @@ impl Depot {
 /// By machine, the numbers of some of its records in ascending order.
 pub type MatchingRecords = HashMap<String, Vec<u64>>;
 
-/// Find the records that the filters of `options` accept, without reading them.
-pub fn matching_records(indexes: &[DepotIndex], options: &QueryOptions) -> Result<MatchingRecords> {
+/// Some sessions of each machine.
+pub(crate) type MachineSessions = HashMap<String, HashSet<SessionScopeKey>>;
+
+/// Find the records that the filters of `options` accept, without reading them. Those filters
+/// cannot tell machines apart, so `sessions` limits each machine to its own where that matters.
+pub(crate) fn matching_records(
+    indexes: &[DepotIndex],
+    options: &QueryOptions,
+    sessions: Option<&MachineSessions>,
+) -> Result<MatchingRecords> {
     let mut matching = MatchingRecords::new();
     for shared in indexes {
         let searcher = shared.index.reader()?.searcher();
@@ -361,7 +392,16 @@ pub fn matching_records(indexes: &[DepotIndex], options: &QueryOptions) -> Resul
             .iter()
             .map(|segment| Ok(segment.fast_fields().u64("doc_id")?))
             .collect::<Result<Vec<_>>>()?;
-        for address in shared.index.addresses_matching_filters(options)? {
+        let mut addresses = shared.index.addresses_matching_filters(options)?;
+        if let Some(sessions) = sessions {
+            let owner = |address| shared.machine(address);
+            let wanted = |machine: &str, session: &SessionScopeKey| {
+                let of_machine = sessions.get(machine);
+                of_machine.is_some_and(|sessions| sessions.contains(session))
+            };
+            addresses = shared.index.of_sessions(addresses, owner, wanted)?;
+        }
+        for address in addresses {
             let Some(number) = numbers[address.segment_ord as usize].first(address.doc_id) else {
                 continue;
             };

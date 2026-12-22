@@ -809,6 +809,25 @@ impl MultiMachineConfig {
 
 const DEPOT_INDEX: &str = "depot";
 
+/// What a command asks of a machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    /// Records, session lists, tags, projects and usage.
+    Conversations,
+    Memories,
+    Sql,
+}
+
+impl std::fmt::Display for Capability {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Conversations => "conversations",
+            Self::Memories => "memories",
+            Self::Sql => "SQL",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MachineConfig {
     pub id: String,
@@ -861,6 +880,11 @@ impl MachineConfig {
         self.index
             .as_ref()
             .is_some_and(|index| index.kind == DEPOT_INDEX)
+    }
+
+    /// Synced machines publish only their conversations.
+    pub fn supports(&self, capability: Capability) -> bool {
+        capability == Capability::Conversations || !self.is_depot()
     }
 
     pub fn uses_remote_index(&self) -> bool {
