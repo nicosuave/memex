@@ -582,6 +582,70 @@ fn namesakes_on_two_machines_are_not_mixed_up() {
 }
 
 #[test]
+fn a_session_on_two_machines_is_not_mixed_or_guessed() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let [one, two] = namesakes(&depot, ["koala alpha", "koala bravo"]);
+    let solo = Machine::new(&depot, "solo", "push", REDACTED);
+    solo.say("alone", 1, "koala charlie");
+    solo.push();
+    let search = ["search", "alpha", "--machine", "sync", "--format", "jsonl"];
+    let hit = reader.run(&search).remove(0);
+    let text = |name: &str| hit[name].as_str().unwrap();
+    let (record, path) = (text("record_id"), text("source_path"));
+    let on =
+        |machine: &str, args: &[&str]| reader.try_output(&[args, &["--machine", machine]].concat());
+
+    let reads: [&[&str]; 7] = [
+        &["session", "twin"],
+        &["session", "twin", "--source-path", path],
+        &["session", "twin", "--full"],
+        &["session", "twin", "--full", "--limit", "5", "--page-info"],
+        &["show", "--record-id", record],
+        &["context", "--record-id", record],
+        &["transfer", "twin", "--to", "claude", "--dry-run"],
+    ];
+    for read in reads {
+        let refused = on("sync", read).unwrap_err();
+        assert!(
+            refused.contains("is on several machines"),
+            "{read:?}: {refused}"
+        );
+        for machine in [&one, &two] {
+            assert!(refused.contains(&machine.id()), "{read:?}: {refused}");
+        }
+    }
+    // A hit names its machine, so following one is never refused.
+    assert_eq!(text("machine"), one.id());
+    for read in &reads[..6] {
+        let found = on(text("machine"), read).unwrap();
+        assert!(found.contains("koala alpha"), "{read:?}: {found}");
+        assert!(!found.contains("koala bravo"), "{read:?}: {found}");
+    }
+    let found = on("sync", &["session", "alone"]).unwrap();
+    assert!(found.contains("koala charlie"), "{found}");
+
+    // The others in a batch are still read.
+    let mut batch = reader
+        .command(&["session", "batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut requests = batch.stdin.take().unwrap();
+    for session in ["twin", "alone"] {
+        let request = json!({ "machine": "sync", "session_id": session, "limit": 5 });
+        writeln!(requests, "{request}").unwrap();
+    }
+    drop(requests);
+    let output = String::from_utf8(batch.wait_with_output().unwrap().stdout).unwrap();
+    assert!(output.contains("is on several machines"), "{output}");
+    assert!(output.contains("koala charlie"), "{output}");
+    assert!(!output.contains("koala alpha"), "{output}");
+}
+
+#[test]
 fn activity_is_counted_on_the_machine_it_happened_on() {
     let depot = Depot::start();
     let reader = Machine::new(&depot, "reader", "read", REDACTED);

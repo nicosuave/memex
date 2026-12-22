@@ -5205,8 +5205,12 @@ fn run_hydrate(
             }
             Err(error) => {
                 eprintln!("Warning: session batch machine '{machine}' failed: {error}");
+                // One session that the depot refuses says nothing about the others.
+                let retry_individually = machine == crate::machine::LOCAL_MACHINE_ID
+                    || crate::sync::is_depot_id(machine)
+                        && error.is::<crate::machine::PeerSessionPageError>();
                 for request in &batch {
-                    if machine == crate::machine::LOCAL_MACHINE_ID {
+                    if retry_individually {
                         match read_session_pages(
                             &paths,
                             &config,

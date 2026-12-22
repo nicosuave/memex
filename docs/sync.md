@@ -108,7 +108,9 @@ memex sync remove old-laptop
 Results name the machine they came from as `sync/<machine>`, and that name works wherever
 Memex takes `--machine`. Searches, sessions, activity, usage, and filters by directory, tag and
 project all work. If two machines have the same session, each copy keeps its own contents,
-directory, project and usage. Semantic and hybrid searches cover the machines that have embeddings.
+directory, project and usage. Reading such a session with `--machine sync` is refused with the
+machines to choose from; results already name the right one. Semantic and hybrid searches cover
+the machines that have embeddings.
 
 Tag a synced session, or move it to another project, from any machine with a `full` token:
 

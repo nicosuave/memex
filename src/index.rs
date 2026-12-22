@@ -1293,16 +1293,6 @@ impl SearchIndex {
             .collect()
     }
 
-    /// Where a session's records are stored, without reading them.
-    pub(crate) fn session_addresses(&self, session_id: &str) -> Result<HashSet<DocAddress>> {
-        let query = TermQuery::new(
-            Term::from_field_text(self.fields.session_id, session_id),
-            IndexRecordOption::Basic,
-        );
-        let searcher = self.reader()?.searcher();
-        Ok(searcher.search(&query, &tantivy::collector::DocSetCollector)?)
-    }
-
     /// Segment names, in the order that [`DocAddress::segment_ord`] counts them.
     pub(crate) fn segment_names(&self) -> Result<Vec<String>> {
         let searcher = self.reader()?.searcher();

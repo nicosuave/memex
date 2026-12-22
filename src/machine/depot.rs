@@ -59,26 +59,7 @@ pub fn transfer_synced(
     let session = options.session_id.clone();
     // Importing must happen once, so only finding the session is retried.
     let conversation = with_depot(paths, &config.sync, only(&machine), |depot| {
-        let mut owners = std::collections::BTreeSet::new();
-        let mut found = None;
-        for shared in depot.indexes()? {
-            for address in shared.index.session_addresses(&session)? {
-                owners.insert(shared.machine(address));
-                found = Some(&shared.index);
-            }
-        }
-        let index = match (found, owners.len()) {
-            (Some(index), 1) => index,
-            (None, _) => bail!("session '{session}' is not in the depot"),
-            _ => bail!(
-                "session '{session}' is on several machines ({}); pick one with --machine",
-                owners
-                    .iter()
-                    .map(|name| crate::sync::machine_id(name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        };
+        let index = index_of_session(depot, &session, "")?;
         // Its transcript is on the other machine, so never look for it at the same path here.
         let cwd = depot
             .session_directory(&session)?
@@ -99,10 +80,7 @@ fn answer_from(
     config: &UserConfig,
     operation: RpcOperation,
 ) -> Result<RpcPayload> {
-    let resolve = |selector: &ContextSelector| {
-        validate_context_selector(selector)?;
-        first(depot, |index| resolve_record(index, selector))
-    };
+    let resolve = |selector: &ContextSelector| find_record(depot, selector).map(|found| found.1);
     match operation {
         RpcOperation::Ping => Ok(RpcPayload::Pong {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -133,13 +111,8 @@ fn answer_from(
             session_id,
             source_path,
         } => {
-            let records = first(depot, |index| {
-                let records = records_for_session(index, &session_id, &source_path)?;
-                if records.is_empty() {
-                    bail!("session '{session_id}' is not in the depot");
-                }
-                Ok(records)
-            })?;
+            let index = index_of_session(depot, &session_id, &source_path)?;
+            let records = records_for_session(index, &session_id, &source_path)?;
             Ok(RpcPayload::Session {
                 context: SessionContext::new(records, &source_path, &session_id, config),
             })
@@ -169,7 +142,7 @@ fn answer_from(
             })
         }
         RpcOperation::Context { selector, options } => Ok(RpcPayload::Context {
-            context: first(depot, |index| context_records(index, &selector, options))?,
+            context: context_records(find_record(depot, &selector)?.0, &selector, options)?,
         }),
         RpcOperation::ReadContext {
             selector,
@@ -177,8 +150,8 @@ fn answer_from(
             offset,
             max_chars,
         } => {
-            validate_context_selector(&selector)?;
-            let context = first(depot, |index| context_records(index, &selector, options))?;
+            let index = find_record(depot, &selector)?.0;
+            let context = context_records(index, &selector, options)?;
             Ok(RpcPayload::BoundedContext {
                 context: apply_context_budget(context, offset, Some(max_chars))?,
             })
@@ -343,16 +316,87 @@ fn name_machines(sessions: &mut [serde_json::Value]) {
     }
 }
 
-/// The first index that has what was asked for. A record lives in only one of them.
-fn first<T>(depot: &Depot, read: impl Fn(&SearchIndex) -> Result<T>) -> Result<T> {
-    let mut failure = anyhow!("no other machine has published history to the depot");
+/// Why a session or record cannot be read: no machine has it, or several do.
+#[derive(Debug)]
+pub(super) struct ReadRefused(String);
+
+impl std::fmt::Display for ReadRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReadRefused {}
+
+/// The index with a session, whose records it can then be read from by name. Machines can have
+/// different sessions of one name, so one that several have is refused, not mixed or guessed.
+/// An empty `source_path` stands for any.
+fn index_of_session<'a>(
+    depot: &'a Depot,
+    session_id: &str,
+    source_path: &str,
+) -> Result<&'a SearchIndex> {
+    let options = QueryOptions {
+        query: String::new(),
+        project: None,
+        roles: Vec::new(),
+        tool: None,
+        session_id: Some(session_id.to_string()),
+        session_scope: None,
+        source: None,
+        since: None,
+        until: None,
+        limit: 1,
+    };
+    let mut owners = std::collections::BTreeSet::new();
+    let mut found = None;
     for shared in depot.indexes()? {
-        match read(&shared.index) {
-            Ok(value) => return Ok(value),
+        let owner = |address| shared.machine(address);
+        let sessions = shared
+            .index
+            .session_scopes_by_owner(&options, owner, true)?;
+        for (machine, sessions) in sessions.unwrap_or_default() {
+            let mut paths = sessions.iter().map(|(_, _, path)| path);
+            if paths.any(|path| source_path.is_empty() || path == source_path) {
+                owners.insert(crate::sync::machine_id(machine));
+                found = Some(&shared.index);
+            }
+        }
+    }
+    let refusal = match (found, owners.len()) {
+        (Some(index), 1) => return Ok(index),
+        (None, _) => format!("session '{session_id}' is not in the depot"),
+        _ => format!(
+            "session '{session_id}' is on several machines ({}); pick one with --machine",
+            owners.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+    };
+    Err(ReadRefused(refusal).into())
+}
+
+/// The record that `selector` names, and the index with its session. Neither a record's number
+/// nor its id says which machine it is on, so its session has to be on one only.
+fn find_record<'a>(
+    depot: &'a Depot,
+    selector: &ContextSelector,
+) -> Result<(&'a SearchIndex, Record)> {
+    validate_context_selector(selector)?;
+    let mut failure = anyhow!("no other machine has published history to the depot");
+    let mut found = None;
+    for shared in depot.indexes()? {
+        match resolve_record(&shared.index, selector) {
+            Ok(record) => {
+                let index = index_of_session(depot, &record.session_id, &record.source_path)?;
+                if found.replace((index, record)).is_some() {
+                    let several =
+                        "several machines have a record like that; pick one with --machine";
+                    return Err(ReadRefused(several.into()).into());
+                }
+            }
             Err(error) => failure = error,
         }
     }
-    Err(failure)
+    found.ok_or(failure)
 }
 
 /// Sessions that the catalog selects, by machine: two machines can have the same session in
@@ -658,13 +702,8 @@ fn session_pages(
 
 fn session_page(depot: &Depot, request: &SessionPageRequest) -> Result<SessionPageContext> {
     validate_session_page_request(request)?;
-    first(depot, |index| {
-        let page = session_page_from(index, request)?;
-        if page.total == 0 {
-            bail!("session '{}' is not in the depot", request.session_id);
-        }
-        Ok(page)
-    })
+    let index = index_of_session(depot, &request.session_id, &request.source_path)?;
+    session_page_from(index, request)
 }
 
 #[cfg(test)]

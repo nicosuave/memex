@@ -1471,7 +1471,7 @@ pub fn read_record(
         },
         Duration::from_secs(config.multi_machine.timeout_seconds()),
     )
-    .with_context(|| bounded_rpc_help(machine_id, "record read"))?;
+    .map_err(|error| explain_bounded(error, machine_id, "record read"))?;
     match response {
         RpcPayload::BoundedRecord { record } => {
             validate_bounded_record(&record, selector, max_chars)?;
@@ -1522,7 +1522,7 @@ pub fn read_context(
         },
         Duration::from_secs(config.multi_machine.timeout_seconds()),
     )
-    .with_context(|| bounded_rpc_help(machine_id, "context read"))?;
+    .map_err(|error| explain_bounded(error, machine_id, "context read"))?;
     match response {
         RpcPayload::BoundedContext { context } => {
             validate_bounded_context(&context, selector, offset, max_chars)?;
@@ -1564,7 +1564,17 @@ pub fn read_session_pages(
         },
         Duration::from_secs(config.multi_machine.timeout_seconds()),
     )
-    .with_context(|| bounded_rpc_help(machine_id, "session-page read"))?;
+    .map_err(|error| {
+        let error = explain_bounded(error, machine_id, "session-page read");
+        match error.downcast::<depot::ReadRefused>() {
+            // About one session only, so callers can still read the rest of a batch.
+            Ok(refused) => PeerSessionPageError {
+                message: refused.to_string(),
+            }
+            .into(),
+            Err(error) => error,
+        }
+    })?;
     match response {
         RpcPayload::BoundedSessionPages { pages } => {
             validate_bounded_session_pages(&pages, requests, max_chars)?;
@@ -2084,6 +2094,14 @@ fn validate_bounded_pagination(
         bail!("{context} response has inconsistent continuation metadata");
     }
     Ok(())
+}
+
+/// Add what a failed bounded read was for, unless the depot refused it: that says what to do.
+fn explain_bounded(error: anyhow::Error, machine_id: &str, operation: &str) -> anyhow::Error {
+    if error.is::<depot::ReadRefused>() {
+        return error;
+    }
+    error.context(bounded_rpc_help(machine_id, operation))
 }
 
 fn bounded_rpc_help(machine_id: &str, operation: &str) -> String {
