@@ -91,8 +91,8 @@ pub(crate) fn in_parallel<T: Sync>(
     }
 }
 
-/// The file Tantivy would write if the records not `alive` were deleted.
-pub(crate) fn deletion_list(name: &str, alive: &[bool]) -> Result<Vec<u8>> {
+/// Which records are `alive`, as Tantivy writes it.
+pub(super) fn bit_list(alive: &[bool]) -> Vec<u8> {
     let mut list = (alive.len() as u32).to_le_bytes().to_vec();
     for word in alive.chunks(64) {
         let bits = word
@@ -101,11 +101,16 @@ pub(crate) fn deletion_list(name: &str, alive: &[bool]) -> Result<Vec<u8>> {
             .fold(0u64, |bits, (at, alive)| bits | (u64::from(*alive) << at));
         list.extend_from_slice(&bits.to_le_bytes());
     }
+    list
+}
+
+/// The file Tantivy would write if the records not `alive` were deleted.
+pub(crate) fn deletion_list(name: &str, alive: &[bool]) -> Result<Vec<u8>> {
     // An index's own directory appends the footer that Tantivy expects.
     let store = RamDirectory::create();
     let index = Index::create(store.clone(), Schema::builder().build(), Default::default())?;
     let mut file = index.directory().open_write(Path::new(name))?;
-    file.write_all(&list)?;
+    file.write_all(&bit_list(alive))?;
     file.terminate()?;
     Ok(store.atomic_read(Path::new(name))?)
 }

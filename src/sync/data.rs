@@ -4,10 +4,12 @@
 //! Each kind is cut into items that rarely change once they are old, such as a week of
 //! sessions, so a push sends only the items that did.
 
+use super::exclude::{JudgedSegment, Numbers, Selection};
 use super::push::{Listed, Memory};
-use super::{hex, vectors};
-use crate::analytics::{AnalyticsStore, analytics_path};
+use super::{hex, mirror, vectors};
+use crate::analytics::{AnalyticsStore, SessionDetailRow, analytics_path};
 use crate::config::{Paths, UserConfig};
+use crate::index::PublishedFiles;
 use crate::session_meta::{SessionMetaStore, session_meta_path};
 use crate::usage::HOURLY_METHOD;
 use crate::vector::VectorIndex;
@@ -125,17 +127,43 @@ pub(super) struct Published {
     pub items: Vec<Item>,
 }
 
-/// List this machine's items. A kind whose source is as `memory` describes it is listed from
-/// there without reading it again.
+/// What may be published when some sessions are held back.
+pub(super) struct Selected {
+    pub sessions: Selection,
+    records: Numbers,
+    /// Changes when any of this does.
+    digest: String,
+}
+
+impl Selected {
+    pub fn new(
+        sessions: Selection,
+        published: &PublishedFiles,
+        judged: &[JudgedSegment],
+    ) -> Result<Self> {
+        let index = serde_json::to_vec(&(&published.meta, &sessions.digest))?;
+        Ok(Self {
+            records: Numbers::published(judged)?,
+            digest: hex(&Sha256::digest(index))[..32].to_string(),
+            sessions,
+        })
+    }
+}
+
+/// List this machine's items, without what is not `selected` if anything is held back. A kind
+/// whose source is as `memory` describes it is listed from there without reading it again.
 pub(super) fn collect(
     paths: &Paths,
     config: &UserConfig,
     freshness: Freshness,
     memory: &mut Memory,
+    machine: &str,
+    selected: Option<&Rc<Selected>>,
 ) -> Result<Published> {
     let mut published = Published::default();
-    sessions(paths, config, &mut published)?;
-    edits(paths, config, &mut published)?;
+    let selection = selected.map(|selected| &selected.sessions);
+    sessions(paths, config, selection, &mut published)?;
+    edits(paths, config, machine, selection, &mut published)?;
 
     if config.token_usage_enabled() {
         let now = chrono::Utc::now().timestamp_millis();
@@ -147,24 +175,40 @@ pub(super) fn collect(
             memory.usage_refreshed_at_ms = Some(now);
         }
         let database = usage_path(&paths.state);
-        if let Some(note) = usage_note(&database)? {
-            for (name, digest) in listed(memory, USAGE, note, || usage_weeks(&database))? {
+        if let Some(mut note) = usage_note(&database)? {
+            if let Some(selection) = selection {
+                note = format!("{note}:{}", selection.digest);
+            }
+            for (name, digest) in listed(memory, USAGE, note, || usage_weeks(&database, selection))?
+            {
                 let (database, week) = (database.clone(), number_of(&name)?);
+                let selected = selected.cloned();
                 published.items.push(Item {
                     name,
                     digest,
-                    produce: Box::new(move || usage_week(&database, week)),
+                    produce: Box::new(move || {
+                        let selection = selected.as_ref().map(|selected| &selected.sessions);
+                        usage_week(&database, week, selection)
+                    }),
                 });
             }
         }
     }
 
-    if let Some(note) = vectors::note(&paths.vectors)? {
+    if let Some(mut note) = vectors::note(&paths.vectors)? {
+        if let Some(selected) = selected {
+            note = format!("{note}:{}", selected.digest);
+        }
+        let list = || {
+            vectors::shards(&paths.vectors, |id| {
+                selected.is_none_or(|selected| selected.records.contains(id))
+            })
+        };
         // Loaded at most once, and only if there is a shard to build.
         let loaded = Rc::new(OnceCell::new());
-        for (name, digest) in listed(memory, VECTORS, note, || vectors::shards(&paths.vectors))? {
+        for (name, digest) in listed(memory, VECTORS, note, list)? {
             let (directory, shard) = (paths.vectors.clone(), number_of(&name)?);
-            let loaded = loaded.clone();
+            let (loaded, selected) = (loaded.clone(), selected.cloned());
             published.items.push(Item {
                 name,
                 digest,
@@ -173,7 +217,10 @@ pub(super) fn collect(
                         let _ = loaded.set(VectorIndex::open(&directory)?);
                     }
                     let index = loaded.get().ok_or_else(|| anyhow!("vectors not loaded"))?;
-                    vectors::shard(index, shard as u64)
+                    vectors::shard(index, shard as u64, |id| {
+                        let selected = selected.as_ref();
+                        selected.is_none_or(|selected| selected.records.contains(id))
+                    })
                 }),
             });
         }
@@ -209,16 +256,32 @@ fn number_of(item: &str) -> Result<i64> {
         .ok_or_else(|| anyhow!("unexpected published item {item}"))
 }
 
-fn sessions(paths: &Paths, config: &UserConfig, published: &mut Published) -> Result<()> {
-    let database = analytics_path(&paths.state);
-    if !database.exists() {
-        return Ok(());
-    }
+fn sessions(
+    paths: &Paths,
+    config: &UserConfig,
+    selection: Option<&Selection>,
+    published: &mut Published,
+) -> Result<()> {
+    let rows: Vec<SessionDetailRow> = match selection {
+        // Exactly the entries that were decided about, not what they may have become since.
+        Some(selection) => {
+            let rows = selection.rows.iter();
+            rows.filter(|row| selection.publishes(&row.session_id))
+                .cloned()
+                .collect()
+        }
+        None => {
+            let database = analytics_path(&paths.state);
+            if !database.exists() {
+                return Ok(());
+            }
+            AnalyticsStore::open_read_only(&database)?
+                .query_sessions_detailed(None, None, None, None, None)?
+        }
+    };
     let redactor = config.redactor()?;
     let mut weeks: BTreeMap<u64, Vec<SessionRecord>> = BTreeMap::new();
-    for row in AnalyticsStore::open_read_only(&database)?
-        .query_sessions_detailed(None, None, None, None, None)?
-    {
+    for row in rows {
         let record = SessionRecord {
             source: row.source.storage_label().to_string(),
             session_id: row.session_id,
@@ -252,7 +315,16 @@ fn sessions(paths: &Paths, config: &UserConfig, published: &mut Published) -> Re
 }
 
 /// Every edit of tags and projects this machine knows, its own and those it took over.
-fn edits(paths: &Paths, config: &UserConfig, published: &mut Published) -> Result<()> {
+///
+/// An edit names its session, so one of a session this machine does not know is published only
+/// if another machine published that session.
+fn edits(
+    paths: &Paths,
+    config: &UserConfig,
+    machine: &str,
+    selection: Option<&Selection>,
+    published: &mut Published,
+) -> Result<()> {
     if !session_meta_path(&paths.state).exists() {
         return Ok(());
     }
@@ -263,6 +335,19 @@ fn edits(paths: &Paths, config: &UserConfig, published: &mut Published) -> Resul
         let secret = |text: &str| redactor.redact(text).text != text;
         !secret(&edit.name) && !edit.value.as_deref().is_some_and(secret)
     });
+    if let Some(selection) = selection {
+        let elsewhere = mirror::sessions_elsewhere(paths, machine)?;
+        let rules = &selection.rules;
+        edits.retain(|edit| {
+            let session = if selection.knows(&edit.session_id) {
+                selection.publishes(&edit.session_id)
+            } else {
+                elsewhere.contains(&edit.session_id)
+            };
+            let excluded = |text: &str| rules.excludes_project(text);
+            session && !excluded(&edit.name) && !edit.value.as_deref().is_some_and(excluded)
+        });
+    }
     if !edits.is_empty() {
         published.items.push(whole(format!("{EDITS}/0"), edits)?);
     }
@@ -298,18 +383,28 @@ fn usage_note(database: &Path) -> Result<Option<String>> {
 /// That is every column of the week's requests, and of the earlier ones in the same files,
 /// because cache waste compares each request with the one before. Hashing them in one pass takes
 /// far less than working out the records.
-fn usage_weeks(database: &Path) -> Result<Vec<(String, String)>> {
+fn usage_weeks(database: &Path, selection: Option<&Selection>) -> Result<Vec<(String, String)>> {
     let connection = open(database)?;
     let mut statement = connection.prepare("select * from usage_facts")?;
     let columns = statement.column_count();
-    let [source, path, session, time] =
-        ["source", "path", "session_id", "timestamp_ms"].map(|name| statement.column_index(name));
-    let (source, path, session, time) = (source?, path?, session?, time?);
+    let [source, path, session, project, time] =
+        ["source", "path", "session_id", "project", "timestamp_ms"]
+            .map(|name| statement.column_index(name));
+    let (source, path, session, project, time) = (source?, path?, session?, project?, time?);
     // Requests follow each other in a file, or in OpenCode's case in a session.
     let mut threads: HashMap<(String, String), BTreeMap<i64, SetDigest>> = HashMap::new();
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let text = |column| -> Result<Option<&str>> { Ok(row.get_ref(column)?.as_str_or_null()?) };
+        if let Some(selection) = selection
+            && !selection.publishes_usage(
+                text(path)?.unwrap_or_default(),
+                text(session)?,
+                text(project)?,
+            )
+        {
+            continue;
+        }
         let source = text(source)?.unwrap_or_default();
         let thread = match text(session)? {
             Some(session) if source == "opencode" => session,
@@ -376,9 +471,15 @@ impl SetDigest {
     }
 }
 
-fn usage_week(database: &Path, week: i64) -> Result<Vec<u8>> {
+fn usage_week(database: &Path, week: i64, selection: Option<&Selection>) -> Result<Vec<u8>> {
     let start = (week * WEEK_MS).max(0) as u64;
-    let hours = crate::usage::measure_hourly(database, start, start + WEEK_MS as u64)?;
+    let mut hours = crate::usage::measure_hourly(database, start, start + WEEK_MS as u64)?;
+    if let Some(selection) = selection {
+        hours.retain(|hour| {
+            let (session, project) = (hour.session_id.as_deref(), hour.project.as_deref());
+            selection.publishes_usage(&hour.path, session, project)
+        });
+    }
     compress(&encode(hours)?)
 }
 

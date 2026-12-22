@@ -186,6 +186,28 @@ pub(super) fn refresh(depot: &Depot) -> Result<Paths> {
     Ok(mirror)
 }
 
+/// Sessions that machines other than `this_machine` published, as far as the copies here know.
+pub(super) fn sessions_elsewhere(paths: &Paths, this_machine: &str) -> Result<HashSet<String>> {
+    let mut sessions = HashSet::new();
+    let copies = paths.root.join("sync").join("mirror").join(FORMAT);
+    for copy in std::fs::read_dir(copies).into_iter().flatten() {
+        let database = analytics_path(&Paths::new(Some(copy?.path()))?.state);
+        if !database.exists() {
+            continue;
+        }
+        let connection = connect(database)?;
+        // Another process may not have finished setting it up.
+        let query = "select distinct session_id from sessions where machine <> ?1";
+        let Ok(mut statement) = connection.prepare(query) else {
+            continue;
+        };
+        for session in statement.query_map([this_machine], |row| row.get(0))? {
+            sessions.insert(session?);
+        }
+    }
+    Ok(sessions)
+}
+
 fn connect(database: PathBuf) -> Result<Connection> {
     let connection = Connection::open(database)?;
     connection.busy_timeout(Duration::from_secs(30))?;

@@ -157,6 +157,7 @@ fn automatic(config: &UserConfig) -> Result<Option<Flush>> {
         return Ok(None);
     }
     super::check_redaction(config)?;
+    super::exclude::Rules::read(sync)?;
     Flush::resolve(sync).map(Some)
 }
 

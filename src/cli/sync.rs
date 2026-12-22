@@ -1,7 +1,7 @@
 //! `memex sync`: share history between machines through a depot.
 use super::{OutputArgs, OutputFormat};
 use crate::config::{Paths, UserConfig};
-use crate::sync::{DepotClient, FoldOptions, Freshness, SyncTarget, serve};
+use crate::sync::{DepotClient, FoldOptions, Freshness, Listing, SyncTarget, serve};
 use anyhow::{Result, anyhow};
 use clap::{Args, Subcommand, ValueEnum};
 use memex_depot::{Claims, Scope, mint};
@@ -26,6 +26,8 @@ enum SyncCommand {
         #[command(flatten)]
         output: OutputArgs,
     },
+    /// Show what a push would publish and what it would hold back, without uploading anything
+    Preview(PreviewArgs),
     /// Merge the small indexes of quiet machines, such as finished sandboxes, into one
     ///
     /// Pushing from a machine with a `full` token does this by itself once it is worthwhile.
@@ -71,6 +73,18 @@ enum SyncCommand {
         #[arg(long)]
         persist_command: Option<String>,
     },
+}
+
+#[derive(Debug, Args)]
+struct PreviewArgs {
+    /// List these sessions, one per line, instead of counting
+    #[arg(long, value_enum)]
+    list: Option<Listing>,
+    /// Look at the index as it is instead of indexing new sessions first
+    #[arg(long)]
+    no_index: bool,
+    #[command(flatten)]
+    output: OutputArgs,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -141,6 +155,18 @@ pub(super) fn run(args: SyncArgs) -> Result<()> {
                 eprintln!("could not merge small published indexes: {error:#}");
             }
             print(output, vec![serde_json::to_value(report)?])
+        }
+        SyncCommand::Preview(PreviewArgs {
+            list,
+            no_index,
+            output,
+        }) => {
+            let paths = Paths::new(args.root)?;
+            let config = UserConfig::load(&paths)?;
+            if !no_index {
+                crate::machine::index_for_push(&paths, &config)?;
+            }
+            print(output, crate::sync::preview(&paths, &config, list)?)
         }
         SyncCommand::Fold {
             min_machines,
