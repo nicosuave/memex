@@ -24,7 +24,7 @@ Storing a repeated tool output once was measured by writing all live documents t
 | zstd, 16 KiB | 5.96 GB | 5.87 GB | 0.09 GB (1.5%) |
 | zstd, 128 KiB | 5.38 GB | 5.27 GB | 0.11 GB (2.1%) |
 
-Merges copy stored documents unchanged, so an existing index gets this only for new records.
+Merges copy stored documents unchanged, so an existing index would get this only for new records. Memex does not do this: with zstd the saving is too small to justify a value that every reader has to interpret. The indexing rows marked "stored once" below used it.
 
 ## Reads
 
