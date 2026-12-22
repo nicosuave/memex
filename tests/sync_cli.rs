@@ -740,6 +740,50 @@ fn a_sandbox_can_only_edit_its_own_sessions() {
 }
 
 #[test]
+fn readers_agree_on_tags_whatever_they_saw_before() {
+    let depot = Depot::start();
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    let copy = Machine::new(&depot, "copy", "push", REDACTED);
+    let laptop = Machine::new(&depot, "laptop", "full", REDACTED);
+    let warm = Machine::new(&depot, "warm", "read", REDACTED);
+    author.say("chi", 1, "written by the author");
+    author.push();
+    author.run(&["session", "tag", "add", "chi", "boxed"]);
+    author.push();
+    let of = |machine: &Machine| (machine.id(), "chi".to_string());
+    let check = |tag: &str, expected: &[(String, String)]| {
+        let fresh = Machine::new(&depot, "fresh", "read", REDACTED);
+        for reader in [&warm, &fresh] {
+            assert_eq!(reader.sessions(&["--tag", tag]), expected, "{tag}");
+            // Asking for one machine does not change which tags count.
+            let listed = ["sessions", "--machine", &author.id(), "--tag", tag];
+            let listed = reader.run(&[&listed[..], &["--format", "jsonl"]].concat());
+            assert_eq!(listed.len(), usize::from(!expected.is_empty()), "{tag}");
+        }
+    };
+    check("boxed", &[of(&author)]);
+
+    // Once another machine has the session, it may not be the author's to tag.
+    copy.say("chi", 1, "the same session elsewhere");
+    copy.push();
+    check("boxed", &[]);
+
+    // A trusted machine's tag stays, whoever has the session.
+    laptop.push();
+    let tag = ["session", "tag", "add", "chi", "kept", "--machine"];
+    laptop.run(&[&tag[..], &[&author.id()]].concat());
+    laptop.push();
+    let mut both = [of(&author), of(&copy)];
+    both.sort();
+    check("kept", &both);
+    check("boxed", &[]);
+
+    copy.run(&["sync", "remove", &copy.name]);
+    check("kept", &[of(&author)]);
+    check("boxed", &[of(&author)]);
+}
+
+#[test]
 fn a_session_two_machines_share_survives_the_removal_of_either() {
     let depot = Depot::start();
     let reader = Machine::new(&depot, "reader", "read", REDACTED);

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use memex_depot::{FOLDS, FileSpan};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -191,7 +191,12 @@ fn add_tables(connection: &mut Connection) -> Result<()> {
          drop table sessions;
          alter table named rename to sessions;
          create index sessions_item on sessions(item);
+         create index sessions_parent on sessions(parent_session_id);
          create table items (id integer primary key, item text not null unique);
+         -- Sessions that machines which are not shown have, or that are parents of theirs.
+         create table elsewhere (session_id text not null, item integer not null);
+         create index elsewhere_session on elsewhere(session_id);
+         create index elsewhere_item on elsewhere(item);
          -- What the edits were made from, and which they are.
          create table copied (sources text not null, edits text not null);",
     )?;
@@ -204,8 +209,16 @@ fn add_tables(connection: &mut Connection) -> Result<()> {
 /// What a mirror is made from.
 struct Published {
     /// Session lists, by a name that changes with what is copied from them.
-    lists: BTreeMap<String, Remote>,
+    lists: BTreeMap<String, List>,
     edits: Vec<Remote>,
+    /// Whether some of the edits count only for sessions that no other machine has.
+    limited: bool,
+}
+
+struct List {
+    item: Remote,
+    /// Otherwise only which sessions it names is of interest.
+    shown: bool,
 }
 
 /// Downloaded session lists, by name.
@@ -220,17 +233,28 @@ struct Difference<'a> {
 impl Published {
     fn list(depot: &Depot) -> Result<Self> {
         let (edits, lists): (Vec<_>, Vec<_>) = items(depot, |machine, trusted, kind| match kind {
-            SESSIONS => depot.selected(machine),
+            SESSIONS => true,
             EDITS => trusted || depot.selected(machine),
             _ => false,
         })?
         .into_iter()
         .partition(|item| kind_of(&item.name) == EDITS);
+        let limited = edits.iter().any(|item| !item.trusted);
         let lists = lists
             .into_iter()
-            .map(|item| ([&*item.machine, &item.name, &item.digest].join("\t"), item))
+            .map(|item| (depot.selected(&item.machine), item))
+            .filter(|(shown, _)| *shown || limited)
+            .map(|(shown, item)| {
+                let part = if shown { "all" } else { "ids" };
+                let name = [part, &item.machine, &item.name, &item.digest].join("\t");
+                (name, List { item, shown })
+            })
             .collect();
-        Ok(Self { lists, edits })
+        Ok(Self {
+            lists,
+            edits,
+            limited,
+        })
     }
 
     fn copy(&self, depot: &Depot, connection: &mut Connection) -> Result<()> {
@@ -299,7 +323,7 @@ impl Published {
     ) -> Result<()> {
         let downloaded = Mutex::new(downloaded);
         crate::index::in_parallel(PARALLEL_REQUESTS, names, |name| {
-            let item = &self.lists[*name];
+            let item = &self.lists[*name].item;
             let sessions = data::decode(&item.machine, &item.read(&depot.client)?)?;
             let mut downloaded = downloaded.lock().unwrap_or_else(|error| error.into_inner());
             downloaded.insert(*name, sessions);
@@ -316,18 +340,37 @@ impl Published {
     ) -> Result<()> {
         for id in gone {
             transaction.execute("delete from sessions where item = ?1", [id])?;
+            transaction.execute("delete from elsewhere where item = ?1", [id])?;
             transaction.execute("delete from items where id = ?1", [id])?;
         }
         for name in missing {
             transaction.execute("insert into items(item) values (?1)", [name])?;
             let id = transaction.last_insert_rowid();
-            let machine = &self.lists[*name].machine;
-            insert_sessions(transaction, id, machine, &downloaded[name])?;
+            let (list, sessions) = (&self.lists[*name], &downloaded[name]);
+            if list.shown {
+                insert_sessions(transaction, id, &list.item.machine, sessions)?;
+                continue;
+            }
+            let ids: BTreeSet<&str> = sessions
+                .iter()
+                .flat_map(|session| {
+                    [
+                        Some(&session.session_id),
+                        session.parent_session_id.as_ref(),
+                    ]
+                })
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let mut statement = transaction.prepare("insert into elsewhere values (?1, ?2)")?;
+            for session in ids {
+                statement.execute(params![session, id])?;
+            }
         }
         Ok(())
     }
 
-    /// What the edits are merged from.
+    /// Everything that decides which edits count.
     fn sources(&self, own: &[SessionEdit]) -> Result<String> {
         let mut sources = Sha256::new();
         sources.update(serde_json::to_vec(own)?);
@@ -335,12 +378,16 @@ impl Published {
             let source = (&item.machine, item.trusted, &item.digest);
             sources.update(serde_json::to_vec(&source)?);
         }
+        if self.limited {
+            sources.update(serde_json::to_vec(&self.lists.keys().collect::<Vec<_>>())?);
+        }
         Ok(hex(&sources.finalize()))
     }
 
-    /// Merge the edits that apply to the shown machines: any by trusted machines, including this
-    /// one's own, and those that the others made to sessions that only they have. An untrusted
-    /// machine could publish a session under the id of another machine's.
+    /// Merge the edits that count: any by trusted machines, including this one's own, and those
+    /// that the others made to sessions that only they have. An untrusted machine could publish
+    /// a session under the id of another machine's, or of the parent that one inherits tags
+    /// from. The depot cannot tell who had it first, so then neither may tag it.
     ///
     /// Call this after the session lists were replaced.
     fn replace_edits(
@@ -356,7 +403,10 @@ impl Published {
         }
         let mut only_there = transaction.prepare(
             "select exists(select 1 from sessions where session_id = ?1 and machine = ?2)
-                 and not exists(select 1 from sessions where session_id = ?1 and machine <> ?2)",
+                 and not exists(select 1 from sessions where session_id = ?1 and machine <> ?2)
+                 and not exists(
+                     select 1 from sessions where parent_session_id = ?1 and machine <> ?2)
+                 and not exists(select 1 from elsewhere where session_id = ?1)",
         )?;
         let mut edits = own;
         for (item, published) in self.edits.iter().zip(published) {
@@ -443,6 +493,8 @@ mod tests {
     use super::super::testing::FakeDepot;
     use super::*;
     use crate::session_meta::TAG;
+    use memex_depot::Head;
+    use std::path::Path;
     use std::sync::Arc;
 
     fn records<T: serde::Serialize>(records: &[T]) -> Vec<u8> {
@@ -506,6 +558,61 @@ mod tests {
     fn seen(machine: &str, session: &str, project: &str, tags: &[&str]) -> Seen {
         let tags = tags.iter().map(|tag| tag.to_string()).collect();
         vec![(machine.into(), session.into(), project.into(), tags)]
+    }
+
+    #[test]
+    fn what_a_reader_sees_depends_only_on_the_depot() {
+        let depot = FakeDepot::start();
+        let sandbox = |sessions: &[(&str, Option<&str>)], edits: &[SessionEdit]| {
+            let data = [
+                ("sessions/1", list("p", sessions)),
+                ("edits/0", records(edits)),
+            ];
+            depot.head("sandbox", false, &data)
+        };
+        let tagging = sandbox(&[("s", None)], &[tagged("s", "boxed")]);
+        let untagged = sandbox(&[("s", None)], &[]);
+        let copy = depot.head("copy", false, &[("sessions/1", list("p", &[("s", None)]))]);
+        let child = list("p", &[("child", Some("s"))]);
+        let child = depot.head("child", false, &[("sessions/1", child)]);
+        let laptop_edits = ("edits/0", records(&[tagged("s", "kept")]));
+        let laptop = depot.head("laptop", true, &[laptop_edits]);
+        // The reader's own published sessions count as well, though its mirror leaves them out.
+        let reader = depot.head("reader", true, &[("sessions/1", list("p", &[("s", None)]))]);
+        // What the depot holds, and the tags that its copies of `s` then have.
+        let states: Vec<(Vec<Head>, &[&str])> = vec![
+            (vec![tagging.clone()], &["boxed"]),
+            (vec![tagging.clone(), copy.clone()], &[]),
+            (vec![tagging.clone(), child.clone()], &[]),
+            (vec![tagging.clone(), reader.clone()], &[]),
+            (vec![untagged, copy.clone()], &[]),
+            (vec![copy.clone()], &[]),
+            (vec![tagging.clone(), laptop.clone()], &["boxed", "kept"]),
+            (vec![tagging, copy, laptop], &["kept"]),
+        ];
+        for only in [None, Some("sandbox")] {
+            let look = |root: &Path, heads: &[Head]| {
+                contents(&refresh(&depot.seen_by("reader", root, only, heads)).unwrap())
+            };
+            let mut fresh = Vec::new();
+            for (at, (heads, tags)) in states.iter().enumerate() {
+                let found = look(tempfile::tempdir().unwrap().path(), heads);
+                for (machine, session, _, found) in &found {
+                    assert_eq!(found, tags, "state {at}, {only:?}: {session} of {machine}");
+                }
+                fresh.push(found);
+            }
+            // One reader that goes from every state to every other one.
+            let warm = tempfile::tempdir().unwrap();
+            let count = states.len();
+            let route = (0..count).flat_map(|from| (from..count).flat_map(move |to| [from, to]));
+            let route: Vec<usize> = route.collect();
+            for (step, at) in route.iter().enumerate() {
+                let found = look(warm.path(), &states[*at].0);
+                let before = &route[..step];
+                assert_eq!(found, fresh[*at], "state {at} after {before:?}, {only:?}");
+            }
+        }
     }
 
     #[test]

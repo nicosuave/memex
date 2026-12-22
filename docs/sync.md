@@ -171,7 +171,10 @@ is an edit: which session, which tag or project, what it became, and when. Remov
 edit too. For each tag and project the latest edit wins, so machines can merge edits in any order
 and agree. A machine with a `full` token first takes over the other trusted machines' edits, then
 publishes all it knows. The depot records which heads came from such a token. Edits from any other
-machine count only for sessions that no other machine has.
+machine count only for sessions that no other machine has, not even as the parent of one of its
+own. The depot cannot tell which of two machines had a session first, so while both publish it,
+neither can tag it without a `full` token. Which edits count depends only on what the depot holds:
+not on what a reader saw before, or on which machine it asks for.
 
 **Reading session lists.** A reader keeps the other machines' session lists and the edits that
 count in one local database, and downloads only the pieces that changed. Sessions and edits are
