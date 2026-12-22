@@ -4,6 +4,7 @@
 //! Each kind is cut into items that rarely change once they are old, such as a week of
 //! sessions, so a push sends only the items that did.
 
+use super::push::{Listed, Memory};
 use super::{hex, vectors};
 use crate::analytics::{AnalyticsStore, analytics_path};
 use crate::config::{Paths, UserConfig};
@@ -11,12 +12,13 @@ use crate::session_meta::{SessionMetaStore, session_meta_path};
 use crate::usage::HOURLY_METHOD;
 use crate::vector::VectorIndex;
 use anyhow::{Result, anyhow};
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Once;
@@ -26,7 +28,6 @@ const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Measuring usage reads every fact of a changed agent, so background pushes do it this often.
 const USAGE_INTERVAL_MS: i64 = 60 * 60 * 1000;
-const USAGE_REFRESHED: &str = "usage_refreshed_at";
 
 /// How current the published data has to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,54 +123,32 @@ pub(super) struct Item {
 #[derive(Default)]
 pub(super) struct Published {
     pub items: Vec<Item>,
-    pub notes: BTreeMap<String, String>,
 }
 
-/// List this machine's items. `notes` and `known` come from its last push: an item kind whose
-/// source has not changed since then is listed from `known` without reading it again.
+/// List this machine's items. A kind whose source is as `memory` describes it is listed from
+/// there without reading it again.
 pub(super) fn collect(
     paths: &Paths,
     config: &UserConfig,
     freshness: Freshness,
-    notes: &BTreeMap<String, String>,
-    known: &BTreeMap<String, String>,
+    memory: &mut Memory,
 ) -> Result<Published> {
     let mut published = Published::default();
     sessions(paths, config, &mut published)?;
     edits(paths, config, &mut published)?;
-    let unchanged = |kind: &str, note: &str| notes.get(kind).is_some_and(|last| last == note);
-    let listed = |kind: &'static str| {
-        known
-            .iter()
-            .filter(move |(name, _)| kind_of(name) == kind)
-            .map(|(name, digest)| (name.clone(), digest.clone()))
-            .collect::<Vec<_>>()
-    };
 
     if config.token_usage_enabled() {
         let now = chrono::Utc::now().timestamp_millis();
-        let last = notes
-            .get(USAGE_REFRESHED)
-            .and_then(|at| at.parse::<i64>().ok());
-        let recent = last.filter(|at| (0..USAGE_INTERVAL_MS).contains(&(now - at)));
-        if freshness == Freshness::Now || recent.is_none() {
+        let recent = memory
+            .usage_refreshed_at_ms
+            .is_some_and(|at| (0..USAGE_INTERVAL_MS).contains(&(now - at)));
+        if freshness == Freshness::Now || !recent {
             crate::machine::refresh_usage(paths, config)?;
+            memory.usage_refreshed_at_ms = Some(now);
         }
-        let refreshed = match (freshness, recent) {
-            (Freshness::Background, Some(at)) => at,
-            _ => now,
-        };
-        published
-            .notes
-            .insert(USAGE_REFRESHED.into(), refreshed.to_string());
         let database = usage_path(&paths.state);
         if let Some(note) = usage_note(&database)? {
-            let weeks = if unchanged(USAGE, &note) {
-                listed(USAGE)
-            } else {
-                usage_weeks(&database)?
-            };
-            for (name, digest) in weeks {
+            for (name, digest) in listed(memory, USAGE, note, || usage_weeks(&database))? {
                 let (database, week) = (database.clone(), number_of(&name)?);
                 published.items.push(Item {
                     name,
@@ -177,19 +156,13 @@ pub(super) fn collect(
                     produce: Box::new(move || usage_week(&database, week)),
                 });
             }
-            published.notes.insert(USAGE.into(), note);
         }
     }
 
     if let Some(note) = vectors::note(&paths.vectors)? {
-        let shards = if unchanged(VECTORS, &note) {
-            listed(VECTORS)
-        } else {
-            vectors::shards(&paths.vectors)?
-        };
         // Loaded at most once, and only if there is a shard to build.
         let loaded = Rc::new(OnceCell::new());
-        for (name, digest) in shards {
+        for (name, digest) in listed(memory, VECTORS, note, || vectors::shards(&paths.vectors))? {
             let (directory, shard) = (paths.vectors.clone(), number_of(&name)?);
             let loaded = loaded.clone();
             published.items.push(Item {
@@ -204,9 +177,29 @@ pub(super) fn collect(
                 }),
             });
         }
-        published.notes.insert(VECTORS.into(), note);
     }
     Ok(published)
+}
+
+/// The names and digests of a kind's items: what `list` returned when `note` was last the same.
+fn listed(
+    memory: &mut Memory,
+    kind: &str,
+    note: String,
+    list: impl FnOnce() -> Result<Vec<(String, String)>>,
+) -> Result<BTreeMap<String, String>> {
+    if let Some(known) = memory.listed.get(kind)
+        && known.note == note
+    {
+        return Ok(known.items.clone());
+    }
+    let items: BTreeMap<_, _> = list()?.into_iter().collect();
+    let known = Listed {
+        note,
+        items: items.clone(),
+    };
+    memory.listed.insert(kind.into(), known);
+    Ok(items)
 }
 
 fn number_of(item: &str) -> Result<i64> {
@@ -300,29 +293,87 @@ fn usage_note(database: &Path) -> Result<Option<String>> {
     Ok(Some(hex(&Sha256::digest(state))[..32].to_string()))
 }
 
-/// Facts are only ever rebuilt from transcripts, so counts and sums tell two versions of a week
-/// apart without reading every row out.
+/// A digest per week of everything its published records are worked out from.
+///
+/// That is every column of the week's requests, and of the earlier ones in the same files,
+/// because cache waste compares each request with the one before. Hashing them in one pass takes
+/// far less than working out the records.
 fn usage_weeks(database: &Path) -> Result<Vec<(String, String)>> {
-    let query = "
-        select timestamp_ms / ?1 as week,
-               count(*) || ':' || sum(timestamp_ms % 1000003) || ':'
-               || sum(uncached_input + 3 * cache_read + 5 * cache_write + 7 * output) || ':'
-               || sum(reasoning + 3 * cache_write_1h + 5 * sidechain + 7 * permission_review
-                      + 11 * cache_chain_excluded + 13 * conservative_undercount) || ':'
-               || sum(length(path) + 3 * length(coalesce(session_id, ''))
-                      + 5 * length(coalesce(project, '')) + 7 * length(coalesce(model, ''))) || ':'
-               || total(source_cost_usd) || ':' || total(credits)
-        from usage_facts group by week";
     let connection = open(database)?;
-    let mut statement = connection.prepare(query)?;
-    let weeks = statement.query_map([WEEK_MS], |row| {
-        let (week, facts): (i64, String) = (row.get(0)?, row.get(1)?);
-        Ok((
-            format!("{USAGE}/{week}"),
-            format!("{HOURLY_METHOD}:{facts}"),
-        ))
-    })?;
-    Ok(weeks.collect::<rusqlite::Result<_>>()?)
+    let mut statement = connection.prepare("select * from usage_facts")?;
+    let columns = statement.column_count();
+    let [source, path, session, time] =
+        ["source", "path", "session_id", "timestamp_ms"].map(|name| statement.column_index(name));
+    let (source, path, session, time) = (source?, path?, session?, time?);
+    // Requests follow each other in a file, or in OpenCode's case in a session.
+    let mut threads: HashMap<(String, String), BTreeMap<i64, SetDigest>> = HashMap::new();
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let text = |column| -> Result<Option<&str>> { Ok(row.get_ref(column)?.as_str_or_null()?) };
+        let source = text(source)?.unwrap_or_default();
+        let thread = match text(session)? {
+            Some(session) if source == "opencode" => session,
+            _ => text(path)?.unwrap_or_default(),
+        };
+        let mut digest = Sha256::new();
+        for column in 0..columns {
+            let (kind, number, bytes): (u8, [u8; 8], &[u8]) = match row.get_ref(column)? {
+                ValueRef::Null => (0, [0; 8], &[]),
+                ValueRef::Integer(value) => (1, value.to_le_bytes(), &[]),
+                ValueRef::Real(value) => (2, value.to_le_bytes(), &[]),
+                ValueRef::Text(value) => (3, value.len().to_le_bytes(), value),
+                ValueRef::Blob(value) => (4, value.len().to_le_bytes(), value),
+            };
+            digest.update([kind]);
+            digest.update(number);
+            digest.update(bytes);
+        }
+        let week = row.get::<_, i64>(time)? / WEEK_MS;
+        threads
+            .entry((source.to_string(), thread.to_string()))
+            .or_default()
+            .entry(week)
+            .or_default()
+            .add(digest);
+    }
+    let mut weeks: BTreeMap<i64, SetDigest> = BTreeMap::new();
+    for ((source, thread), by_week) in threads {
+        let mut so_far = SetDigest::default();
+        for (week, requests) in by_week {
+            so_far.merge(requests);
+            let mut digest = Sha256::new();
+            digest.update(format!("{source}\0{thread}\0{so_far:?}"));
+            weeks.entry(week).or_default().add(digest);
+        }
+    }
+    Ok(weeks
+        .into_iter()
+        .map(|(week, digest)| {
+            let digest = Sha256::digest(format!("{HOURLY_METHOD}\n{digest:?}"));
+            (format!("{USAGE}/{week}"), hex(&digest)[..32].to_string())
+        })
+        .collect())
+}
+
+/// A digest of a set, whatever the order its members are added in: the sum of theirs.
+#[derive(Debug, Default)]
+struct SetDigest([u128; 2]);
+
+impl SetDigest {
+    fn add(&mut self, member: Sha256) {
+        let bytes = member.finalize();
+        let half = |at: usize| {
+            let bytes = bytes[at..at + 16].try_into();
+            u128::from_le_bytes(bytes.expect("half of a SHA-256 digest is 16 bytes"))
+        };
+        self.merge(Self([half(0), half(16)]));
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (sum, more) in self.0.iter_mut().zip(other.0) {
+            *sum = sum.wrapping_add(more);
+        }
+    }
 }
 
 fn usage_week(database: &Path, week: i64) -> Result<Vec<u8>> {
