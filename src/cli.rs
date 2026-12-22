@@ -3291,6 +3291,7 @@ fn run_index_compact(root: Option<PathBuf>, recompress: bool) -> Result<()> {
         return Ok(());
     };
     if recompress {
+        ensure_daemon_reads_zstd(&paths)?;
         return recompress_index(&paths);
     }
     compact_once(
@@ -3370,6 +3371,21 @@ fn stage_compaction(paths: &Paths) -> Result<(SearchIndex, SearchIndex)> {
     let _lease = IngestLease::acquire(paths, "compaction", INGEST_LEASE_TIMEOUT)?;
     let base = SearchIndex::open_existing(&paths.index)?;
     Ok((SearchIndex::open_or_create_for_ingest(&paths.index)?, base))
+}
+
+/// A daemon without zstd support would lose the index as soon as the first segment is published.
+/// Other processes and machines that share the index cannot be checked.
+fn ensure_daemon_reads_zstd(paths: &Paths) -> Result<()> {
+    if let Some(daemon) = crate::daemon_runtime::read(paths)? {
+        anyhow::ensure!(
+            daemon.reads_zstd,
+            "the running daemon (memex {}, {}) cannot open a recompressed index; \
+             restart it with this build first",
+            daemon.version,
+            daemon.executable.display()
+        );
+    }
+    Ok(())
 }
 
 /// Publish each segment on its own: an interrupted run keeps what it finished, and the index
@@ -9862,6 +9878,42 @@ mod tests {
         let mut later = ReclaimBackoff::default();
         later.start(ids[1], 10_000_000);
         assert!(later.rule(100).waiting.is_empty());
+    }
+
+    #[test]
+    fn recompression_refuses_while_the_daemon_cannot_read_zstd() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(Some(temp.path().to_path_buf())).unwrap();
+        SearchIndex::open_or_create_for_ingest(&paths.index)
+            .unwrap()
+            .publish_generation()
+            .unwrap();
+        let recompress = || run_index_compact(Some(paths.root.clone()), true);
+        recompress().unwrap();
+
+        let daemon = crate::daemon_runtime::DaemonRuntime::start(&paths).unwrap();
+        let state = paths.state.join("daemon-runtime.json");
+        let info: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        let recompress_with = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut info = info.clone();
+            change(&mut info);
+            std::fs::write(&state, info.to_string()).unwrap();
+            recompress()
+        };
+        recompress_with(&|_| {}).unwrap();
+        // Support decides, not the version: an older release may have it.
+        recompress_with(&|info| info["version"] = "0.0.1".into()).unwrap();
+        // A build of this very version from before the change does not mention it.
+        let error = recompress_with(&|info| {
+            info.as_object_mut().unwrap().remove("reads_zstd").unwrap();
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cannot open"), "{error}");
+
+        drop(daemon);
+        recompress().unwrap();
     }
 
     #[test]

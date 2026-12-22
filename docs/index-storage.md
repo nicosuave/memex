@@ -46,11 +46,21 @@ memex index compact --recompress
 
 This rewrites every LZ4 segment, smallest first, and publishes each one separately. It copies stored documents and does not read transcripts, so records whose transcripts are gone are kept. It also drops deleted documents. It needs free space for the largest segment, and indexing can continue meanwhile. An interrupted run resumes with the remaining segments. If a deletion changes a segment during its rewrite, the command says so and can be run again.
 
-Memex 0.41 and older refuse to open the index as soon as the first segment is published. Upgrade every process that uses it first, including the daemon and the desktop app. There is no way back except restoring a copy or rebuilding from transcripts.
+`memex index stats` says how many segments still use LZ4.
 
-Trigram indexes belong to a segment, so run `memex index trigrams` again afterwards if you use them. A remote copy of the segment files must be uploaded again in full.
+Memex 0.41 and older refuse to open the index as soon as the first segment is published. Upgrade every process that uses it first, including the daemon and the desktop app. The command refuses to start while a daemon that does not report zstd support is running, but it cannot check other processes. There is no way back except restoring a copy or rebuilding from transcripts.
+
+Trigram indexes belong to a segment, so run `memex index trigrams` again afterwards if you use them.
 
 See [document store measurements](../benches/reports/docstore-compression.md).
+
+### Reading from object storage
+
+Segment files can be read with range requests, for example from S3 or R2. The end of each store file holds its codec and an index of its blocks. Once a reader has those, fetching a record takes one range: the compressed block that holds it. This is the same for LZ4, zstd and mixed indexes.
+
+- The reader must support zstd. A service that only stores objects and serves ranges does not need to.
+- Segment files never change, but compaction replaces them with new ones. Upload the new files, then the metadata that names them, and keep the old files until no reader uses the previous metadata.
+- `--recompress` replaces every LZ4 segment, so run it before the first upload. Afterwards it means uploading the index again.
 
 ## Publication
 
