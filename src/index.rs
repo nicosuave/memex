@@ -1045,11 +1045,17 @@ impl SearchIndex {
         // CURRENT already names the new generation, so publication has succeeded. Reporting a
         // cleanup failure as an error would make callers redo the ingest, leaving another
         // unreclaimable generation behind on every retry.
-        let cleanup = prune_superseded_generations(&pending.index_root, &pending.generation_name)
-            .and_then(|()| prune_legacy_index_files(&pending.index_root))
-            .and_then(|()| storage::collect_unreachable(&pending.index_root, false).map(drop));
-        if let Err(error) = cleanup {
-            eprintln!("warning: index cleanup failed; run `memex index gc`: {error:#}");
+        clean_up_after_publication(&pending.index_root, &pending.generation_name);
+        Ok(())
+    }
+
+    /// Delete generations that nothing holds a lease on any more. Publication does this too, but
+    /// it cannot delete a generation that the publishing process itself still has open.
+    pub(crate) fn remove_superseded_generations(dir: &Path) -> Result<()> {
+        let _store_guard = storage::lock_store(dir)?;
+        let current = resolve_current_generation(dir);
+        if let Some(name) = current.as_deref().and_then(Path::file_name) {
+            clean_up_after_publication(dir, &name.to_string_lossy());
         }
         Ok(())
     }
@@ -2715,6 +2721,16 @@ fn lock_generation_file(path: &Path, file: File) -> Result<GenerationLease> {
         path.display()
     );
     Ok(GenerationLease { file: Some(file) })
+}
+
+/// Call with the store locked.
+fn clean_up_after_publication(index_root: &Path, current: &str) {
+    let cleanup = prune_superseded_generations(index_root, current)
+        .and_then(|()| prune_legacy_index_files(index_root))
+        .and_then(|()| storage::collect_unreachable(index_root, false).map(drop));
+    if let Err(error) = cleanup {
+        eprintln!("warning: index cleanup failed; run `memex index gc`: {error:#}");
+    }
 }
 
 fn prune_superseded_generations(index_root: &Path, current: &str) -> Result<()> {
