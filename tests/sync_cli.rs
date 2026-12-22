@@ -2358,10 +2358,11 @@ fn everything_in_newest(data: &Path, author: &Machine) -> Vec<u8> {
 
 #[test]
 fn a_copy_is_written_again_for_another_depot() {
-    let depots = [Depot::start(), Depot::start()];
-    if depots[0].server.is_none() {
-        return; // There is only one external depot.
+    let first = Depot::start();
+    if first.server.is_none() {
+        return; // There is only one external depot, and starting it again would wait forever.
     }
+    let depots = [first, Depot::start()];
     let author = Machine::new(&depots[0], "author", "push", REDACTED);
     author.exclude(EXCLUDE);
     mixed_history(&author);
