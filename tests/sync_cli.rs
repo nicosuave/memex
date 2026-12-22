@@ -144,8 +144,8 @@ impl Proxy {
 
 struct Machine {
     name: String,
-    /// Its depot's address and whether its token may publish, for removing it at the end.
-    depot: String,
+    /// Its first settings and whether its token may publish, for removing it at the end.
+    settings: String,
     publishes: bool,
     home: Arc<TempDir>,
     root: PathBuf,
@@ -176,17 +176,14 @@ impl Machine {
         } else {
             "embeddings = false\n"
         };
-        fs::write(
-            root.join("config.toml"),
-            format!(
-                "{embeddings}{config}\n[sync]\nurl = {:?}\ntoken = {token:?}\nmachine = {name:?}\n",
-                depot.url
-            ),
-        )
-        .unwrap();
+        let settings = format!(
+            "{embeddings}{config}\n[sync]\nurl = {:?}\ntoken = {token:?}\nmachine = {name:?}\n",
+            depot.url
+        );
+        fs::write(root.join("config.toml"), &settings).unwrap();
         Self {
             name,
-            depot: depot.url.clone(),
+            settings,
             publishes: scope != "read",
             home,
             root,
@@ -407,14 +404,8 @@ impl Drop for Machine {
         if std::env::var_os("MEMEX_TEST_DEPOT_URL").is_none() || !self.publishes {
             return;
         }
-        // A test may have put a proxy in between, which is gone by now.
-        self.configure(|config| {
-            let lines = config.lines().map(|line| match line.starts_with("url = ") {
-                true => format!("url = {:?}\n", self.depot),
-                false => format!("{line}\n"),
-            });
-            lines.collect()
-        });
+        // A test may have put a proxy in between, which is gone by now, or broken the settings.
+        self.configure(|_| self.settings.clone());
         let removed = self.try_output(&["sync", "remove", &self.name]);
         if !std::thread::panicking() {
             removed.expect("remove the machine from the shared depot");
