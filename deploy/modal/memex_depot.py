@@ -7,7 +7,10 @@
 import os
 import subprocess
 
-import modal
+# Workspaces that default to an older image builder are refused by current clients.
+os.environ.setdefault("MODAL_IMAGE_BUILDER_VERSION", "2025.06")
+
+import modal  # noqa: E402
 
 MEMEX_VERSION = os.environ.get("MEMEX_VERSION", "0.42.0")
 DATA = "/data"
@@ -20,10 +23,11 @@ release = (
     "https://github.com/nicosuave/memex/releases/download/"
     f"v{MEMEX_VERSION}/memex-{MEMEX_VERSION}-linux-x86_64.tar.gz"
 )
+# The release is built on Ubuntu 24.04, and Modal's own Debian image has an older glibc.
 image = (
-    modal.Image.debian_slim()
-    .apt_install("curl", "ca-certificates", "libssl3")
-    .run_commands(f"curl -fsSL {release} | tar -xz -C /usr/local/bin memex")
+    modal.Image.from_registry("python:3.12-slim-trixie")
+    .apt_install("curl", "ca-certificates", "libssl3t64", "libstdc++6")
+    .run_commands(f"curl -fsSL {release} | tar -xz -C /usr/local/bin memex", "memex --version")
 )
 
 
@@ -37,7 +41,7 @@ image = (
     timeout=3600,
 )
 @modal.concurrent(max_inputs=100)
-@modal.web_server(PORT)
+@modal.web_server(PORT, startup_timeout=60)
 def depot():
     subprocess.Popen(
         ["memex", "sync", "serve", "--data", DATA, "--listen", f"0.0.0.0:{PORT}"]
