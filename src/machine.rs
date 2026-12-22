@@ -1,3 +1,6 @@
+mod depot;
+pub use depot::transfer_synced;
+
 use crate::analytics::{
     AnalyticsStore, ProjectGrouping, SessionDetailRow, SessionKindFilter, analytics_path,
 };
@@ -670,11 +673,9 @@ pub fn selected_machine_ids(config: &UserConfig, requested: &[String]) -> Result
             continue;
         }
         let machine = config
-            .machines
-            .iter()
-            .find(|machine| machine.id == *id)
+            .machine(id)
             .ok_or_else(|| anyhow!("unknown machine '{id}'"))?;
-        validate_machine(machine)?;
+        validate_machine(&machine)?;
     }
     Ok(ids)
 }
@@ -693,6 +694,7 @@ pub fn federated_search(
     let ids = selected_machine_ids(config, requested)?;
     let timeout = Duration::from_secs(config.multi_machine.timeout_seconds());
     let (tx, rx) = std::sync::mpsc::channel();
+    let synced: std::sync::Mutex<depot::Labels> = std::sync::Mutex::default();
 
     std::thread::scope(|scope| {
         for id in &ids {
@@ -721,11 +723,24 @@ pub fn federated_search(
                 });
             } else {
                 let machine = config
-                    .machines
-                    .iter()
-                    .find(|machine| machine.id == *id)
-                    .expect("selected machines were validated")
-                    .clone();
+                    .machine(id)
+                    .expect("selected machines were validated");
+                if machine.is_depot() {
+                    let synced = &synced;
+                    scope.spawn(move || {
+                        let result = depot::search(paths, config, &machine, &spec).map(
+                            |(records, labels)| {
+                                synced
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .extend(labels);
+                                records
+                            },
+                        );
+                        let _ = tx.send((machine.id.clone(), result));
+                    });
+                    continue;
+                }
                 let spec = spec.for_peer();
                 scope.spawn(move || {
                     let result = rpc_records(
@@ -765,8 +780,20 @@ pub fn federated_search(
     let capped = successes
         .iter()
         .any(|(_, records)| records.len() >= spec.limit);
+    let mut items = merge_machine_results(successes, spec);
+    // Results from the depot name the machine that published them.
+    let mut synced = synced
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner());
+    for item in &mut items {
+        if crate::sync::is_depot_id(&item.machine)
+            && let Some(machine) = depot::take_label(&mut synced, &item.record)
+        {
+            item.machine = crate::sync::machine_id(&machine);
+        }
+    }
     Ok(Federated {
-        items: merge_machine_results(successes, spec),
+        items,
         failures,
         candidate_count,
         capped,
@@ -865,7 +892,7 @@ pub fn federated_memory_search(
                 scope.spawn(move || {
                     let result = (|| match rpc(
                         paths,
-                        machine,
+                        &machine,
                         RpcOperation::MemorySearch { options },
                         timeout,
                     )? {
@@ -948,7 +975,7 @@ pub fn read_memory(
             .ok_or_else(|| anyhow!("unknown machine '{machine_id}'"))?;
         match rpc(
             paths,
-            machine,
+            &machine,
             RpcOperation::MemoryRead {
                 request: request.clone(),
             },
@@ -995,11 +1022,8 @@ pub fn federated_sessions(
                 });
             } else {
                 let machine = config
-                    .machines
-                    .iter()
-                    .find(|machine| machine.id == *id)
-                    .expect("selected machines were validated")
-                    .clone();
+                    .machine(id)
+                    .expect("selected machines were validated");
                 scope.spawn(move || {
                     let result = rpc_sessions(paths, config, &machine, spec);
                     let _ = tx.send((machine.id.clone(), result));
@@ -1088,11 +1112,8 @@ pub fn federated_sessions_or_recent(
                 });
             } else {
                 let machine = config
-                    .machines
-                    .iter()
-                    .find(|machine| machine.id == *id)
-                    .expect("selected machines were validated")
-                    .clone();
+                    .machine(id)
+                    .expect("selected machines were validated");
                 scope.spawn(move || {
                     let project_grouping = spec.project_grouping;
                     let result = match rpc_sessions(paths, config, &machine, spec) {
@@ -1183,7 +1204,8 @@ fn merge_sessions(
                     crate::analytics::session_profile(session.source, &session.source_path)
                 });
                 LocatedSession {
-                    machine: machine.clone(),
+                    // The depot answers for several machines at once, and names each one.
+                    machine: session.machine.take().unwrap_or_else(|| machine.clone()),
                     session: listing.session,
                     resume_cmd: listing.resume_cmd,
                     resume_cwd: listing.resume_cwd,
@@ -1247,13 +1269,11 @@ pub fn session_context(
         ));
     }
     let machine = config
-        .machines
-        .iter()
-        .find(|machine| machine.id == machine_id)
+        .machine(machine_id)
         .ok_or_else(|| anyhow!("unknown machine '{machine_id}'"))?;
     match rpc(
         paths,
-        machine,
+        &machine,
         RpcOperation::Session {
             session_id: session_id.to_string(),
             source_path: source_path.to_string(),
@@ -1279,13 +1299,11 @@ pub fn record_by_doc_id(
             .ok_or_else(|| anyhow!("doc_id not found"));
     }
     let machine = config
-        .machines
-        .iter()
-        .find(|machine| machine.id == machine_id)
+        .machine(machine_id)
         .ok_or_else(|| anyhow!("unknown machine '{machine_id}'"))?;
     match rpc(
         paths,
-        machine,
+        &machine,
         RpcOperation::Show { doc_id },
         Duration::from_secs(config.multi_machine.timeout_seconds()),
     )? {
@@ -1318,7 +1336,7 @@ pub fn record_by_selector(
         .ok_or_else(|| anyhow!("unknown machine '{machine_id}'"))?;
     match rpc(
         paths,
-        machine,
+        &machine,
         RpcOperation::ResolveRecord {
             selector: selector.clone(),
         },
@@ -1351,7 +1369,7 @@ pub fn context_on_machine(
         .ok_or_else(|| anyhow!("unknown machine '{machine_id}'"))?;
     match rpc(
         paths,
-        machine,
+        &machine,
         RpcOperation::Context {
             selector: selector.clone(),
             options,
@@ -1393,7 +1411,7 @@ pub fn read_record(
         .ok_or_else(|| anyhow!("unknown machine '{machine_id}'"))?;
     let response = rpc(
         paths,
-        machine,
+        &machine,
         RpcOperation::ReadRecord {
             selector: selector.clone(),
             field,
@@ -1444,7 +1462,7 @@ pub fn read_context(
         .ok_or_else(|| anyhow!("unknown machine '{machine_id}'"))?;
     let response = rpc(
         paths,
-        machine,
+        &machine,
         RpcOperation::ReadContext {
             selector: selector.clone(),
             options,
@@ -1488,7 +1506,7 @@ pub fn read_session_pages(
         .ok_or_else(|| anyhow!("unknown machine '{machine_id}'"))?;
     let response = rpc(
         paths,
-        machine,
+        &machine,
         RpcOperation::ReadSessionPages {
             requests: requests.to_vec(),
             max_chars: max_chars.expect("bounded branch"),
@@ -1520,13 +1538,11 @@ pub fn session_page_context(
             .map(|mut contexts| contexts.remove(0));
     }
     let machine = config
-        .machines
-        .iter()
-        .find(|machine| machine.id == machine_id)
+        .machine(machine_id)
         .ok_or_else(|| anyhow!("unknown machine '{machine_id}'"))?;
     match rpc(
         paths,
-        machine,
+        &machine,
         RpcOperation::SessionPage {
             request: request.clone(),
         },
@@ -1554,13 +1570,11 @@ pub fn batch_session_contexts(
         return session_pages_local(paths, requests);
     }
     let machine = config
-        .machines
-        .iter()
-        .find(|machine| machine.id == machine_id)
+        .machine(machine_id)
         .ok_or_else(|| anyhow!("unknown machine '{machine_id}'"))?;
     match rpc(
         paths,
-        machine,
+        &machine,
         RpcOperation::SessionBatch {
             requests: requests.to_vec(),
         },
@@ -1602,8 +1616,14 @@ fn session_page_context_local(
     paths: &Paths,
     request: &SessionPageRequest,
 ) -> Result<SessionPageContext> {
-    let index = SearchIndex::open_or_create(&paths.index)?;
-    let (records, total) = records_for_session_page(&index, request)?;
+    session_page_from(&SearchIndex::open_or_create(&paths.index)?, request)
+}
+
+fn session_page_from(
+    index: &SearchIndex,
+    request: &SessionPageRequest,
+) -> Result<SessionPageContext> {
+    let (records, total) = records_for_session_page(index, request)?;
     let source = records
         .first()
         .map(|r| r.source)
@@ -2016,13 +2036,16 @@ fn validate_bounded_pagination(
 }
 
 fn bounded_rpc_help(machine_id: &str, operation: &str) -> String {
+    if crate::sync::is_depot_id(machine_id) {
+        return format!("{operation} on '{machine_id}'");
+    }
     format!(
         "{operation} requires bounded-read RPC support on machine '{machine_id}'; upgrade peer for bounded reads"
     )
 }
 
-pub fn machine_by_id<'a>(config: &'a UserConfig, id: &str) -> Option<&'a MachineConfig> {
-    config.machines.iter().find(|machine| machine.id == id)
+pub fn machine_by_id(config: &UserConfig, id: &str) -> Option<MachineConfig> {
+    config.machine(id)
 }
 
 fn usage_spec_for_machine(spec: &UsageSpec, machine: &str) -> UsageSpec {
@@ -2061,11 +2084,8 @@ pub fn federated_usage(
                 });
             } else {
                 let machine = config
-                    .machines
-                    .iter()
-                    .find(|machine| machine.id == *id)
-                    .expect("selected machines were validated")
-                    .clone();
+                    .machine(id)
+                    .expect("selected machines were validated");
                 scope.spawn(move || {
                     let result = match rpc(paths, &machine, RpcOperation::Usage { spec }, timeout) {
                         Ok(RpcPayload::Usage { report }) => Ok(*report),
@@ -2123,11 +2143,8 @@ pub fn federated_usage_activity(
                 });
             } else {
                 let machine = config
-                    .machines
-                    .iter()
-                    .find(|machine| machine.id == *id)
-                    .expect("selected machines were validated")
-                    .clone();
+                    .machine(id)
+                    .expect("selected machines were validated");
                 scope.spawn(move || {
                     let result = match rpc(
                         paths,
@@ -2197,11 +2214,8 @@ pub fn federated_session_activity(
                 });
             } else {
                 let machine = config
-                    .machines
-                    .iter()
-                    .find(|machine| machine.id == *id)
-                    .expect("selected machines were validated")
-                    .clone();
+                    .machine(id)
+                    .expect("selected machines were validated");
                 scope.spawn(move || {
                     let result = match rpc(
                         paths,
@@ -2451,13 +2465,11 @@ fn metadata_rpc(
     name: &str,
 ) -> Result<RpcPayload> {
     let machine = config
-        .machines
-        .iter()
-        .find(|machine| machine.id == id)
+        .machine(id)
         .ok_or_else(|| anyhow!("unknown machine '{id}'"))?;
     let response = rpc(
         paths,
-        machine,
+        &machine,
         operation,
         Duration::from_secs(config.multi_machine.timeout_seconds()),
     );
@@ -2757,7 +2769,11 @@ fn usage_local(paths: &Paths, config: &UserConfig, spec: &UsageSpec) -> Result<U
     if !config.token_usage_enabled() {
         bail!("token usage tracking is disabled on this machine");
     }
-    let report = scan_usage(&usage_query(paths, spec)?)?;
+    usage_report(&usage_query(paths, spec)?)
+}
+
+fn usage_report(query: &UsageQuery) -> Result<UsageReportWire> {
+    let report = scan_usage(query)?;
     let details = report
         .details
         .iter()
@@ -2792,7 +2808,11 @@ fn usage_activity_local(
     if !config.token_usage_enabled() {
         bail!("token usage tracking is disabled on this machine");
     }
-    let (points, partial) = scan_usage_activity(&usage_query(paths, spec)?)?;
+    usage_activity(&usage_query(paths, spec)?)
+}
+
+fn usage_activity(query: &UsageQuery) -> Result<(Vec<UsageActivityPointWire>, bool)> {
+    let (points, partial) = scan_usage_activity(query)?;
     Ok((
         points
             .into_iter()
@@ -2893,6 +2913,7 @@ fn usage_query(paths: &Paths, spec: &UsageSpec) -> Result<UsageQuery> {
         memo_ttl_ms: spec.memo_ttl_ms,
         claude_sources: Some(config.claude_sources()),
         extra_paths: config.extra_paths,
+        hourly: None,
     })
 }
 
@@ -3014,30 +3035,7 @@ fn search_local(
     } else {
         None
     };
-    let grouping = spec.project_grouping.unwrap_or(ProjectGrouping::Flat);
-    // Project filters resolve through the analytics catalog whenever user assignments
-    // can move a session between projects; otherwise flat names filter the index.
-    let catalog_project = spec.project.as_deref().filter(|_| {
-        grouping == ProjectGrouping::Repository
-            || store
-                .as_ref()
-                .is_some_and(|store| store.has_project_assignments().unwrap_or(false))
-    });
-    if catalog_project.is_some() || spec.cwd.is_some() || !spec.tags.is_empty() {
-        if let Some(store) = &store {
-            let mut scope =
-                store.query_search_scopes(catalog_project, grouping, spec.cwd.as_deref())?;
-            if let Some(existing) = &options.session_scope {
-                scope.retain(|key| existing.contains(key));
-            }
-            options.session_scope = Some(scope);
-            if catalog_project.is_some() {
-                options.project = None;
-            }
-        } else if spec.cwd.is_some() || !spec.tags.is_empty() {
-            options.session_scope = Some(Vec::new());
-        }
-    }
+    resolve_scope(store.as_ref(), spec, &mut options)?;
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
     let mut results = match spec.mode {
         SearchMode::Lexical => index.search_ranked(&options, spec.multi_query_origin)?,
@@ -3116,7 +3114,48 @@ fn search_local(
                 .collect()
         }
     };
-    for (score, record) in &mut results {
+    finish_ranking(&mut results, spec, &options);
+    apply_project_grouping(paths, &mut results, spec.project_grouping);
+    Ok(results)
+}
+
+/// Apply filters that only the session catalog can answer: directories, tags and projects.
+fn resolve_scope(
+    store: Option<&AnalyticsStore>,
+    spec: &SearchSpec,
+    options: &mut QueryOptions,
+) -> Result<()> {
+    let grouping = spec.project_grouping.unwrap_or(ProjectGrouping::Flat);
+    // Project filters resolve through the analytics catalog whenever user assignments
+    // can move a session between projects; otherwise flat names filter the index.
+    let catalog_project = spec.project.as_deref().filter(|_| {
+        grouping == ProjectGrouping::Repository
+            || store
+                .as_ref()
+                .is_some_and(|store| store.has_project_assignments().unwrap_or(false))
+    });
+    if catalog_project.is_some() || spec.cwd.is_some() || !spec.tags.is_empty() {
+        if let Some(store) = store {
+            let mut scope =
+                store.query_search_scopes(catalog_project, grouping, spec.cwd.as_deref())?;
+            if let Some(existing) = &options.session_scope {
+                scope.retain(|key| existing.contains(key));
+            }
+            options.session_scope = Some(scope);
+            if catalog_project.is_some() {
+                options.project = None;
+            }
+        } else if spec.cwd.is_some() || !spec.tags.is_empty() {
+            options.session_scope = Some(Vec::new());
+        }
+    }
+    Ok(())
+}
+
+/// Turn relevance scores into the final order: recency, filters, threshold, limit.
+fn finish_ranking(results: &mut Vec<(f32, Record)>, spec: &SearchSpec, options: &QueryOptions) {
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    for (score, record) in results.iter_mut() {
         *score = apply_recency(
             *score,
             record.ts,
@@ -3125,7 +3164,7 @@ fn search_local(
             spec.recency_half_life_days,
         );
     }
-    results.retain(|(_, record)| matches_filters(record, &options));
+    results.retain(|(_, record)| matches_filters(record, options));
     if let Some(min_score) = spec.min_score {
         results.retain(|(score, _)| *score >= min_score);
     }
@@ -3137,8 +3176,6 @@ fn search_local(
             .then_with(|| right.1.ts.cmp(&left.1.ts))
     });
     results.truncate(spec.limit);
-    apply_project_grouping(paths, &mut results, spec.project_grouping);
-    Ok(results)
 }
 
 fn lexical_results(
@@ -3512,6 +3549,21 @@ fn index_local(
     result
 }
 
+/// Bring recorded usage up to date with the transcripts on this machine.
+pub(crate) fn refresh_usage(paths: &Paths, config: &UserConfig) -> Result<()> {
+    crate::usage::refresh_facts(&UsageQuery {
+        cache_path: Some(paths.state.join("usage-cache.sqlite3")),
+        claude_sources: Some(config.claude_sources()),
+        extra_paths: config.extra_paths.clone(),
+        ..UsageQuery::default()
+    })
+}
+
+/// Index new sessions so that a push publishes them.
+pub(crate) fn index_for_push(paths: &Paths, config: &UserConfig) -> Result<()> {
+    index_local(paths, config, false, INGEST_LEASE_TIMEOUT).map(drop)
+}
+
 fn local_ingest_options(config: &UserConfig) -> Result<IngestOptions> {
     Ok(IngestOptions {
         claude_sources: config.claude_sources(),
@@ -3798,6 +3850,9 @@ fn rpc(
     operation: RpcOperation,
     timeout: Duration,
 ) -> Result<RpcPayload> {
+    if machine.is_depot() {
+        return depot::answer(paths, machine, operation);
+    }
     let mut child = spawn_rpc(paths, machine, timeout, false)?;
     let usage_progress = matches!(&operation,
         RpcOperation::HomeActivity { request, .. } if request.metric == crate::web::ActivityMetric::Tokens);
@@ -3956,6 +4011,10 @@ fn wait_rpc_child(
 }
 
 fn validate_machine(machine: &MachineConfig) -> Result<()> {
+    if machine.is_depot() {
+        // Either every synced machine, or `sync/<name>` for one of them.
+        return Ok(());
+    }
     if machine.id.is_empty()
         || machine.id == LOCAL_MACHINE_ID
         || !machine
@@ -5823,6 +5882,7 @@ mod tests {
             resume_cmd: None,
             resume_cwd: None,
             session: SessionDetailRow {
+                machine: None,
                 label: None,
                 conversation_kind: None,
                 source: SourceKind::Codex,
@@ -5864,6 +5924,7 @@ mod tests {
             resume_cmd: None,
             resume_cwd: None,
             session: SessionDetailRow {
+                machine: None,
                 label: None,
                 conversation_kind: None,
                 source: SourceKind::Claude,

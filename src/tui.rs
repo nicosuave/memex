@@ -2660,6 +2660,14 @@ impl App {
             return Ok(());
         };
         let remote = session.machine != LOCAL_MACHINE_ID;
+        if crate::sync::is_depot_id(&session.machine) {
+            // Its harness and files are on the other machine, which may be gone.
+            self.set_status(format!(
+                "to continue it here: memex transfer {} --machine {}",
+                session.session_id, session.machine
+            ));
+            return Ok(());
+        }
         if !remote
             && !crate::resume::resume_enabled(&self.config, session.source, &session.source_path)
         {
@@ -2726,7 +2734,7 @@ impl App {
         let command = if remote {
             let machine = machine_by_id(&self.config, &session.machine)
                 .ok_or_else(|| anyhow::anyhow!("unknown machine '{}'", session.machine))?;
-            remote_shell_command(machine, &local_command)?
+            remote_shell_command(&machine, &local_command)?
         } else {
             local_command
         };
@@ -4007,6 +4015,7 @@ fn home_token_usage_query(
         cache_path: Some(cache_path),
         claude_sources: None,
         extra_paths: Default::default(),
+        hourly: None,
         // Keystrokes and result updates re-run this query with different post-assembly
         // filters; reuse the assembled scan between them instead of re-reading logs. On a
         // large corpus assembly takes seconds even warm, so favor staleness (the chart lags

@@ -208,7 +208,7 @@ pub(super) fn connect(
         } else {
             let machine = machine::machine_by_id(&config, &id).context("missing SQL machine")?;
             let timeout = Duration::from_secs(config.multi_machine.timeout_seconds());
-            let channel = Arc::new(Channel::new(paths, machine, timeout)?);
+            let channel = Arc::new(Channel::new(paths, &machine, timeout)?);
             let response = channel
                 .request(Request::Pin { version: PROTOCOL, pushdown })
                 .with_context(|| format!(

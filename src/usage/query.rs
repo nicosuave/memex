@@ -15,8 +15,8 @@ use super::snapshot::{
     evict_oldest, lock_merged, lock_partitions, populate_after_failed_validation, refresh_merged,
     validate_partition,
 };
-use super::usage_timing;
 use super::{UsageActivityPoint, UsageEvent, UsageQuery, UsageReport, UsageRoots, UsageSummary};
+use super::{hourly, usage_timing};
 use crate::types::SourceFilter;
 use anyhow::Result;
 use once_cell::sync::Lazy;
@@ -49,6 +49,10 @@ pub fn visit_usage_activity(
     query: &UsageQuery,
     mut visit: impl FnMut(UsageActivityPoint),
 ) -> Result<Vec<String>> {
+    if let Some(totals) = &query.hourly {
+        hourly::points(query, totals).for_each(visit);
+        return Ok(Vec::new());
+    }
     let roots = query.roots();
     // Cold-start fast path before touching snapshots (verification mode below
     // always computes both paths instead).
@@ -280,7 +284,27 @@ fn populate_snapshots_from_facts(
     }
 }
 
+/// Bring the stored facts up to date without keeping a report in memory. Each source is checked
+/// first, and one whose transcripts have not changed is left alone.
+pub(crate) fn refresh_facts(query: &UsageQuery) -> Result<()> {
+    let roots = query.roots();
+    for (filter, _) in SCANNERS {
+        let query = UsageQuery {
+            source: Some(filter),
+            memo_ttl_ms: 0,
+            ..query.clone()
+        };
+        if cold_facts_ready(&query, &roots).is_none() {
+            drop(ensure_snapshot(&query, &roots)?);
+        }
+    }
+    Ok(())
+}
+
 pub fn scan_usage(query: &UsageQuery) -> Result<UsageReport> {
+    if let Some(totals) = &query.hourly {
+        return Ok(hourly::report(query, totals));
+    }
     let roots = query.roots();
     // Cold-start fast path: valid facts on disk but nothing usable in memory —
     // answer without decoding, sorting, or compacting anything. Verification

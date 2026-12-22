@@ -29,11 +29,15 @@ struct VectorMetadata {
     ids_file: String,
     #[serde(default)]
     vector_count: Option<usize>,
+    /// See [`VectorIndex::lineage`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lineage: Option<String>,
 }
 
 pub struct VectorIndex {
     dims: usize,
     model: Option<String>,
+    lineage: Option<String>,
     root: PathBuf,
     active_path: Option<PathBuf>,
     index: Index,
@@ -168,11 +172,12 @@ impl VectorIndex {
         let doc_id_set = decode_doc_ids(&ids_bytes, &ids_path)?;
         let metadata = load_storage_metadata(storage)?;
         validate_snapshot(&index, &doc_id_set, metadata.as_ref(), &storage.path)?;
-        let model = metadata.and_then(|meta| meta.model);
+        let (model, lineage) = metadata.map_or((None, None), |meta| (meta.model, meta.lineage));
 
         Ok(Self {
             dims: index.dimensions(),
             model,
+            lineage,
             root: root.to_path_buf(),
             active_path: Some(storage.path.clone()),
             index,
@@ -197,6 +202,7 @@ impl VectorIndex {
         Ok(Self {
             dims: dimensions,
             model,
+            lineage: Some(unique_generation_name()),
             root: root.to_path_buf(),
             active_path: None,
             index,
@@ -313,6 +319,7 @@ impl VectorIndex {
                     index_file: "usearch.index".to_string(),
                     ids_file: "doc_ids.bin".to_string(),
                     vector_count: Some(self.index.size()),
+                    lineage: self.lineage.clone(),
                 },
             )?;
             sync_file(&index_path)?;
@@ -430,6 +437,17 @@ impl VectorIndex {
 
     pub fn contains(&self, doc_id: u64) -> bool {
         self.doc_id_set.contains(&doc_id)
+    }
+
+    /// Identifies a store from when it was started empty, through every later update. Within
+    /// one lineage a document id always means the same record; a rebuild numbers them anew.
+    /// Stores from before this was recorded have none until their next rebuild.
+    pub(crate) fn lineage(&self) -> Option<&str> {
+        self.lineage.as_deref()
+    }
+
+    pub(crate) fn doc_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.doc_id_set.iter().copied()
     }
 
     pub(crate) fn embedding(&self, doc_id: u64) -> Result<Option<Vec<f32>>> {

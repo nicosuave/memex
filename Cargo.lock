@@ -3134,6 +3134,7 @@ dependencies = [
  "libc",
  "libloading 0.8.9",
  "memchr",
+ "memex-depot",
  "memmap2",
  "model2vec-rs",
  "ndarray 0.17.2",
@@ -3171,6 +3172,18 @@ dependencies = [
  "walkdir",
  "windows-sys 0.61.2",
  "zstd",
+]
+
+[[package]]
+name = "memex-depot"
+version = "0.1.0"
+dependencies = [
+ "futures-executor",
+ "futures-util",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -1,0 +1,119 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Blobs are stored in parts of this size, so uploads resume and every host's request limit
+/// and memory (128 MB for a Worker) is respected. Part N holds bytes N*PART_BYTES onwards.
+pub const PART_BYTES: u64 = 8 * 1024 * 1024;
+
+pub fn part_count(bytes: u64) -> u64 {
+    bytes.div_ceil(PART_BYTES)
+}
+
+pub fn part_len(bytes: u64, part: u64) -> u64 {
+    bytes.saturating_sub(part * PART_BYTES).min(PART_BYTES)
+}
+
+/// The one head that belongs to no machine. It holds [`Fold`]s, and only a token that may read
+/// everything can write it, because it decides what searches see of other machines.
+pub const FOLDS: &str = "folds";
+
+/// One machine's complete current index. Publishing a head replaces the previous one whole.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Head {
+    pub machine: String,
+    /// One more than the head this replaces.
+    pub generation: u64,
+    /// Tantivy's `meta.json`, opaque to the depot.
+    pub meta: serde_json::Value,
+    pub files: BTreeMap<String, FileSpan>,
+    pub blobs: BTreeMap<String, Blob>,
+    /// Published alongside the index: session lists, edits, usage and vectors, named by kind.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub data: BTreeMap<String, FileSpan>,
+    /// Opaque reminders the machine leaves for its own next push.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folds: Vec<Fold>,
+    /// Published with a `full` token, so what it says about other machines' sessions counts.
+    /// Set by the depot.
+    #[serde(default)]
+    pub trusted: bool,
+    /// Blobs this machine stopped using, kept briefly for searches that already started.
+    /// Maintained by the depot.
+    #[serde(default)]
+    pub retired: Vec<Retired>,
+    #[serde(default)]
+    pub committed_at_ms: u64,
+}
+
+/// The indexes of many small machines merged into one segment, replacing their heads.
+///
+/// A machine that publishes again gets a new head, which always wins over what is folded here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Fold {
+    pub meta: serde_json::Value,
+    pub files: BTreeMap<String, FileSpan>,
+    /// The machines' `data`, packed together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<FileSpan>,
+    /// Whose records these are, in document order.
+    pub origins: Vec<Origin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub machine: String,
+    /// The head these records came from.
+    pub generation: u64,
+    pub committed_at_ms: u64,
+    #[serde(default)]
+    pub trusted: bool,
+    pub docs: u64,
+}
+
+/// Where an index file lives inside a blob.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileSpan {
+    pub blob: String,
+    pub offset: u64,
+    pub bytes: u64,
+    /// Ranges every search reads, worth keeping on the searcher's disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot: Vec<(u64, u64)>,
+    /// Set for files whose name does not identify their contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Blob {
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Retired {
+    /// Set when the blob belongs to another machine, whose head was folded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    pub blob: String,
+    pub bytes: u64,
+    pub at_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub heads: Vec<Head>,
+    /// When each removed machine was removed. Folded records older than that are gone.
+    #[serde(default)]
+    pub removed: BTreeMap<String, u64>,
+}
+
+/// Machine and blob names become path components on some hosts.
+pub(crate) fn valid_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}

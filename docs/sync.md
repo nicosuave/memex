@@ -1,0 +1,193 @@
+# Sync
+
+Sync lets machines search each other's history through a **depot**: a small server you host
+yourself, on Modal, or on Cloudflare. All three run the same code and pass the same tests.
+
+## Set up
+
+Pick one host. Each needs a signing secret, which only you hold.
+
+**Your own server**
+
+```bash
+memex sync serve --data ~/memex-depot --listen 100.64.0.1:4711
+```
+
+The secret is created in the data directory on first run. Put HTTPS in front of it, or listen on
+a Tailscale address: clients refuse plain HTTP anywhere else.
+
+**Modal**
+
+```bash
+modal secret create memex-depot MEMEX_DEPOT_SECRET=$(openssl rand -hex 32)
+modal deploy deploy/modal/memex_depot.py
+```
+
+**Cloudflare**
+
+```bash
+cd deploy/cloudflare
+wrangler r2 bucket create memex-depot
+openssl rand -hex 32 | wrangler secret put MEMEX_DEPOT_SECRET
+wrangler deploy
+```
+
+Keep a copy of the secret: creating tokens needs it. Then make a token for each machine, with
+`MEMEX_DEPOT_SECRET` set or `--data` pointing at a self-hosted depot's directory:
+
+```bash
+memex sync token --machine laptop --scope full
+memex sync token --machine 'sandbox-*' --days 30
+```
+
+| Scope | Publishes its own machine | Reads other machines | Tags other machines' sessions |
+| --- | --- | --- | --- |
+| `push` (default) | yes | no | no |
+| `read` | no | yes | no |
+| `full` | yes | yes | yes |
+
+Give your own machines `full` and sandboxes `push`. Code running in a sandbox can then add its own
+history, but cannot read yours, retag it, or delete another machine's. A `full` token can also
+remove other machines and merge their indexes, so keep it to machines you trust.
+
+Configure each machine in `config.toml`, or with `MEMEX_SYNC_URL`, `MEMEX_SYNC_TOKEN` and
+`MEMEX_SYNC_MACHINE`:
+
+```toml
+[redaction]
+enabled = true
+
+[sync]
+url = "https://memex-depot.example.workers.dev"
+token = "mxd1...."
+machine = "laptop"   # default: the host name
+```
+
+The daemon then publishes every five minutes. Set `every_minutes` to change that, or
+`auto = false` to publish only when you run `memex sync push`.
+
+A sandbox usually has no daemon. Run `memex sync push` as its last step, or whenever you want its
+history saved.
+
+## Use
+
+```bash
+memex search "pool deadlock"                  # this machine and all synced ones
+memex search "pool deadlock" --machine sync   # only synced machines
+memex search "pool deadlock" --machine sync/sandbox-7
+memex sessions --machine sync --tag release
+memex usage --machine sync/old-laptop
+
+memex sync push             # index new sessions and publish them now
+memex sync status           # what each machine has published
+memex sync remove old-laptop
+```
+
+Results name the machine they came from as `sync/<machine>`, and that name works wherever
+Memex takes `--machine`. Searches, sessions, activity, usage, and filters by directory, tag and
+project all work. Semantic and hybrid searches cover the machines that have embeddings.
+
+Tag a synced session, or move it to another project, from any machine with a `full` token:
+
+```bash
+memex session tag add <session> release --machine sync
+memex session set-project <session> website --machine sync/sandbox-7
+```
+
+You see the change at once. Other machines see it after this one's next push, and the session's
+own machine also applies it to its local lists. If two machines change the same tag or project,
+the later change wins, even if one was offline. Your machines all keep every change, so tags
+survive the loss of the machine that made them, and a new machine gets them with its first push.
+
+A synced machine's sessions can be continued on this one, even if that machine is gone:
+
+```bash
+memex transfer <session> --machine sync/sandbox-7 --to claude
+```
+
+This writes a new session from the published messages, in the same directory if it exists here
+and otherwise in the current one. It is not a copy of the original transcript: secrets are
+redacted, and tool activity is left out unless you pass `--mode strict`.
+
+### What is published
+
+- The search index: the text of messages and tool calls.
+- The session list: titles, directories, times and message counts.
+- Tags and projects you assigned.
+- Token usage and cost, if `token_usage` is on: totals per hour, transcript and model, not single
+  requests. The daemon updates them hourly, because measuring usage is much more work than
+  publishing it.
+- Embeddings, if you use them.
+
+Push refuses to run while redaction is off, because an index can hold credentials that appeared
+in sessions. `[sync] allow_unredacted = true` overrides that. Titles are redacted too, and a tag
+or project name that looks like a credential is not published. Directory and file paths, and the
+project names taken from them, are published as they are: filters need them. Enabling redaction cleans history
+that Memex can parse again. Records whose original transcripts are gone keep their old text until
+you remove them or rebuild the index.
+
+## How it works
+
+Memex already stores its index as immutable segments. Pushing copies the segment files the depot
+does not have, then publishes one **head** that lists the machine's complete current index. There
+is no second indexing pass and no record of what was pushed to keep locally: the head is that
+record.
+
+```
+heads/<machine>/<generation>        what is current, one JSON object
+blobs/<machine>/<blob>/<part>       segment bytes, in parts of 8 MiB
+```
+
+A machine's other data is cut into pieces that stop changing once they are old: a week of
+sessions or usage, a run of 8,192 embeddings. A push sends only the pieces that changed, and a
+reader fetches only those it lacks, when a question first needs that kind. The pieces hold
+versioned records in a format of their own, not database rows, so machines can run different
+versions of Memex.
+
+**Tags and projects** are the one thing you write yourself, so they work differently. Each change
+is an edit: which session, which tag or project, what it became, and when. Removing a tag is an
+edit too. For each tag and project the latest edit wins, so machines can merge edits in any order
+and agree. A machine with a `full` token first takes over the other trusted machines' edits, then
+publishes all it knows. The depot records which heads came from such a token. Edits from any other
+machine count only for sessions that no other machine has.
+
+**Usage** is priced by the machine that measured it, before adding up, because some models charge
+more for large requests. A newer price list on the reading machine does not change it.
+
+The depot never opens an index. It checks tokens, stores objects, and serves byte ranges.
+Searches run on the machine that asks. It reads the ranges it needs in parallel, then uses the
+same ranking as a local search. Columns that every query reads are cached on its disk; they never
+go stale, because blobs never change.
+
+**Writes.** A small push is two objects: one blob and one head. Segments of 8 MiB or more get a
+blob each. A push with nothing new writes nothing.
+
+**Many small machines.** Hundreds of finished sandboxes would mean hundreds of tiny indexes to
+open. When at least 16 machines have published nothing for an hour, a machine with a `full` token
+merges them into one shared index as part of its next push. The depot then deletes the originals.
+Results keep their machine names, and a sandbox that comes back simply publishes again.
+`memex sync fold` does the same on demand. Machines with more than 64 MiB are never merged.
+
+**Commits.** A host provides four operations: create if absent, read, list, delete. Each machine
+writes only its own heads, and a head is created only if that generation does not exist, so
+machines never contend and no lock, lease, or database is needed. The depot refuses a head whose
+blobs are incomplete.
+
+**Cleanup.** A blob that a new head no longer uses is deleted by that machine's first push at
+least an hour later, so that searches already running can finish. Every sixteenth push also
+deletes parts left by uploads that never finished.
+
+**Deleting history.** Deleted records disappear from searches at the next push. Their bytes
+remain in the depot until this machine's index compacts that segment. `memex sync remove`
+deletes everything at once, except for a merged machine: its records disappear at once, and their
+bytes go with the next merge.
+
+## Limits
+
+- Memories, dreams and SQL are not published. They still need the machine itself.
+- A tag or project change is by session ID, so it applies to every copy of that session.
+- Changes that only a removed machine knew are gone. Push once more from another trusted machine
+  before `memex sync remove`.
+- Time filters on synced usage are accurate to the hour.
+- Semantic search needs the embedding model that the other machine used.
+- Revoke a token by letting it expire or by changing the secret, which revokes all of them.

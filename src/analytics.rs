@@ -85,7 +85,7 @@ fn schema_ddl_fingerprint() -> String {
 static ASSIGNED_PROJECT_SQL: LazyLock<String> = LazyLock::new(|| {
     let lookup = |key: &str| {
         format!(
-            "(SELECT o.project FROM session_projects o WHERE o.machine = 'local'
+            "(SELECT o.value FROM session_edits o WHERE o.kind = 'project' AND o.name = ''
                 AND o.source = {CANONICAL_SOURCE_SQL} AND o.session_id = sessions.{key})"
         )
     };
@@ -108,19 +108,20 @@ const CANONICAL_SOURCE_SQL: &str = "(CASE WHEN sessions.source IN ('codex-sessio
 // Tags a session carries directly or inherits from its parent.
 static SESSION_TAGS_FROM_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "session_tags t WHERE t.machine = 'local' AND t.source = {CANONICAL_SOURCE_SQL}
+        "session_edits t WHERE t.kind = 'tag' AND t.value IS NOT NULL
+            AND t.source = {CANONICAL_SOURCE_SQL}
             AND t.session_id IN (sessions.session_id, sessions.parent_session_id)"
     )
 });
 static SESSION_TAGS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "(SELECT group_concat(tag, ',') FROM (SELECT DISTINCT t.tag FROM {} ORDER BY t.tag))",
+        "(SELECT group_concat(tag, ',') FROM (SELECT DISTINCT t.name AS tag FROM {} ORDER BY tag))",
         *SESSION_TAGS_FROM_SQL
     )
 });
 static TAG_FILTER_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "EXISTS (SELECT 1 FROM {} AND t.tag = ?)",
+        "EXISTS (SELECT 1 FROM {} AND t.name = ?)",
         *SESSION_TAGS_FROM_SQL
     )
 });
@@ -227,6 +228,9 @@ pub struct SessionLineage {
 /// A session row with every stored column, for `memex sessions`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionDetailRow {
+    /// Set in lists that cover several machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     pub source: SourceKind,
     pub session_id: String,
     pub source_path: String,
@@ -315,6 +319,8 @@ pub struct AnalyticsStore {
     selection_grouping: ProjectGrouping,
     /// Session queries on this handle resolve provider titles into `label`.
     resolve_titles: bool,
+    /// The store lists sessions of several machines, and says whose each one is.
+    names_machines: bool,
     /// Directory of this store; the provider title cache lives beside it.
     state_dir: PathBuf,
 }
@@ -372,6 +378,7 @@ impl AnalyticsStore {
             tags: Vec::new(),
             selection_grouping: ProjectGrouping::Repository,
             resolve_titles: true,
+            names_machines: false,
             state_dir: state_dir_of(path).to_path_buf(),
         };
         store.init()?;
@@ -421,11 +428,13 @@ impl AnalyticsStore {
         };
         crate::session_meta::finalize_read_only_attach(&conn, attached)?;
         conn.pragma_update(None, "query_only", true)?;
+        let names_machines = conn.prepare("SELECT machine FROM sessions LIMIT 0").is_ok();
         Ok(Self {
             conn,
             tags: Vec::new(),
             selection_grouping: ProjectGrouping::Repository,
             resolve_titles: true,
+            names_machines,
             state_dir: state_dir.to_path_buf(),
         })
     }
@@ -464,8 +473,8 @@ impl AnalyticsStore {
     /// Distinct user tags with the number of sessions carrying each, most used first.
     pub fn query_tags(&self) -> Result<Vec<(String, u64)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT tag, count(*) FROM session_tags WHERE machine = 'local'
-             GROUP BY tag ORDER BY count(*) DESC, tag",
+            "SELECT name, count(*) FROM session_edits WHERE kind = 'tag' AND value IS NOT NULL
+             GROUP BY name ORDER BY count(*) DESC, name",
         )?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -490,7 +499,8 @@ impl AnalyticsStore {
     /// Whether any session has a user project assignment.
     pub fn has_project_assignments(&self) -> Result<bool> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session_projects WHERE machine = 'local')",
+            "SELECT EXISTS(SELECT 1 FROM session_edits
+                           WHERE kind = 'project' AND value IS NOT NULL)",
             [],
             |row| row.get(0),
         )?)
@@ -838,8 +848,13 @@ impl AnalyticsStore {
         let mut sql = format!(
             "SELECT source, session_id, source_path, project, repo_project,
                     cwd, git_root, started_at, last_at, message_count, label, conversation_kind,
-                    parent_session_id, {assigned}, {tags}
+                    parent_session_id, {assigned}, {tags}, {machine}
              FROM sessions",
+            machine = if self.names_machines {
+                "machine"
+            } else {
+                "NULL"
+            },
             assigned = *ASSIGNED_PROJECT_SQL,
             tags = *SESSION_TAGS_SQL,
         );
@@ -868,6 +883,7 @@ impl AnalyticsStore {
             let repo_project: Option<String> = row.get(4)?;
             let source_path: String = row.get(2)?;
             Ok(SessionDetailRow {
+                machine: row.get(15)?,
                 source,
                 session_id: row.get(1)?,
                 profile: session_profile(source, &source_path),

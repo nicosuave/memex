@@ -36,7 +36,18 @@ struct CacheChainState<'a> {
     reported_cache: bool,
 }
 
-/// Estimate per-source cache waste by chaining each session's requests in order and
+/// Total cache waste per source.
+pub(crate) fn compute_cache_waste<'a>(
+    events: impl IntoIterator<Item = UsageEventView<'a>>,
+) -> HashMap<&'static str, CacheWaste> {
+    let mut by_source: HashMap<&'static str, CacheWaste> = HashMap::new();
+    visit_cache_waste(events, |event, waste| {
+        by_source.entry(event.source).or_default().absorb(&waste);
+    });
+    by_source
+}
+
+/// Estimate the cache waste of each request that has any, by chaining each session's requests in order and
 /// comparing every request's cache reads against the previous request's prompt.
 ///
 /// This follows pi's cache-stats algorithm (earendil-works/pi, core/cache-stats.ts) with
@@ -47,11 +58,11 @@ struct CacheChainState<'a> {
 /// carry — the context legitimately changed, so the re-billing is not counted as waste.
 /// Chains start at the first event a caller passes in, so window filters only undercount at
 /// their leading edge.
-pub(crate) fn compute_cache_waste<'a>(
+pub(crate) fn visit_cache_waste<'a>(
     events: impl IntoIterator<Item = UsageEventView<'a>>,
-) -> HashMap<&'static str, CacheWaste> {
+    mut visit: impl FnMut(&UsageEventView<'a>, CacheWaste),
+) {
     let mut chains: HashMap<(&'a str, &'a str, &'a str), CacheChainState<'a>> = HashMap::new();
-    let mut by_source: HashMap<&'static str, CacheWaste> = HashMap::new();
     for event in events {
         if event.sidechain {
             continue;
@@ -99,15 +110,16 @@ pub(crate) fn compute_cache_waste<'a>(
                     .min(prompt_tokens)
                     .saturating_sub(tokens.cache_read);
                 if missed > CACHE_MISS_NOISE_FLOOR_TOKENS {
-                    let waste = by_source.entry(event.source).or_default();
-                    waste.miss_count += 1;
-                    waste.missed_tokens = waste.missed_tokens.saturating_add(missed);
-                    waste.missed_cost_usd += cache_miss_cost_usd(&event, missed);
-                    if model != prev.model {
-                        waste.model_switch_misses += 1;
-                    } else if event.timestamp_ms.saturating_sub(prev.timestamp_ms) >= CACHE_TTL_MS {
-                        waste.idle_misses += 1;
-                    }
+                    let switched = model != prev.model;
+                    let idle = event.timestamp_ms.saturating_sub(prev.timestamp_ms) >= CACHE_TTL_MS;
+                    let waste = CacheWaste {
+                        miss_count: 1,
+                        missed_tokens: missed,
+                        missed_cost_usd: cache_miss_cost_usd(&event, missed),
+                        model_switch_misses: u64::from(switched),
+                        idle_misses: u64::from(!switched && idle),
+                    };
+                    visit(&event, waste);
                 }
             }
         }
@@ -121,7 +133,6 @@ pub(crate) fn compute_cache_waste<'a>(
             },
         );
     }
-    by_source
 }
 
 /// Value a miss by repricing the same prompt as a full cache hit. Keeping its length fixed

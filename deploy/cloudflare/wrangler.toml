@@ -1,0 +1,14 @@
+# Deploy:
+#   wrangler r2 bucket create memex-depot
+#   wrangler secret put MEMEX_DEPOT_SECRET     (at least 32 characters, e.g. openssl rand -hex 32)
+#   wrangler deploy
+name = "memex-depot"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "cargo install -q worker-build@0.9.0 --locked && worker-build --release"
+
+[[r2_buckets]]
+binding = "DEPOT"
+bucket_name = "memex-depot"

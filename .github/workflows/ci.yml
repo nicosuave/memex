@@ -237,6 +237,9 @@ jobs:
         timeout-minutes: 10
         run: mbx test --verbose -- --test-threads=1
 
+      - name: Test the depot core
+        run: mbx test --locked -p memex-depot
+
       - name: Test profiling feature
         timeout-minutes: 10
         run: mbx test --features profiling --verbose -- --test-threads=1
@@ -244,6 +247,45 @@ jobs:
       - name: Smoke test Criterion benchmarks
         timeout-minutes: 10
         run: mbx bench --bench index --profile dev -- --test
+
+  # The build job runs the same test against the self-hosted server.
+  depot-cloudflare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      MEMEX_DEPOT_SECRET: 0123456789abcdef0123456789abcdef
+      MEMEX_TEST_DEPOT_URL: http://127.0.0.1:4789
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Set up Boxington
+        uses: jdx/mr-boxington-action@a20e1ffcd962370fb2b6045c13b7b349f7b03386
+        with:
+          version: 1.11.0
+          cache-generation: depot-v1
+
+      - name: Start the Worker in workerd
+        working-directory: deploy/cloudflare
+        run: |
+          echo "MEMEX_DEPOT_SECRET=$MEMEX_DEPOT_SECRET" > .dev.vars
+          nohup npx -y wrangler@4.176.2 dev --port 4789 > "$RUNNER_TEMP/wrangler.log" 2>&1 &
+
+      - name: Build the sync tests
+        run: mbx test --locked --test sync_cli --no-run
+
+      - name: Run the sync tests against the Worker
+        run: |
+          curl --fail --silent --retry 60 --retry-delay 5 --retry-all-errors \
+            "$MEMEX_TEST_DEPOT_URL/v1/health" || { cat "$RUNNER_TEMP/wrangler.log"; exit 1; }
+          mbx test --locked --test sync_cli
 
   # Build this checkout with the live core formula and the DuckDB dependency
   # change prepared for the next Homebrew release update.

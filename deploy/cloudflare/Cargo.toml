@@ -1,0 +1,17 @@
+[package]
+name = "memex-depot-worker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+memex-depot = { path = "../../crates/depot" }
+worker = "0.9"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

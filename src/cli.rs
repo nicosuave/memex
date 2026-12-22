@@ -54,6 +54,7 @@ mod dream;
 mod evaluation;
 mod stats;
 mod surface;
+mod sync;
 mod why;
 use crate::dream::search::{DreamSearchHit, DreamSearchOptions, search_dreams};
 use dream::{
@@ -716,6 +717,8 @@ Opt-in: set `[dream] enabled = true` in config.toml first. A dream run sends red
         #[command(flatten)]
         run: DreamRunArgs,
     },
+    /// Share history between machines through a depot you host
+    Sync(sync::SyncArgs),
     /// Developer diagnostics and retrieval evaluation
     Debug {
         #[command(subcommand)]
@@ -916,10 +919,14 @@ EXAMPLES:
     memex transfer abc123 --to opencode
     memex transfer abc123 --mode strict --turns 80
     memex transfer abc123 --source pi --to codex
+    memex transfer abc123 --machine sync/laptop --to claude
     memex transfer abc123 --dry-run")]
     Transfer {
         /// Session ID (from search results or TUI)
         session_id: String,
+        /// Bring the session from a synced machine, such as sync/laptop
+        #[arg(long, value_name = "ID")]
+        machine: Option<String>,
         /// Filter by source when a session id appears in multiple backends
         #[arg(long)]
         source: Option<SourceFilter>,
@@ -1943,6 +1950,7 @@ pub fn run() -> Result<()> {
             evaluation::run(evaluation)?;
         }
         Commands::Dream { action, run } => run_dream_command(action, run)?,
+        Commands::Sync(args) => sync::run(args)?,
         Commands::Machines { root, output } => {
             let paths = Paths::new(root)?;
             let config = UserConfig::load(&paths)?;
@@ -2240,6 +2248,7 @@ pub fn run() -> Result<()> {
         }
         Commands::Transfer {
             session_id,
+            machine,
             source,
             to,
             mode,
@@ -2247,7 +2256,16 @@ pub fn run() -> Result<()> {
             dry_run,
             root,
         } => {
-            run_transfer(session_id, source, to, mode, turns, dry_run, root)?;
+            let options = TransferOptions {
+                session_id,
+                source,
+                target: to.into(),
+                mode: mode.into(),
+                turns,
+                dry_run,
+                cwd: None,
+            };
+            run_transfer(options, machine, root)?;
         }
         Commands::Rpc {
             root,
@@ -2675,6 +2693,7 @@ fn run_poll_loop(
     let mut worker_spec = None;
     let mut vector_work = VectorWorkState::default();
     let mut dreams = crate::dream::schedule::DreamScheduler::new(index.root.clone());
+    let mut sync = crate::sync::schedule::SyncScheduler::new(index.root.clone());
 
     let mcp_server = mcp
         .map(|options| crate::mcp::spawn_http(index.root.clone(), options))
@@ -2701,8 +2720,10 @@ fn run_poll_loop(
         let deadline = Instant::now() + Duration::from_secs(interval_secs);
         while Instant::now() < deadline && !shutdown.load(AtomicOrdering::Relaxed) {
             dreams.service(&paths);
+            sync.service(&paths);
             upgrade.check(|| {
                 dreams.stop();
+                sync.stop();
                 worker.stop()
             });
             let remaining = deadline
@@ -2764,6 +2785,7 @@ fn run_event_loop(
     let mut worker_spec = None;
     let mut vector_work = VectorWorkState::default();
     let mut dreams = crate::dream::schedule::DreamScheduler::new(index.root.clone());
+    let mut sync = crate::sync::schedule::SyncScheduler::new(index.root.clone());
 
     use crate::watch::{
         FireCause, HOT_SWEEP_INTERVAL, HOT_WINDOW, WatchConfig, WatchService, dirty_needs_ingest,
@@ -2812,8 +2834,10 @@ fn run_event_loop(
         )?;
 
         dreams.service(&paths);
+        sync.service(&paths);
         upgrade.check(|| {
             dreams.stop();
+            sync.stop();
             worker.stop()
         });
         match service.poll() {
@@ -4058,7 +4082,10 @@ pub(crate) fn native_request(paths: &Paths, operation: crate::native::Operation)
     };
     let tag = |mut items: Vec<Value>, machine: String| {
         for item in &mut items {
-            item["machine"] = Value::String(machine.clone());
+            // The depot already said which synced machine an item is on.
+            if item["machine"].is_null() {
+                item["machine"] = Value::String(machine.clone());
+            }
         }
         Value::Array(items)
     };
@@ -5627,6 +5654,7 @@ fn run_usage(options: UsageCommandOptions) -> Result<()> {
         memo_ttl_ms: 0,
         claude_sources: Some(config.claude_sources()),
         extra_paths: config.extra_paths.clone(),
+        hourly: None,
     };
     // A cold usage cache re-parses whole log corpora, which can take minutes; narrate the
     // parse phase on stderr so the scan doesn't read as a hang. Rendered with the same
@@ -6153,6 +6181,16 @@ pub(crate) fn collect_session_count(
     request: SessionsRequest,
     query: Option<String>,
 ) -> Result<SessionCount> {
+    collect_session_count_over(paths, request, query, None)
+}
+
+/// Count sessions listed under `paths`, with `query` looked up in `indexes` instead of there.
+pub(crate) fn collect_session_count_over(
+    paths: &Paths,
+    request: SessionsRequest,
+    query: Option<String>,
+    indexes: Option<&[&SearchIndex]>,
+) -> Result<SessionCount> {
     let source = parse_source_filter(request.source)?;
     let since = parse_ts_millis(request.since)?;
     let kind = request.origin.into();
@@ -6164,14 +6202,21 @@ pub(crate) fn collect_session_count(
         if !request.tags.is_empty() {
             return Err(anyhow!("--query count does not support --tag"));
         }
-        if !SearchIndex::exists(&paths.index) {
-            return Ok(SessionCount {
-                total: None,
-                reason: Some("search index unavailable".into()),
-            });
-        }
-        let index = SearchIndex::open_or_create(&paths.index)?;
-        let scopes = index.fast_session_scopes_matching_query(&QueryOptions {
+        let own;
+        let indexes = match indexes {
+            Some(indexes) => indexes,
+            None if SearchIndex::exists(&paths.index) => {
+                own = SearchIndex::open_or_create(&paths.index)?;
+                &[&own]
+            }
+            None => {
+                return Ok(SessionCount {
+                    total: None,
+                    reason: Some("search index unavailable".into()),
+                });
+            }
+        };
+        let options = QueryOptions {
             query,
             project: request.project,
             roles: Vec::new(),
@@ -6182,13 +6227,17 @@ pub(crate) fn collect_session_count(
             since,
             until: None,
             limit: 1,
-        })?;
-        let Some(mut scopes) = scopes else {
-            return Ok(SessionCount {
-                total: None,
-                reason: Some("index lacks fast session identity fields".into()),
-            });
         };
+        let mut scopes = HashSet::new();
+        for index in indexes {
+            let Some(matching) = index.fast_session_scopes_matching_query(&options)? else {
+                return Ok(SessionCount {
+                    total: None,
+                    reason: Some("index lacks fast session identity fields".into()),
+                });
+            };
+            scopes.extend(matching);
+        }
         if let Some(path) = request.source_path {
             scopes.retain(|scope| scope.2 == path);
         }
@@ -6952,27 +7001,16 @@ fn run_share(session_id: String, title: Option<String>, root: Option<PathBuf>) -
 }
 
 fn run_transfer(
-    session_id: String,
-    source: Option<SourceFilter>,
-    to: TransferTarget,
-    mode: TransferMode,
-    turns: Option<usize>,
-    dry_run: bool,
+    options: TransferOptions,
+    machine: Option<String>,
     root: Option<PathBuf>,
 ) -> Result<()> {
     let paths = Paths::new(root)?;
-    let index = SearchIndex::open_or_create(&paths.index)?;
-    let result = transfer_session(
-        &index,
-        TransferOptions {
-            session_id,
-            source,
-            target: to.into(),
-            mode: mode.into(),
-            turns,
-            dry_run,
-        },
-    )?;
+    let machine = machine.filter(|id| id != crate::machine::LOCAL_MACHINE_ID);
+    let result = match machine {
+        Some(id) => crate::machine::transfer_synced(&paths, &id, options)?,
+        None => transfer_session(&SearchIndex::open_or_create(&paths.index)?, options)?,
+    };
 
     println!("generated: {}", result.generated_path.display());
     println!("source: {}", result.source.label());

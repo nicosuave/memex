@@ -1,0 +1,200 @@
+use super::SyncTarget;
+use anyhow::{Context, Result, anyhow, bail};
+use memex_depot::{Head, PART_BYTES, Snapshot};
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use ureq::Agent;
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+
+pub(super) const PARALLEL_REQUESTS: usize = 32;
+const ATTEMPTS: u32 = 4;
+const MAX_JSON_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct DepotClient {
+    agent: Agent,
+    base: String,
+    authorization: String,
+    missing: Arc<AtomicBool>,
+}
+
+struct Answer {
+    status: u16,
+    body: Vec<u8>,
+}
+
+impl DepotClient {
+    pub fn new(target: &SyncTarget) -> Self {
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
+        let agent = Agent::config_builder()
+            .tls_config(tls)
+            .http_status_as_error(false)
+            // The token goes to the configured host and nowhere else.
+            .max_redirects(0)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_secs(120)))
+            .max_idle_connections(PARALLEL_REQUESTS)
+            .max_idle_connections_per_host(PARALLEL_REQUESTS)
+            .build()
+            .new_agent();
+        Self {
+            agent,
+            base: format!("{}/v1", target.url),
+            authorization: format!("Bearer {}", target.token),
+            missing: Arc::default(),
+        }
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        self.json("snapshot")
+    }
+
+    pub fn head(&self, machine: &str) -> Result<Option<Head>> {
+        self.json(&format!("heads/{machine}"))
+    }
+
+    /// `false` when the depot refused because its state moved on or parts are missing.
+    pub fn commit(&self, head: &Head) -> Result<bool> {
+        let body = serde_json::to_vec(head)?;
+        let path = format!("heads/{}", head.machine);
+        // A retry after a lost reply would report a conflict with ourselves, so send it once.
+        let answer = self.put(&path, &body)?;
+        if answer.status == 409 {
+            return Ok(false);
+        }
+        expect(&path, answer, 200)?;
+        Ok(true)
+    }
+
+    pub fn remove(&self, machine: &str) -> Result<()> {
+        let path = format!("heads/{machine}");
+        let response = self
+            .agent
+            .delete(format!("{}/{path}", self.base))
+            .header("Authorization", &self.authorization)
+            .call()
+            .context("contact the depot")?;
+        expect(&path, read(response)?, 200)?;
+        Ok(())
+    }
+
+    /// The parts of a blob already uploaded, with their sizes.
+    pub fn parts(&self, machine: &str, blob: &str) -> Result<Vec<(u64, u64)>> {
+        self.json(&format!("blobs/{machine}/{blob}"))
+    }
+
+    pub fn put_part(&self, machine: &str, blob: &str, part: u64, body: &[u8]) -> Result<()> {
+        let path = format!("blobs/{machine}/{blob}/{part}");
+        let answer = retrying(|| self.put(&path, body))?;
+        expect(&path, answer, 200)?;
+        Ok(())
+    }
+
+    /// Read part of a blob. The range may cross stored parts.
+    pub fn read(&self, machine: &str, blob: &str, range: Range<u64>) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity((range.end - range.start) as usize);
+        let mut at = range.start;
+        while at < range.end {
+            let part = at / PART_BYTES;
+            let base = part * PART_BYTES;
+            let end = range.end.min(base + PART_BYTES);
+            let path = format!("blobs/{machine}/{blob}/{part}");
+            let bytes = format!("bytes={}-{}", at - base, end - 1 - base);
+            let answer = retrying(|| {
+                let response = self
+                    .agent
+                    .get(format!("{}/{path}", self.base))
+                    .header("Authorization", &self.authorization)
+                    .header("Range", &bytes)
+                    .call()
+                    .context("contact the depot")?;
+                read(response)
+            })?;
+            if answer.status == 404 {
+                self.missing.store(true, Ordering::Relaxed);
+            }
+            let body = expect(&path, answer, 206)?;
+            if body.len() as u64 != end - at {
+                bail!("depot returned {} of {} bytes", body.len(), end - at);
+            }
+            out.extend_from_slice(&body);
+            at = end;
+        }
+        Ok(out)
+    }
+
+    /// Whether a blob was gone since the last call: its machine published again or was removed
+    /// after the snapshot naming it was taken.
+    pub(super) fn take_missing(&self) -> bool {
+        self.missing.swap(false, Ordering::Relaxed)
+    }
+
+    fn put(&self, path: &str, body: &[u8]) -> Result<Answer> {
+        let response = self
+            .agent
+            .put(format!("{}/{path}", self.base))
+            .header("Authorization", &self.authorization)
+            .header("Content-Type", "application/octet-stream")
+            .send(body)
+            .context("contact the depot")?;
+        read(response)
+    }
+
+    fn json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let answer = retrying(|| {
+            let response = self
+                .agent
+                .get(format!("{}/{path}", self.base))
+                .header("Authorization", &self.authorization)
+                .call()
+                .context("contact the depot")?;
+            read(response)
+        })?;
+        serde_json::from_slice(&expect(path, answer, 200)?)
+            .with_context(|| format!("unexpected answer from the depot for {path}"))
+    }
+}
+
+fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Answer> {
+    Ok(Answer {
+        status: response.status().as_u16(),
+        body: response
+            .body_mut()
+            .with_config()
+            .limit(MAX_JSON_BYTES)
+            .read_to_vec()
+            .context("read the depot's answer")?,
+    })
+}
+
+fn expect(path: &str, answer: Answer, status: u16) -> Result<Vec<u8>> {
+    if answer.status == status {
+        return Ok(answer.body);
+    }
+    let message = serde_json::from_slice::<serde_json::Value>(&answer.body)
+        .ok()
+        .and_then(|value| value["error"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "no explanation".into());
+    Err(anyhow!(
+        "depot answered {} for {path}: {message}",
+        answer.status
+    ))
+}
+
+/// Retry what a repeat can fix: lost connections, rate limits and server errors.
+fn retrying(attempt: impl Fn() -> Result<Answer>) -> Result<Answer> {
+    let mut wait = Duration::from_millis(250);
+    for _ in 1..ATTEMPTS {
+        match attempt() {
+            Ok(answer) if answer.status != 429 && answer.status < 500 => return Ok(answer),
+            _ => std::thread::sleep(wait),
+        }
+        wait *= 3;
+    }
+    attempt()
+}

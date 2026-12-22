@@ -2,7 +2,7 @@ use crate::analytics::{AnalyticsStore, ProjectGrouping, SessionKindFilter, analy
 use crate::config::{Paths, UserConfig};
 use crate::index::{QueryOptions, SearchIndex, SessionScopeKey, TimestampOrder};
 use crate::types::{MessageOrigin, SourceFilter};
-use crate::usage::{CostMode, UsageQuery, scan_usage, visit_usage_activity};
+use crate::usage::{CostMode, HourlyUsage, UsageQuery, scan_usage, visit_usage_activity};
 use crate::web_auth::WebAuth;
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
@@ -471,30 +471,43 @@ fn activity_matching_session_scopes(
     paths: &Paths,
     params: &ActivityRequest,
     since_ms: Option<u64>,
+    indexes: Option<&[&SearchIndex]>,
 ) -> Result<Option<HashSet<(String, String, String)>>> {
     if params.query.is_empty() {
         return Ok(None);
     }
 
-    let index = open_index(paths)?;
-    let scopes = index
-        .session_scopes_matching_query(&QueryOptions {
-            query: params.query.clone(),
-            project: params.project.clone(),
-            roles: Vec::new(),
-            tool: None,
-            session_id: None,
-            session_scope: None,
-            source: params.source,
-            since: since_ms,
-            until: None,
-            limit: 1,
-        })?
-        .into_iter()
-        .map(|(source, session_id, source_path)| {
-            (source.storage_label().to_string(), session_id, source_path)
-        })
-        .collect();
+    let options = QueryOptions {
+        query: params.query.clone(),
+        project: params.project.clone(),
+        roles: Vec::new(),
+        tool: None,
+        session_id: None,
+        session_scope: None,
+        source: params.source,
+        since: since_ms,
+        until: None,
+        limit: 1,
+    };
+    let own;
+    let indexes = match indexes {
+        Some(indexes) => indexes,
+        None => {
+            own = open_index(paths)?;
+            &[&own]
+        }
+    };
+    let mut scopes = HashSet::new();
+    for index in indexes {
+        let matching = index.session_scopes_matching_query(&options)?;
+        scopes.extend(
+            matching
+                .into_iter()
+                .map(|(source, session_id, source_path)| {
+                    (source.storage_label().to_string(), session_id, source_path)
+                }),
+        );
+    }
     Ok(Some(scopes))
 }
 
@@ -606,8 +619,20 @@ pub(crate) fn raw_activity_payload(
     params: &ActivityRequest,
     now: u64,
 ) -> Result<RawActivityPayload> {
+    raw_activity_payload_over(paths, params, now, None, None)
+}
+
+/// Activity recorded under `paths`, with search terms looked up in `indexes` and usage in
+/// `hourly` instead of there.
+pub(crate) fn raw_activity_payload_over(
+    paths: &Paths,
+    params: &ActivityRequest,
+    now: u64,
+    indexes: Option<&[&SearchIndex]>,
+    hourly: Option<Arc<Vec<HourlyUsage>>>,
+) -> Result<RawActivityPayload> {
     let config = UserConfig::load(paths)?;
-    let token_usage_enabled = config.token_usage_enabled();
+    let token_usage_enabled = hourly.is_some() || config.token_usage_enabled();
     let since_ms = params
         .range
         .map(|range| range.since_ms(now))
@@ -618,7 +643,7 @@ pub(crate) fn raw_activity_payload(
         86_400_000
     };
     let mut buckets: BTreeMap<(u64, String), u64> = BTreeMap::new();
-    let matching_scopes = activity_matching_session_scopes(paths, params, since_ms)?;
+    let matching_scopes = activity_matching_session_scopes(paths, params, since_ms, indexes)?;
 
     let mut warnings = Vec::new();
     let partial = match (params.metric, matching_scopes.as_ref()) {
@@ -709,6 +734,7 @@ pub(crate) fn raw_activity_payload(
                     memo_ttl_ms: 60_000,
                     claude_sources: Some(config.claude_sources()),
                     extra_paths: config.extra_paths.clone(),
+                    hourly: hourly.clone(),
                 };
                 let report = scan_usage(&query)?;
                 let partial = !report.warnings.is_empty();
@@ -780,6 +806,7 @@ pub(crate) fn raw_activity_payload(
                 memo_ttl_ms: 60_000,
                 claude_sources: Some(config.claude_sources()),
                 extra_paths: config.extra_paths.clone(),
+                hourly,
             };
             let scan_warnings = visit_usage_activity(&query, |point| {
                 add_activity_value(

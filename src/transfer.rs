@@ -50,6 +50,8 @@ pub struct TransferOptions {
     pub mode: TransferMode,
     pub turns: Option<usize>,
     pub dry_run: bool,
+    /// Where to continue. By default, where the session's own transcript says it ran.
+    pub cwd: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +66,7 @@ pub struct TransferResult {
 }
 
 #[derive(Debug, Clone)]
-struct Conversation {
+pub(crate) struct Conversation {
     source: SourceKind,
     session_id: String,
     source_path: String,
@@ -89,21 +91,43 @@ enum ConversationRole {
 }
 
 pub fn transfer_session(index: &SearchIndex, options: TransferOptions) -> Result<TransferResult> {
+    let conversation = load_conversation(index, &options)?;
+    write_conversation(conversation, &options)
+}
+
+/// Read the session to transfer, without writing anything.
+pub(crate) fn load_conversation(
+    index: &SearchIndex,
+    options: &TransferOptions,
+) -> Result<Conversation> {
+    let mut options = options.clone();
+    if options.target == TransferTarget::Pi {
+        // Pi's importer applies its turn limit after parsing, with a default of 60
+        // and a hard cap of 400. Keep the full normalized conversation until then.
+        options.turns = None;
+    }
+    conversation_from_index(index, &options)
+}
+
+/// Write a session in the target's own format.
+pub(crate) fn write_conversation(
+    conversation: Conversation,
+    options: &TransferOptions,
+) -> Result<TransferResult> {
     match options.target {
-        TransferTarget::Codex => transfer_session_to_codex(index, options),
-        TransferTarget::Claude => transfer_session_to_claude(index, options),
-        TransferTarget::Copilot => transfer_session_to_copilot(index, options),
-        TransferTarget::Cursor => transfer_session_to_cursor(index, options),
-        TransferTarget::Opencode => transfer_session_to_opencode(index, options),
-        TransferTarget::Pi => transfer_session_to_pi(index, options),
+        TransferTarget::Codex => transfer_session_to_codex(conversation, options),
+        TransferTarget::Claude => transfer_session_to_claude(conversation, options),
+        TransferTarget::Copilot => transfer_session_to_copilot(conversation, options),
+        TransferTarget::Cursor => transfer_session_to_cursor(conversation, options),
+        TransferTarget::Opencode => transfer_session_to_opencode(conversation, options),
+        TransferTarget::Pi => transfer_session_to_pi(conversation, options),
     }
 }
 
 fn transfer_session_to_codex(
-    index: &SearchIndex,
-    options: TransferOptions,
+    conversation: Conversation,
+    options: &TransferOptions,
 ) -> Result<TransferResult> {
-    let conversation = conversation_from_index(index, &options)?;
     let generated_path = write_claude_import_jsonl(&conversation)?;
     let message_count = conversation.messages.len();
 
@@ -144,10 +168,9 @@ fn transfer_session_to_codex(
 }
 
 fn transfer_session_to_claude(
-    index: &SearchIndex,
-    options: TransferOptions,
+    conversation: Conversation,
+    options: &TransferOptions,
 ) -> Result<TransferResult> {
-    let conversation = conversation_from_index(index, &options)?;
     let target_session_id = random_uuid_like();
     let generated_path =
         write_claude_session_jsonl(&conversation, &target_session_id, options.dry_run)?;
@@ -173,10 +196,9 @@ fn transfer_session_to_claude(
 }
 
 fn transfer_session_to_copilot(
-    index: &SearchIndex,
-    options: TransferOptions,
+    conversation: Conversation,
+    options: &TransferOptions,
 ) -> Result<TransferResult> {
-    let conversation = conversation_from_index(index, &options)?;
     let target_session_id = random_uuid_like();
     let generated_path =
         write_copilot_session_events(&conversation, &target_session_id, options.dry_run)?;
@@ -199,10 +221,9 @@ fn transfer_session_to_copilot(
 }
 
 fn transfer_session_to_cursor(
-    index: &SearchIndex,
-    options: TransferOptions,
+    conversation: Conversation,
+    options: &TransferOptions,
 ) -> Result<TransferResult> {
-    let conversation = conversation_from_index(index, &options)?;
     let target_session_id = random_uuid_like();
     let generated_path =
         write_cursor_session_jsonl(&conversation, &target_session_id, options.dry_run)?;
@@ -225,10 +246,9 @@ fn transfer_session_to_cursor(
 }
 
 fn transfer_session_to_opencode(
-    index: &SearchIndex,
-    options: TransferOptions,
+    conversation: Conversation,
+    options: &TransferOptions,
 ) -> Result<TransferResult> {
-    let conversation = conversation_from_index(index, &options)?;
     let target_session_id = random_opencode_id("ses");
     let generated_path = write_opencode_import_json(&conversation, &target_session_id)?;
     let message_count = conversation.messages.len();
@@ -253,14 +273,10 @@ fn transfer_session_to_opencode(
 }
 
 fn transfer_session_to_pi(
-    index: &SearchIndex,
-    mut options: TransferOptions,
+    conversation: Conversation,
+    options: &TransferOptions,
 ) -> Result<TransferResult> {
-    // Pi's importer applies its turn limit after parsing, with a default of 60
-    // and a hard cap of 400. Keep the full normalized conversation until then.
     let requested_turns = options.turns;
-    options.turns = None;
-    let conversation = conversation_from_index(index, &options)?;
     let max_turns = requested_turns
         .unwrap_or(PI_DEFAULT_TURNS)
         .min(PI_MAX_TURNS);
@@ -322,7 +338,10 @@ fn conversation_from_index(index: &SearchIndex, options: &TransferOptions) -> Re
         ));
     }
 
-    let cwd = resolve_cwd_from_source(&records)
+    let cwd = options
+        .cwd
+        .clone()
+        .or_else(|| resolve_cwd_from_source(&records))
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     let title = records
