@@ -20,14 +20,15 @@ pub use client::DepotClient;
 pub use data::Freshness;
 pub use fold::{FoldOptions, FoldReport, fold};
 pub use push::{PushReport, push};
+pub use vectors::PublishedVectors;
 
 use crate::config::{Paths, SyncConfig, UserConfig};
-use crate::index::SearchIndex;
+use crate::index::{QueryOptions, SearchIndex};
 use crate::session_meta::SessionMetaStore;
 use crate::usage::HourlyUsage;
 use anyhow::{Context, Result, anyhow, bail};
 use memex_depot::{FOLDS, Fold, Head, Origin, Scope, Snapshot};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tantivy::DocAddress;
@@ -327,7 +328,10 @@ impl Depot {
             self.selected(machine) && kind == data::USAGE
         })?;
         let mut hours = Vec::new();
-        for (item, bytes) in items.iter().zip(mirror::read_cached(self, &items)?) {
+        for (item, bytes) in items
+            .iter()
+            .zip(mirror::read_cached(self, &self.cache, &items)?)
+        {
             hours.extend(data::decode::<HourlyUsage>(&item.machine, &bytes)?);
         }
         Ok(Arc::new(hours))
@@ -338,43 +342,40 @@ impl Depot {
         mirror::session_directory(self.catalog()?, session_id)
     }
 
-    /// The published vectors that suit one embedding model.
+    /// The published vectors, by embedding model.
     pub fn vectors(&self) -> Result<Vec<PublishedVectors>> {
-        let mut by_model: BTreeMap<(Option<String>, usize), PublishedVectors> = BTreeMap::new();
-        for item in mirror::items(self, |machine, _, kind| {
-            self.selected(machine) && kind == data::VECTORS
-        })? {
-            let shard = vectors::Shard::decode(&item.read(&self.client)?)?;
-            let key = (shard.model.clone(), shard.dimensions);
-            let group = by_model.entry(key).or_insert_with(|| PublishedVectors {
-                model: shard.model.clone(),
-                dimensions: shard.dimensions,
-                shards: Vec::new(),
-                machines: Vec::new(),
-            });
-            group.shards.push(shard);
-            group.machines.push(item.machine);
+        vectors::open(self, vectors::MAX_CACHED_BYTES)
+    }
+}
+
+/// By machine, the numbers of some of its records in ascending order.
+pub type MatchingRecords = HashMap<String, Vec<u64>>;
+
+/// Find the records that the filters of `options` accept, without reading them.
+pub fn matching_records(indexes: &[DepotIndex], options: &QueryOptions) -> Result<MatchingRecords> {
+    let mut matching = MatchingRecords::new();
+    for shared in indexes {
+        let searcher = shared.index.reader()?.searcher();
+        let numbers = searcher
+            .segment_readers()
+            .iter()
+            .map(|segment| Ok(segment.fast_fields().u64("doc_id")?))
+            .collect::<Result<Vec<_>>>()?;
+        for address in shared.index.addresses_matching_filters(options)? {
+            let Some(number) = numbers[address.segment_ord as usize].first(address.doc_id) else {
+                continue;
+            };
+            let machine = shared.machine(address);
+            match matching.get_mut(machine) {
+                Some(numbers) => numbers.push(number),
+                None => drop(matching.insert(machine.to_string(), vec![number])),
+            }
         }
-        Ok(by_model.into_values().collect())
     }
-}
-
-pub struct PublishedVectors {
-    pub model: Option<String>,
-    pub dimensions: usize,
-    shards: Vec<vectors::Shard>,
-    /// Whose each shard is.
-    machines: Vec<String>,
-}
-
-impl PublishedVectors {
-    /// The nearest documents as (cosine distance, machine, document id), nearest first.
-    pub fn nearest(&self, query: &[f32], limit: usize) -> Vec<(f32, &str, u64)> {
-        vectors::nearest(&self.shards, query, limit)
-            .into_iter()
-            .map(|(distance, shard, id)| (distance, self.machines[shard].as_str(), id))
-            .collect()
-    }
+    matching
+        .values_mut()
+        .for_each(|numbers| numbers.sort_unstable());
+    Ok(matching)
 }
 
 /// Whether this machine may edit any session, and the depot will tell the others to believe it.

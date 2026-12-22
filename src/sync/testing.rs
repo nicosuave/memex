@@ -9,6 +9,7 @@ use memex_depot::{Blob, FileSpan, Head, Snapshot};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type Action = Box<dyn FnOnce() + Send>;
@@ -17,6 +18,7 @@ type Action = Box<dyn FnOnce() + Send>;
 struct Contents {
     blobs: Mutex<HashMap<String, Vec<u8>>>,
     before: Mutex<HashMap<String, Action>>,
+    sent: AtomicU64,
 }
 
 pub(super) struct FakeDepot {
@@ -78,6 +80,11 @@ impl FakeDepot {
         before.insert(blob_of(bytes), Box::new(action));
     }
 
+    /// Bytes of blobs sent since the last call.
+    pub fn take_sent(&self) -> u64 {
+        self.contents.sent.swap(0, Ordering::SeqCst)
+    }
+
     /// What the machine `reader`, which keeps its files in `root`, sees of `heads`.
     pub fn seen_by(&self, reader: &str, root: &Path, only: Option<&str>, heads: &[Head]) -> Depot {
         let target = SyncTarget {
@@ -121,7 +128,10 @@ async fn read(
         let base = (part * memex_depot::PART_BYTES) as usize;
         let at = |position: &str| base + position.parse::<usize>().unwrap();
         let blobs = contents.blobs.lock().unwrap();
-        Some(blobs.get(&blob)?[at(start)..=at(end)].to_vec())
+        let bytes = blobs.get(&blob)?[at(start)..=at(end)].to_vec();
+        let count = bytes.len() as u64;
+        contents.sent.fetch_add(count, Ordering::SeqCst);
+        Some(bytes)
     });
     match sent.await.unwrap() {
         Some(bytes) => (StatusCode::PARTIAL_CONTENT, bytes),

@@ -189,6 +189,13 @@ Searches run on the machine that asks. It reads the ranges it needs in parallel,
 same ranking as a local search. Columns that every query reads are cached on its disk; they never
 go stale, because blobs never change.
 
+**Searching by meaning** compares the query with every published embedding, so it needs all of
+them: about 390 MB for a million embeddings of 384 dimensions. The first such search downloads
+them, and later ones only what changed. Up to 512 MB are kept on disk. Embeddings beyond that are
+downloaded for each search and never written, because swapping them in and out would wear out the
+disk and save nothing. Filters are applied before comparing, so a filtered search finds the
+nearest of all records that pass.
+
 **Writes.** A small push is two objects: one blob and one head. Segments of 8 MiB or more get a
 blob each. A push with nothing new writes nothing.
 

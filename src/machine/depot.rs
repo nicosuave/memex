@@ -389,6 +389,7 @@ fn meaning_hits(
         _ => spec.limit,
     };
     let runtime = config.resolve_embed_runtime()?;
+    let matching = crate::sync::matching_records(indexes, options)?;
     let mut nearest: Vec<Hit> = Vec::new();
     for vectors in &published {
         let model = match &vectors.model {
@@ -403,7 +404,7 @@ fn meaning_hits(
             .next()
             .ok_or_else(|| anyhow!("embedding missing"))?;
         nearest.extend(nearest_records(
-            vectors, indexes, &embedding, wanted, options,
+            vectors, indexes, &embedding, wanted, &matching,
         )?);
     }
     nearest.sort_by(|left, right| right.0.total_cmp(&left.0));
@@ -428,39 +429,29 @@ fn meaning_hits(
     Ok(Some(fused.into_values().collect()))
 }
 
-/// Read the records of the nearest vectors, skipping deleted ones and those `options` filters out.
+/// Read the records of the nearest vectors among those `matching` the filters.
 fn nearest_records(
     vectors: &crate::sync::PublishedVectors,
     indexes: &[DepotIndex],
     embedding: &[f32],
     limit: usize,
-    options: &QueryOptions,
+    matching: &crate::sync::MatchingRecords,
 ) -> Result<Vec<Hit>> {
-    /// Selective filters stop here instead of reading every record over the network.
-    const MAX_CANDIDATES: usize = 2_000;
-    const BATCH: usize = 64;
-    let candidates = vectors.nearest(embedding, MAX_CANDIDATES);
-    let mut hits = Vec::new();
-    for batch in candidates.chunks(BATCH) {
-        let found = std::sync::Mutex::new(Vec::new());
-        crate::index::in_parallel(32, batch, |(distance, machine, doc_id)| {
-            for shared in indexes {
-                for (address, record) in shared.index.located_by_doc_id(*doc_id)? {
-                    if shared.machine(address) == *machine && matches_filters(&record, options) {
-                        let hit = (1.0 / (1.0 + distance), machine.to_string(), record);
-                        found.lock().unwrap_or_else(|e| e.into_inner()).push(hit);
-                    }
+    let nearest = vectors.nearest(embedding, limit, matching)?;
+    let found = std::sync::Mutex::new(Vec::new());
+    crate::index::in_parallel(32, &nearest, |(distance, machine, doc_id)| {
+        for shared in indexes {
+            for (address, record) in shared.index.located_by_doc_id(*doc_id)? {
+                if shared.machine(address) == *machine {
+                    let hit = (1.0 / (1.0 + distance), machine.to_string(), record);
+                    found.lock().unwrap_or_else(|e| e.into_inner()).push(hit);
                 }
             }
-            Ok(())
-        })?;
-        hits.extend(found.into_inner().unwrap_or_else(|e| e.into_inner()));
-        if hits.len() >= limit {
-            break;
         }
-    }
+        Ok(())
+    })?;
+    let mut hits = found.into_inner().unwrap_or_else(|e| e.into_inner());
     hits.sort_by(|left, right| right.0.total_cmp(&left.0));
-    hits.truncate(limit);
     Ok(hits)
 }
 

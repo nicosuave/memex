@@ -11,6 +11,7 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tantivy::HasLen;
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
@@ -21,6 +22,8 @@ use tantivy::directory::{
 const PAGE_BYTES: u64 = 64 * 1024;
 /// Blobs up to this size are cached whole: one request instead of several.
 const WHOLE_BLOB_BYTES: u64 = 1024 * 1024;
+/// Longer than any request can take.
+const IN_USE: Duration = Duration::from_secs(15 * 60);
 
 type Page = (Arc<str>, u64);
 type CachedSpan = (Range<u64>, Arc<dyn FileHandle>);
@@ -154,7 +157,7 @@ pub(super) fn cached_files(
 type Wanted = (Arc<str>, Arc<str>, u64, u64);
 type CachedRange = (Arc<str>, Range<u64>, Arc<dyn FileHandle>);
 
-fn cache_name(blob: &str, start: u64, end: u64) -> String {
+pub(super) fn cache_name(blob: &str, start: u64, end: u64) -> String {
     format!("{blob}-{start}-{end}")
 }
 
@@ -228,18 +231,34 @@ pub(super) fn prune_cache(cache: &Path, heads: &[Head]) {
         .iter()
         .flat_map(|head| head.blobs.keys().map(String::as_str))
         .collect();
-    for entry in std::fs::read_dir(cache).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
+    prune(cache, |name| {
         let mut fields = name.rsplitn(3, '-');
-        // Anything else is another process's download in progress.
-        let (Some(_), Some(_), Some(blob)) = (fields.next(), fields.next(), fields.next()) else {
+        fields.nth(2).is_some_and(|blob| live.contains(blob))
+    });
+}
+
+/// Drop cached files that are not `live`, and downloads that were given up. Returns the size of
+/// everything that is left.
+///
+/// Recent files stay either way: another process may be downloading them, or may know of a newer
+/// snapshot and be about to open them.
+pub(super) fn prune(cache: &Path, live: impl Fn(&str) -> bool) -> HashMap<String, u64> {
+    let mut left = HashMap::new();
+    for entry in std::fs::read_dir(cache).into_iter().flatten().flatten() {
+        let Ok(file) = entry.metadata() else {
             continue;
         };
-        if !live.contains(blob) {
-            let _ = std::fs::remove_file(entry.path());
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let age = file.modified().ok().and_then(|at| at.elapsed().ok());
+        let recent = age.is_none_or(|age| age < IN_USE);
+        if file.is_dir() {
+            continue;
+        }
+        if live(&name) || recent || std::fs::remove_file(entry.path()).is_err() {
+            left.insert(name, file.len());
         }
     }
+    left
 }
 
 struct DepotFile {
@@ -394,5 +413,32 @@ impl Directory for DepotDirectory {
     fn acquire_lock(&self, _: &Lock) -> Result<DirectoryLock, LockError> {
         // Published files never change, so readers have nothing to lock out.
         Ok(DirectoryLock::from(Box::new(())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pruning_spares_what_another_process_may_be_about_to_use() {
+        let cache = tempfile::tempdir().unwrap();
+        let write = |name: &str, age: Duration| {
+            let file = std::fs::File::create(cache.path().join(name)).unwrap();
+            file.set_len(7).unwrap();
+            let at = std::time::SystemTime::now() - age;
+            file.set_modified(at).unwrap();
+        };
+        for name in ["live-0-7", "dead-0-7", ".tmpGivenUp"] {
+            write(name, 2 * IN_USE);
+        }
+        for name in ["newer-0-7", ".tmpInProgress"] {
+            write(name, Duration::ZERO);
+        }
+        std::fs::create_dir(cache.path().join("vectors")).unwrap();
+        let left = prune(cache.path(), |name| name == "live-0-7");
+        let expected = ["live-0-7", "newer-0-7", ".tmpInProgress"];
+        assert_eq!(left, expected.map(|name| (name.to_string(), 7)).into());
+        assert!(cache.path().join("vectors").is_dir());
     }
 }

@@ -13,7 +13,7 @@ use memex_depot::{FOLDS, FileSpan};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use tantivy::directory::OwnedBytes;
@@ -48,6 +48,28 @@ impl Remote {
                 span.offset..span.offset + span.bytes,
             ),
             Contents::Loaded(bytes) => Ok(bytes.clone()),
+        }
+    }
+
+    /// At most the first `bytes` of the contents.
+    pub fn read_start(&self, client: &DepotClient, bytes: u64) -> Result<Vec<u8>> {
+        match &self.contents {
+            Contents::Stored(span) => client.read(
+                &self.machine,
+                &span.blob,
+                span.offset..span.offset + span.bytes.min(bytes),
+            ),
+            Contents::Loaded(contents) => {
+                Ok(contents[..contents.len().min(bytes as usize)].to_vec())
+            }
+        }
+    }
+
+    /// Where the contents are, unless they came with an archive and are in memory.
+    pub fn span(&self) -> Option<&FileSpan> {
+        match &self.contents {
+            Contents::Stored(span) => Some(span),
+            Contents::Loaded(_) => None,
         }
     }
 }
@@ -102,8 +124,12 @@ pub(super) fn items(
     Ok(items)
 }
 
-/// The contents of `items`, in order, kept on disk for the next time.
-pub(super) fn read_cached(depot: &Depot, items: &[Remote]) -> Result<Vec<OwnedBytes>> {
+/// The contents of `items`, in order, kept on disk in `cache` for the next time.
+pub(super) fn read_cached(
+    depot: &Depot,
+    cache: &Path,
+    items: &[Remote],
+) -> Result<Vec<OwnedBytes>> {
     let stored: Vec<_> = items
         .iter()
         .filter_map(|item| match &item.contents {
@@ -111,7 +137,7 @@ pub(super) fn read_cached(depot: &Depot, items: &[Remote]) -> Result<Vec<OwnedBy
             Contents::Loaded(_) => None,
         })
         .collect();
-    let mut stored = cached_files(&depot.client, &depot.cache, &stored)?.into_iter();
+    let mut stored = cached_files(&depot.client, cache, &stored)?.into_iter();
     items
         .iter()
         .map(|item| match &item.contents {
@@ -125,7 +151,7 @@ pub(super) fn read_cached(depot: &Depot, items: &[Remote]) -> Result<Vec<OwnedBy
 pub(super) fn trusted_edits(depot: &Depot) -> Result<Vec<SessionEdit>> {
     let items = items(depot, |_, trusted, kind| trusted && kind == EDITS)?;
     let mut edits = Vec::new();
-    for (item, bytes) in items.iter().zip(read_cached(depot, &items)?) {
+    for (item, bytes) in items.iter().zip(read_cached(depot, &depot.cache, &items)?) {
         edits.extend(data::decode::<SessionEdit>(&item.machine, &bytes)?);
     }
     Ok(edits)
@@ -273,7 +299,11 @@ impl Published {
         };
         // Download before taking the write lock.
         let mut edits = Vec::new();
-        for (item, bytes) in self.edits.iter().zip(read_cached(depot, &self.edits)?) {
+        for (item, bytes) in self
+            .edits
+            .iter()
+            .zip(read_cached(depot, &depot.cache, &self.edits)?)
+        {
             edits.push(data::decode::<SessionEdit>(&item.machine, &bytes)?);
         }
         let mut downloaded = Downloaded::new();
@@ -494,7 +524,6 @@ mod tests {
     use super::*;
     use crate::session_meta::TAG;
     use memex_depot::Head;
-    use std::path::Path;
     use std::sync::Arc;
 
     fn records<T: serde::Serialize>(records: &[T]) -> Vec<u8> {
