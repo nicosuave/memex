@@ -143,6 +143,9 @@ impl Proxy {
 
 struct Machine {
     name: String,
+    /// Its depot's address and whether its token may publish, for removing it at the end.
+    depot: String,
+    publishes: bool,
     home: Arc<TempDir>,
     root: PathBuf,
 }
@@ -180,7 +183,13 @@ impl Machine {
             ),
         )
         .unwrap();
-        Self { name, home, root }
+        Self {
+            name,
+            depot: depot.url.clone(),
+            publishes: scope != "read",
+            home,
+            root,
+        }
     }
 
     fn configure(&self, change: impl Fn(String) -> String) {
@@ -356,8 +365,20 @@ impl Machine {
 impl Drop for Machine {
     /// An external depot outlives the test, so leave nothing for the next run to find.
     fn drop(&mut self) {
-        if std::env::var_os("MEMEX_TEST_DEPOT_URL").is_some() {
-            let _ = self.try_run(&["sync", "remove", &self.name]);
+        if std::env::var_os("MEMEX_TEST_DEPOT_URL").is_none() || !self.publishes {
+            return;
+        }
+        // A test may have put a proxy in between, which is gone by now.
+        self.configure(|config| {
+            let lines = config.lines().map(|line| match line.starts_with("url = ") {
+                true => format!("url = {:?}\n", self.depot),
+                false => format!("{line}\n"),
+            });
+            lines.collect()
+        });
+        let removed = self.try_output(&["sync", "remove", &self.name]);
+        if !std::thread::panicking() {
+            removed.expect("remove the machine from the shared depot");
         }
     }
 }
