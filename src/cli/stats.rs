@@ -17,6 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 struct StatsReport {
     index: String,
     documents: usize,
+    segments: usize,
+    /// Segments whose records `memex index compact --recompress` would shrink.
+    lz4_segments: usize,
     vectors: VectorStats,
     vector_backfill: Option<BackfillStatus>,
     memory: MemoryStats,
@@ -87,6 +90,8 @@ fn build_report(paths: &Paths) -> Result<StatsReport> {
     Ok(StatsReport {
         index: paths.index.display().to_string(),
         documents: index.doc_count()?,
+        segments: index.segment_count()?,
+        lz4_segments: index.segments_to_recompress()?.len(),
         vectors: read_vector_stats(&paths.vectors)?,
         vector_backfill: vector_backfill::status(paths)?,
         memory: MemoryStats {
@@ -133,6 +138,14 @@ fn build_report(paths: &Paths) -> Result<StatsReport> {
 fn print_report(report: &StatsReport, out: &mut impl Write) -> Result<()> {
     writeln!(out, "index: {}", report.index)?;
     writeln!(out, "documents: {}", report.documents)?;
+    if report.lz4_segments > 0 {
+        writeln!(
+            out,
+            "record compression: LZ4 in {} of {} segments; `memex index compact --recompress` \
+             makes them smaller, but Memex 0.41 and older cannot open the result",
+            report.lz4_segments, report.segments
+        )?;
+    }
     if let Some(status) = &report.vector_backfill {
         writeln!(out, "{}", status.line())?;
     }
@@ -273,6 +286,35 @@ mod tests {
         assert!(!stats.exists);
         assert_eq!(stats.count, 0);
         assert_eq!(stats.dimensions, None);
+    }
+
+    #[test]
+    fn stats_suggest_recompression_only_while_lz4_segments_remain() {
+        let publish = |settings: Option<tantivy::IndexSettings>| {
+            let temp = TempDir::new().unwrap();
+            let paths = Paths::new(Some(temp.path().to_path_buf())).unwrap();
+            let mut index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
+            if let Some(settings) = settings {
+                *index.index.settings_mut() = settings;
+            }
+            let mut writer = index.writer().unwrap();
+            writer
+                .add_document(tantivy::TantivyDocument::default())
+                .unwrap();
+            writer.commit().unwrap();
+            writer.wait_merging_threads().unwrap();
+            index.publish_generation().unwrap();
+            let report = build_report(&paths).unwrap();
+            let mut text = Vec::new();
+            print_report(&report, &mut text).unwrap();
+            (report.lz4_segments, String::from_utf8(text).unwrap())
+        };
+        let (lz4_segments, text) = publish(Some(tantivy::IndexSettings::default()));
+        assert_eq!(lz4_segments, 1);
+        assert!(text.contains("LZ4 in 1 of 1 segments"), "{text}");
+        let (lz4_segments, text) = publish(None);
+        assert_eq!(lz4_segments, 0);
+        assert!(!text.contains("LZ4"), "{text}");
     }
 
     #[test]

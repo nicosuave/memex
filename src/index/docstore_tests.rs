@@ -1,6 +1,7 @@
 use super::compaction::MIN_RECLAIM_BYTES;
 use super::reclaim_backoff::ReclaimRule;
 use super::*;
+use tantivy::directory::OwnedBytes;
 
 fn record(doc_id: u64, text: &str, tool_output: Option<&str>) -> Record {
     Record {
@@ -270,4 +271,121 @@ fn background_compaction_reclaims_a_large_deleted_segment() {
         index.segment_bytes(&segments[0]).unwrap()
     };
     assert!(bytes(&current) * 10 < bytes(&base));
+}
+
+/// Reads an index the way object storage serves it, and remembers the ranges of store files.
+#[derive(Clone, Debug)]
+struct RangeReads {
+    inner: Arc<dyn Directory>,
+    store_reads: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+#[derive(Debug)]
+struct RangeFile {
+    inner: Arc<dyn FileHandle>,
+    reads: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+impl tantivy::HasLen for RangeFile {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl FileHandle for RangeFile {
+    fn read_bytes(&self, range: std::ops::Range<usize>) -> io::Result<OwnedBytes> {
+        self.reads.lock().unwrap().push(range.len());
+        self.inner.read_bytes(range)
+    }
+}
+
+impl Directory for RangeReads {
+    fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        let inner = self.inner.get_file_handle(path)?;
+        if path.extension().is_none_or(|kind| kind != "store") {
+            return Ok(inner);
+        }
+        Ok(Arc::new(RangeFile {
+            inner,
+            reads: self.store_reads.clone(),
+        }))
+    }
+    fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+        self.inner.exists(path)
+    }
+    fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+        self.inner.atomic_read(path)
+    }
+    fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+        self.inner.delete(path)
+    }
+    fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+        self.inner.open_write(path)
+    }
+    fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.inner.atomic_write(path, data)
+    }
+    fn sync_directory(&self) -> io::Result<()> {
+        self.inner.sync_directory()
+    }
+    fn watch(&self, callback: WatchCallback) -> tantivy::Result<WatchHandle> {
+        self.inner.watch(callback)
+    }
+    fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
+        self.inner.acquire_lock(lock)
+    }
+}
+
+#[test]
+fn a_record_is_one_small_range_read_with_either_codec() {
+    const RECORD_BYTES: usize = 2_000;
+    let temp = tempfile::tempdir().unwrap();
+    // Text that barely compresses, so that a range's size says how many blocks it covers.
+    let mut state = 1u64;
+    let mut noise = || -> String {
+        (0..RECORD_BYTES)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                char::from(b'!' + (state >> 33) as u8 % 90)
+            })
+            .collect()
+    };
+    let records: Vec<Record> = (0..400).map(|id| record(id, &noise(), None)).collect();
+    let (old, new) = records.split_at(200);
+    publish_lz4(temp.path(), old);
+    recompress(temp.path());
+    let mixed = publish(temp.path(), |index| {
+        *index.index.settings_mut() = IndexSettings::default();
+        append(index, new);
+    });
+    assert_eq!(mixed.segment_count().unwrap(), 2);
+    assert_eq!(mixed.segments_to_recompress().unwrap().len(), 1);
+
+    let generation = resolve_current_generation(temp.path()).unwrap();
+    let store_reads = Arc::<std::sync::Mutex<Vec<usize>>>::default();
+    let index = Index::open(RangeReads {
+        inner: Arc::from(storage::open_directory(temp.path(), &generation).unwrap()),
+        store_reads: store_reads.clone(),
+    })
+    .unwrap();
+    let searcher = index.reader().unwrap().searcher();
+    for want in [&old[0], &old[120], &new[70], &new[199]] {
+        let by_id = TermQuery::new(
+            Term::from_field_u64(mixed.fields.doc_id, want.doc_id),
+            IndexRecordOption::Basic,
+        );
+        let found = searcher.search(&by_id, &TopDocs::with_limit(1)).unwrap();
+        store_reads.lock().unwrap().clear();
+        let doc = searcher.doc::<TantivyDocument>(found[0].1).unwrap();
+        assert_eq!(record_from_doc(&mixed.fields, &doc).text, want.text);
+        let reads = store_reads.lock().unwrap().clone();
+        assert_eq!(reads.len(), 1, "record {}: {reads:?}", want.doc_id);
+        assert!(
+            reads[0] <= DOCSTORE_BLOCK_BYTES + 2 * RECORD_BYTES,
+            "record {}: {reads:?}",
+            want.doc_id
+        );
+    }
 }
