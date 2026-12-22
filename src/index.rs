@@ -1717,6 +1717,34 @@ impl SearchIndex {
         Ok(searcher.search(query.as_ref(), &DocIdCollector)?)
     }
 
+    /// Where the records that pass the filters are stored, without reading them.
+    pub(crate) fn addresses_matching_filters(
+        &self,
+        options: &QueryOptions,
+    ) -> Result<HashSet<DocAddress>> {
+        let searcher = self.reader()?.searcher();
+        let mut filters = options.clone();
+        filters.query.clear();
+        // A scope can name thousands of sessions. Looking each up is slow over the network, so
+        // compare columns instead where every segment has them.
+        let mut columns = true;
+        for segment in searcher.segment_readers() {
+            for field in ["source", "session_id", "source_path"] {
+                columns &= segment.fast_fields().str(field)?.is_some();
+            }
+        }
+        let scope = filters.session_scope.take_if(|_| columns);
+        let query = build_query(&self.fields, &filters, &self.index)?;
+        if self.remote {
+            remote::warm_query(&searcher, &[query.as_ref()])?;
+        }
+        let inner = tantivy::collector::DocSetCollector;
+        Ok(match scope.as_deref() {
+            Some(scopes) => searcher.search(query.as_ref(), &ScopedCollector { inner, scopes })?,
+            None => searcher.search(query.as_ref(), &inner)?,
+        })
+    }
+
     pub fn records_by_session_id(&self, session_id: &str) -> Result<Vec<Record>> {
         let reader = self.reader()?;
         let searcher = reader.searcher();

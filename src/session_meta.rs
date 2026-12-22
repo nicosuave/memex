@@ -225,7 +225,17 @@ pub struct SessionMetaStore {
 impl SessionMetaStore {
     pub fn open(state_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(state_dir)?;
-        let conn = Connection::open(session_meta_path(state_dir))?;
+        Self::open_file(&session_meta_path(state_dir))
+    }
+
+    /// The assignments in a copy of other machines' session lists. They are in the same file as
+    /// the sessions, so that both change at once.
+    pub(crate) fn open_catalog(state_dir: &Path) -> Result<Self> {
+        Self::open_file(&crate::analytics::analytics_path(state_dir))
+    }
+
+    fn open_file(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         create_tables(&conn, "main")?;
         Ok(Self { conn })
@@ -467,7 +477,7 @@ pub(crate) fn apply_synced(
     request: &AssignmentRequest,
 ) -> Result<AssignmentReport> {
     let source = indexed_source(catalog, request)?;
-    let shown = SessionMetaStore::open(&catalog.state)?;
+    let shown = SessionMetaStore::open_catalog(&catalog.state)?;
     let mut changed = Vec::new();
     if request.action != AssignmentAction::Inspect {
         let own = SessionMetaStore::open(&paths.state)?;

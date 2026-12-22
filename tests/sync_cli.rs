@@ -898,6 +898,50 @@ fn a_sandbox_can_only_edit_its_own_sessions() {
 }
 
 #[test]
+fn readers_agree_on_tags_whatever_they_saw_before() {
+    let depot = Depot::start();
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    let copy = Machine::new(&depot, "copy", "push", REDACTED);
+    let laptop = Machine::new(&depot, "laptop", "full", REDACTED);
+    let warm = Machine::new(&depot, "warm", "read", REDACTED);
+    author.say("chi", 1, "written by the author");
+    author.push();
+    author.run(&["session", "tag", "add", "chi", "boxed"]);
+    author.push();
+    let of = |machine: &Machine| (machine.id(), "chi".to_string());
+    let check = |tag: &str, expected: &[(String, String)]| {
+        let fresh = Machine::new(&depot, "fresh", "read", REDACTED);
+        for reader in [&warm, &fresh] {
+            assert_eq!(reader.sessions(&["--tag", tag]), expected, "{tag}");
+            // Asking for one machine does not change which tags count.
+            let listed = ["sessions", "--machine", &author.id(), "--tag", tag];
+            let listed = reader.run(&[&listed[..], &["--format", "jsonl"]].concat());
+            assert_eq!(listed.len(), usize::from(!expected.is_empty()), "{tag}");
+        }
+    };
+    check("boxed", &[of(&author)]);
+
+    // Once another machine has the session, it may not be the author's to tag.
+    copy.say("chi", 1, "the same session elsewhere");
+    copy.push();
+    check("boxed", &[]);
+
+    // A trusted machine's tag stays, whoever has the session.
+    laptop.push();
+    let tag = ["session", "tag", "add", "chi", "kept", "--machine"];
+    laptop.run(&[&tag[..], &[&author.id()]].concat());
+    laptop.push();
+    let mut both = [of(&author), of(&copy)];
+    both.sort();
+    check("kept", &both);
+    check("boxed", &[]);
+
+    copy.run(&["sync", "remove", &copy.name]);
+    check("kept", &[of(&author)]);
+    check("boxed", &[of(&author)]);
+}
+
+#[test]
 fn a_session_two_machines_share_survives_the_removal_of_either() {
     let depot = Depot::start();
     let reader = Machine::new(&depot, "reader", "read", REDACTED);
@@ -1322,6 +1366,95 @@ fn searches_by_meaning_cover_other_machines() {
     check();
     reader.run(&["sync", "fold", "--min-machines", "2", "--idle-minutes", "0"]);
     check();
+}
+
+/// Passes requests on to a depot, and counts the bytes of blobs and of everything else it returns.
+fn counting_proxy(depot: &Depot) -> (Depot, Arc<Mutex<(usize, usize)>>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.server_addr());
+    let sent = Arc::new(Mutex::new((0, 0)));
+    let (target, counted) = (depot.url.clone(), sent.clone());
+    std::thread::spawn(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        for request in server.incoming_requests() {
+            let mut forwarded = agent.get(format!("{target}{}", request.url()));
+            for header in request.headers() {
+                let name = header.field.as_str().as_str();
+                if ["authorization", "range"].contains(&name.to_lowercase().as_str()) {
+                    forwarded = forwarded.header(name, header.value.as_str());
+                }
+            }
+            let mut response = forwarded.call().unwrap();
+            let status = response.status().as_u16();
+            let body = response.body_mut().read_to_vec().unwrap();
+            {
+                let mut sent = counted.lock().unwrap();
+                if request.url().contains("/blobs/") {
+                    sent.0 += body.len();
+                } else {
+                    sent.1 += body.len();
+                }
+            }
+            let answer = tiny_http::Response::from_data(body).with_status_code(status);
+            let _ = request.respond(answer);
+        }
+    });
+    let proxy = Depot {
+        url,
+        secret: depot.secret.clone(),
+        server: None,
+        _turn: None,
+    };
+    (proxy, sent)
+}
+
+#[test]
+fn a_search_by_meaning_finds_what_its_filters_leave_and_downloads_it_once() {
+    let depot = Depot::start();
+    let model = format!(
+        "embeddings = \"remote\"\nmodel = \"topics\"\nembedding_base_url = {:?}\n{REDACTED}",
+        embedding_server()
+    );
+    let (proxy, sent) = counting_proxy(&depot);
+    let reader = Machine::new(&proxy, "reader", "read", &model);
+    let author = Machine::new(&depot, "author", "push", &model);
+    // More records than any fixed number of candidates are nearer than the one asked for.
+    for number in 0..2100 {
+        author.record(
+            "omicron",
+            json!({
+                "type": "user",
+                "uuid": format!("omicron-{number}"),
+                "parentUuid": Value::Null,
+                "sessionId": "omicron",
+                "isSidechain": false,
+                "cwd": "/srv/only-on-that-machine",
+                "timestamp": format!("2026-07-26T17:{:02}:{:02}Z", number / 60, number % 60),
+                "message": { "content": format!("postgres note {number}") }
+            }),
+        );
+    }
+    author.reply("pi", 2, "choosing a palette", 5);
+    author.output(&["index"]);
+    author.output(&["index", "embed"]);
+    author.push();
+    let search = ["database", "--semantic", "--machine", "sync"];
+    let assistant = [&search[..], &["--role", "assistant"]].concat();
+    let expected = [(author.id(), "choosing a palette".to_string())];
+    let measure = |args: &[&str]| {
+        *sent.lock().unwrap() = (0, 0);
+        let hits = reader.hits(args);
+        (hits, *sent.lock().unwrap())
+    };
+    let (_, first) = measure(&search);
+    let (_, repeated) = measure(&search);
+    eprintln!("(blob, other) bytes: first {first:?}, repeated {repeated:?}");
+    let (found, _) = measure(&assistant);
+    assert_eq!((found, repeated.0), (expected.to_vec(), 0));
+    assert!(first.0 > 2100 * 3, "{first:?}");
 }
 
 #[test]

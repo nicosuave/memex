@@ -173,7 +173,15 @@ is an edit: which session, which tag or project, what it became, and when. Remov
 edit too. For each tag and project the latest edit wins, so machines can merge edits in any order
 and agree. A machine with a `full` token first takes over the other trusted machines' edits, then
 publishes all it knows. The depot records which heads came from such a token. Edits from any other
-machine count only for sessions that no other machine has.
+machine count only for sessions that no other machine has, not even as the parent of one of its
+own. The depot cannot tell which of two machines had a session first, so while both publish it,
+neither can tag it without a `full` token. Which edits count depends only on what the depot holds:
+not on what a reader saw before, or on which machine it asks for.
+
+**Reading session lists.** A reader keeps the other machines' session lists and the edits that
+count in one local database, and downloads only the pieces that changed. Sessions and edits are
+replaced in one transaction, so processes that read at the same time always find a complete copy,
+as one of them asked for it.
 
 **Usage** is priced by the machine that measured it, before adding up, because some models charge
 more for large requests. A newer price list on the reading machine does not change it.
@@ -182,6 +190,13 @@ The depot never opens an index. It checks tokens, stores objects, and serves byt
 Searches run on the machine that asks. It reads the ranges it needs in parallel, then uses the
 same ranking as a local search. Columns that every query reads are cached on its disk; they never
 go stale, because blobs never change.
+
+**Searching by meaning** compares the query with every published embedding, so it needs all of
+them: about 390 MB for a million embeddings of 384 dimensions. The first such search downloads
+them, and later ones only what changed. Up to 512 MB are kept on disk. Embeddings beyond that are
+downloaded for each search and never written, because swapping them in and out would wear out the
+disk and save nothing. Filters are applied before comparing, so a filtered search finds the
+nearest of all records that pass.
 
 **Writes.** A small push is two objects: one blob and one head. Segments of 8 MiB or more get a
 blob each. A push with nothing new writes nothing.
