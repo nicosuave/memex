@@ -236,15 +236,40 @@ fn expect(path: &str, answer: Answer, status: u16) -> Result<Vec<u8>> {
     ))
 }
 
-/// Retry what a repeat can fix: lost connections, rate limits and server errors.
+/// Retry what a repeat can fix: lost connections, timeouts, rate limits and server errors.
 fn retrying(attempt: impl Fn() -> Result<Answer>) -> Result<Answer> {
     let mut wait = Duration::from_millis(250);
     for _ in 1..ATTEMPTS {
         match attempt() {
-            Ok(answer) if answer.status != 429 && answer.status < 500 => return Ok(answer),
+            Ok(answer) if ![408, 429].contains(&answer.status) && answer.status < 500 => {
+                return Ok(answer);
+            }
             _ => std::thread::sleep(wait),
         }
         wait *= 3;
     }
     attempt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn only_what_a_repeat_can_fix_is_retried() {
+        for (status, tries) in [(408, 2), (429, 2), (503, 2), (403, 1), (409, 1)] {
+            let tried = Cell::new(0);
+            let answer = retrying(|| {
+                tried.set(tried.get() + 1);
+                let status = if tried.get() == 1 { status } else { 200 };
+                Ok(Answer {
+                    status,
+                    body: Vec::new(),
+                })
+            });
+            let expected = if tries == 1 { status } else { 200 };
+            assert_eq!((answer.unwrap().status, tried.get()), (expected, tries));
+        }
+    }
 }
