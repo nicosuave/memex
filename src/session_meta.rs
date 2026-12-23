@@ -8,7 +8,7 @@
 //!
 //! Each row is the latest edit of one tag or of the project, with its time. Removing a tag is an
 //! edit too. Stores of different machines can therefore be merged in any order, any number of
-//! times, and agree: for every tag and project, the latest edit wins. See docs/sync.md.
+//! times, and agree: for every tag and project, the latest edit wins. See docs/sync-internals.md.
 use crate::config::Paths;
 use crate::machine::LOCAL_MACHINE_ID;
 use crate::types::SourceKind;

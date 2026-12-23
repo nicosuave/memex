@@ -287,6 +287,63 @@ jobs:
             "$MEMEX_TEST_DEPOT_URL/v1/health" || { cat "$RUNNER_TEMP/wrangler.log"; exit 1; }
           mbx test --locked --test sync_cli
 
+  # The same tests again, with the depot in a container and its objects in a bucket.
+  depot-s3:
+    # As for releases: what a newer Ubuntu builds needs a newer glibc than the image has.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      s3:
+        image: rustfs/rustfs:1.0.4
+        ports: ["4790:9000"]
+        env:
+          RUSTFS_VOLUMES: /data
+          RUSTFS_ADDRESS: :9000
+          RUSTFS_ACCESS_KEY: memex-test
+          RUSTFS_SECRET_KEY: memex-test-secret
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      AWS_ACCESS_KEY_ID: memex-test
+      AWS_SECRET_ACCESS_KEY: memex-test-secret
+      AWS_REGION: us-east-1
+      AWS_ENDPOINT_URL_S3: http://127.0.0.1:4790
+      MEMEX_DEPOT_SECRET: 0123456789abcdef0123456789abcdef
+      MEMEX_DEPOT_DATA: s3://depot-test/some/prefix
+      MEMEX_TEST_DEPOT_URL: http://127.0.0.1:4791
+      PORT: "4791"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Boxington
+        uses: jdx/mr-boxington-action@a20e1ffcd962370fb2b6045c13b7b349f7b03386
+        with:
+          version: 1.11.0
+          cache-generation: depot-s3-v1
+
+      - name: Build the sync tests
+        run: mbx test --locked --test sync_cli --no-run
+
+      - name: Start the depot
+        run: |
+          aws s3 mb s3://depot-test
+          mkdir "$RUNNER_TEMP/release"
+          cp target/debug/memex "$RUNNER_TEMP/release/"
+          docker buildx build --load -t memex-depot \
+            --build-context release="$RUNNER_TEMP/release" deploy/container
+          docker run -d --name depot --network host \
+            -e PORT -e MEMEX_DEPOT_DATA -e MEMEX_DEPOT_SECRET -e AWS_ACCESS_KEY_ID \
+            -e AWS_SECRET_ACCESS_KEY -e AWS_REGION -e AWS_ENDPOINT_URL_S3 memex-depot
+          curl --fail --silent --retry 30 --retry-delay 1 --retry-all-errors \
+            "$MEMEX_TEST_DEPOT_URL/v1/health" || { docker logs depot; exit 1; }
+
+      - name: Run the sync tests against it
+        run: mbx test --locked --test sync_cli
+
   # Build this checkout with the live core formula and the DuckDB dependency
   # change prepared for the next Homebrew release update.
   homebrew-core:

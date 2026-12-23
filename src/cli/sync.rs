@@ -63,8 +63,9 @@ enum SyncCommand {
         #[arg(long)]
         data: Option<PathBuf>,
     },
-    /// Host a depot over a directory
+    /// Host a depot over a directory or an S3 bucket
     Serve {
+        /// Directory to keep everything in, or `s3://bucket/prefix` with the usual AWS_* variables
         #[arg(long)]
         data: PathBuf,
         #[arg(long, default_value = "127.0.0.1:4711")]

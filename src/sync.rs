@@ -3,6 +3,7 @@
 //! This machine already keeps its index as immutable segments, so publishing is copying the
 //! files the depot does not have yet, and searching is reading those files in place.
 
+mod bucket;
 mod client;
 mod data;
 mod directory;

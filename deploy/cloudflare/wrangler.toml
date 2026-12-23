@@ -1,7 +1,4 @@
-# Deploy:
-#   wrangler r2 bucket create memex-depot
-#   wrangler secret put MEMEX_DEPOT_SECRET     (at least 32 characters, e.g. openssl rand -hex 32)
-#   wrangler deploy
+# How to deploy this is in docs/sync.md.
 name = "memex-depot"
 main = "build/worker/shim.mjs"
 compatibility_date = "2026-11-01"
