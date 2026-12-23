@@ -41,8 +41,8 @@ if ! "$CLI" projects --help >/dev/null 2>&1 || ! "$CLI" machines --help >/dev/nu
   echo "This app requires a Memex CLI with projects, machines, and activity commands. Build this checkout's CLI and set MEMEX_CLI to it." >&2
   exit 1
 fi
-swift build --package-path "$ROOT" -c "$CONFIGURATION" "${SWIFT_ARGS[@]}" --product Memex --force-resolved-versions
-BIN_DIR=$(swift build --package-path "$ROOT" -c "$CONFIGURATION" "${SWIFT_ARGS[@]}" --show-bin-path)
+"$ROOT/scripts/swiftpm.sh" build -c "$CONFIGURATION" "${SWIFT_ARGS[@]}" --product Memex --force-resolved-versions
+BIN_DIR=$("$ROOT/scripts/swiftpm.sh" build -c "$CONFIGURATION" "${SWIFT_ARGS[@]}" --show-bin-path)
 
 # This directory contains only generated bundle output.
 rm -rf "$APP"

@@ -53,4 +53,6 @@ mod windows;
 pub mod vector_transfer;
 
 #[cfg(test)]
+mod test_model_cache;
+#[cfg(test)]
 pub mod test_support;

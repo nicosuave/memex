@@ -3,18 +3,17 @@ use serde_json::json;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MCP_PROTOCOL: &str = "2025-11-25";
 
-/// Model cache every child shares: the checkout's ignored `.fastembed_cache`, which the
-/// unit tests also download into. Only the first use on a machine downloads a model.
-fn shared_model_cache() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(".fastembed_cache")
-}
+/// Model cache every child shares with the unit tests. Only the first use on a machine
+/// downloads a model.
+#[path = "../src/test_model_cache.rs"]
+mod test_model_cache;
 
 /// Download `bge` into the shared cache once, before an embedding test starts its
 /// deadlines. Concurrent first downloads would fail: hf-hub gives up on another
@@ -22,6 +21,7 @@ fn shared_model_cache() -> PathBuf {
 fn warm_shared_model_cache() {
     static WARM: OnceLock<()> = OnceLock::new();
     WARM.get_or_init(|| {
+        let _downloading = test_model_cache::lock();
         let dirs = TestDirs::new();
         dirs.write_config("auto_index_on_search = false\n");
         std::fs::write(
@@ -94,7 +94,7 @@ impl ChildGuard {
             .env("HOME", dirs.home.path())
             .env("CLAUDE_CONFIG_DIR", dirs.claude.path())
             // Daemons pass their environment on to embedding workers.
-            .env("HF_HOME", shared_model_cache())
+            .env("HF_HOME", test_model_cache::directory())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
