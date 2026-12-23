@@ -1049,15 +1049,10 @@ fn check_dimensions(produced: usize, stored: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_model_cache;
     use crate::test_support::{EnvVarGuard, env_lock};
     #[cfg(feature = "cuda")]
     use tempfile::TempDir;
-
-    /// Keeps test downloads in the checkout's ignored `.fastembed_cache` rather than the
-    /// user's data root.
-    fn test_model_cache_dir() -> Option<PathBuf> {
-        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".fastembed_cache"))
-    }
 
     fn test_embedder_from_env() -> EmbedderHandle {
         let choice = std::env::var("MEMEX_MODEL")
@@ -1067,9 +1062,10 @@ mod tests {
             .expect("parse MEMEX_MODEL")
             .unwrap_or_default();
         let runtime = EmbedRuntimeConfig {
-            model_cache_dir: test_model_cache_dir(),
+            model_cache_dir: Some(test_model_cache::directory()),
             ..EmbedRuntimeConfig::from_env().expect("embedding runtime from env")
         };
+        let _downloading = test_model_cache::lock();
         EmbedderHandle::with_model_and_runtime(&choice, &runtime).expect("failed to init embedder")
     }
 
@@ -1257,7 +1253,7 @@ mod tests {
         let runtime = EmbedRuntimeConfig {
             execution_provider: ExecutionProviderChoice::CoreML,
             compute_units: Some("gpu".to_string()),
-            model_cache_dir: test_model_cache_dir(),
+            model_cache_dir: Some(test_model_cache::directory()),
             ..EmbedRuntimeConfig::default()
         };
         let mut embedder =
