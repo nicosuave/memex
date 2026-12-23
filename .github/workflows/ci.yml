@@ -289,7 +289,8 @@ jobs:
 
   # The same tests again, with the depot in a container and its objects in a bucket.
   depot-s3:
-    runs-on: ubuntu-latest
+    # As for releases: what a newer Ubuntu builds needs a newer glibc than the image has.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       s3:

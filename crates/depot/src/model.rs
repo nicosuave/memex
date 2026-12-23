@@ -17,7 +17,7 @@ pub fn part_len(bytes: u64, part: u64) -> u64 {
 ///
 /// Only that head may start using it, and later ones only keep what their predecessor used. Once
 /// that generation exists, a blob its newest head does not use can therefore never be used
-/// again, however old the information of whoever deletes it is. See "Cleanup" in docs/sync.md.
+/// again, however old the information of whoever deletes it is. See "Cleanup" in docs/sync-internals.md.
 pub fn blob_name(generation: u64, contents: &str) -> String {
     format!("{generation}-{contents}")
 }

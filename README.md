@@ -337,7 +337,7 @@ destination can reproduce the original session's behavior.
 | [Projects and tags](docs/projects.md) | Project assignments, tags, inheritance, storage |
 | [Background indexing and Web UI](docs/daemon.md) | Services, browser authentication, index cleanup |
 | [Multiple machines](docs/machines.md) | SSH setup, remote reads, batch retrieval |
-| [Sync](docs/sync.md) | Search other machines and sandboxes through a self-hosted, Modal or Cloudflare depot |
+| [Sync](docs/sync.md) | Search other machines and sandboxes through a depot on Cloudflare, your own server or any container host |
 | [MCP server](docs/mcp.md) | Transports, authentication, client setup, retrieval tools |
 | [Token usage](docs/usage.md) | Counters, pricing, cache estimates, Hermes coverage |
 | [herdr integration](docs/herdr.md) | Installation, actions, key bindings |
