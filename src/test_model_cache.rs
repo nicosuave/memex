@@ -18,7 +18,8 @@ fn build_cache_root(setting: Option<OsString>, caches: Option<&Path>) -> Option<
         return Some(root);
     }
     let shared = caches?.join("mdnb");
-    Some(if shared.is_dir() {
+    // A link whose drive is missing still counts, so tests stop instead of writing elsewhere.
+    Some(if shared.is_dir() || shared.is_symlink() {
         shared
     } else {
         shared.with_file_name("memex-build")
@@ -56,6 +57,13 @@ fn one_setting_or_the_user_cache_directory_holds_test_models() {
     assert_eq!(root(Some("")), caches.path().join("memex-build"));
     std::fs::create_dir(caches.path().join("mdnb")).unwrap();
     assert_eq!(root(None), caches.path().join("mdnb"));
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir(caches.path().join("mdnb")).unwrap();
+        let missing = caches.path().join("missing drive");
+        std::os::unix::fs::symlink(missing, caches.path().join("mdnb")).unwrap();
+        assert_eq!(root(None), caches.path().join("mdnb"));
+    }
     let moved = caches.path().join("other drive");
     assert_eq!(root(moved.to_str()), moved);
     assert_eq!(build_cache_root(None, None), None);

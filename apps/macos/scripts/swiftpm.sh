@@ -16,7 +16,8 @@ fi
 CACHE_ROOT=${MEMEX_BUILD_CACHE_ROOT:-}
 if [[ -z "$CACHE_ROOT" ]]; then
   CACHE_ROOT="$HOME/Library/Caches/mdnb"
-  [[ -d "$CACHE_ROOT" ]] || CACHE_ROOT="$HOME/Library/Caches/memex-build"
+  # A link whose drive is missing still counts, so the build stops instead of writing elsewhere.
+  [[ -d "$CACHE_ROOT" || -L "$CACHE_ROOT" ]] || CACHE_ROOT="$HOME/Library/Caches/memex-build"
 fi
 if [[ "$CACHE_ROOT" != /* ]]; then
   echo "MEMEX_BUILD_CACHE_ROOT must be an absolute path: $CACHE_ROOT" >&2

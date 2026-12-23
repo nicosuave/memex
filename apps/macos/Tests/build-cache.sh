@@ -33,6 +33,15 @@ one=$(output one/memex)
 [[ -f "$one/.mdnb-scratch-last-used" ]] || fail 'Missing last use for cleanup'
 mkdir -p "$caches/mdnb"
 [[ $(output one/memex) == "$caches/mdnb/swiftpm-scratch/"* ]] || fail 'Ignored the shared cache'
+rm -r "$caches/mdnb"
+ln -s "$scratch/missing drive/mdnb" "$caches/mdnb"
+rm -r "$caches/memex-build"
+if "$scratch/one/memex/apps/macos/scripts/swiftpm.sh" build 2>/dev/null; then
+  fail 'Built with the build drive missing'
+fi
+[[ ! -e "$caches/memex-build" ]] || fail 'Wrote elsewhere with the build drive missing'
+rm "$caches/mdnb"
+
 export MEMEX_BUILD_CACHE_ROOT="$scratch/other drive"
 [[ $(output one/memex) == "$scratch/other drive/swiftpm-scratch/"* ]] || fail 'Ignored the setting'
 if MEMEX_BUILD_CACHE_ROOT=relative "$scratch/one/memex/apps/macos/scripts/swiftpm.sh" build 2>/dev/null; then
