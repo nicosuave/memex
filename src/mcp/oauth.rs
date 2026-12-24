@@ -205,13 +205,14 @@ impl OAuthServer {
         )
     }
 
-    pub(super) fn authorize_access(&self, token: &str) -> Result<bool> {
+    /// The grant behind a valid access token, or `None` when the token does not authorize.
+    pub(super) fn authorize_access(&self, token: &str) -> Result<Option<String>> {
         let hash = token_hash(token);
         let now = now_seconds()?;
         let connection = self.open_database(false)?;
         Ok(connection
             .query_row(
-                "select 1
+                "select g.id
                    from oauth_access_tokens a
                    join oauth_grants g on g.id = a.grant_id
                   where a.token_hash = ?1
@@ -220,10 +221,9 @@ impl OAuthServer {
                     and g.resource = ?3
                     and (' ' || g.scope || ' ') like '% memex:read %'",
                 params![hash.as_slice(), now, self.resource],
-                |_| Ok(()),
+                |row| row.get(0),
             )
-            .optional()?
-            .is_some())
+            .optional()?)
     }
 
     pub(super) fn router(self: Arc<Self>) -> Router {
@@ -1694,9 +1694,9 @@ mod tests {
             )
             .unwrap();
 
-        assert!(first.authorize_access(token).unwrap());
+        assert!(first.authorize_access(token).unwrap().is_some());
         let second = OAuthServer::new(&paths, "https://second.example", owner).unwrap();
-        assert!(!second.authorize_access(token).unwrap());
+        assert!(second.authorize_access(token).unwrap().is_none());
     }
 
     #[test]

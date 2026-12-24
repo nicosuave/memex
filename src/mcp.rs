@@ -9,9 +9,12 @@ use std::{
 
 use anyhow::{Result, anyhow, bail, ensure};
 use rmcp::{
-    ServerHandler, ServiceExt,
+    ErrorData as McpError, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig},
+    model::{
+        CallToolResponse, CallToolResult, CancelTaskParams, GetTaskParams, GetTaskResult,
+        Implementation, ServerCapabilities, ServerConfig, UpdateTaskParams,
+    },
     schemars::{self, JsonSchema},
     service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router,
@@ -33,6 +36,7 @@ use crate::{
 const MAX_READ_CHARS: usize = 64_000;
 mod http;
 mod oauth;
+mod tasks;
 pub use http::HttpOptions;
 const INSTRUCTIONS: &str = "Recover the smallest set of source-grounded records or memory documents that answers the question. \
 Read known record/session/memory IDs directly. Otherwise search using exact anchors first, hybrid for uncertain wording, \
@@ -53,6 +57,10 @@ struct MemexServer {
     root: Option<PathBuf>,
     workers: Arc<Semaphore>,
     tool_router: ToolRouter<Self>,
+    /// Shared by every clone, so stateless HTTP requests see the same tasks.
+    tasks: tasks::Tasks,
+    /// How long a task-eligible call may run before it answers with a task.
+    task_after: Duration,
     /// Redaction applied to every tool response before it leaves over HTTP. It also covers
     /// records indexed before index-time redaction, and remote machines' results.
     egress: Option<Arc<crate::redact::Redactor>>,
@@ -64,8 +72,15 @@ impl MemexServer {
             root,
             workers: Arc::new(Semaphore::new(4)),
             tool_router: Self::tool_router(),
+            tasks: tasks::Tasks::default(),
+            task_after: tasks::TASK_AFTER,
             egress: None,
         }
+    }
+
+    fn with_task_after(mut self, task_after: Duration) -> Self {
+        self.task_after = task_after;
+        self
     }
 
     fn with_egress_redaction(mut self, redactor: Option<Arc<crate::redact::Redactor>>) -> Self {
@@ -73,50 +88,108 @@ impl MemexServer {
         self
     }
 
+    /// Start retrieval work on a blocking thread, bounded by the shared worker semaphore.
+    fn start(
+        &self,
+        f: impl FnOnce(Option<PathBuf>) -> Result<Value> + Send + 'static,
+    ) -> tasks::AbortOnDrop {
+        let workers = self.workers.clone();
+        let root = self.root.clone();
+        let egress = self.egress.clone();
+        tasks::AbortOnDrop(tokio::spawn(async move {
+            let permit = match workers.acquire_owned().await {
+                Ok(permit) => permit,
+                Err(error) => return failure(error),
+            };
+            // Keep the permit inside the blocking task: cancelling an MCP request must
+            // not release capacity while its synchronous search/SSH work still runs.
+            let task = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                f(root)
+            });
+            match task.await {
+                Ok(Ok(value)) => redacted_success(egress.as_deref(), value),
+                Ok(Err(error)) => redacted_failure(egress.as_deref(), error),
+                Err(error) => redacted_failure(egress.as_deref(), error),
+            }
+        }))
+    }
+
     async fn blocking(
         &self,
         context: RequestContext<RoleServer>,
         f: impl FnOnce(Option<PathBuf>) -> Result<Value> + Send + 'static,
     ) -> CallToolResult {
-        // Keep the permit inside the blocking task: cancelling an MCP request must
-        // not release capacity while its synchronous search/SSH work still runs.
-        let permit = match tokio::select! {
+        let work = self.start(f);
+        self.finish(&context, work).await
+    }
+
+    /// Wait for work inline, as a call without a task does.
+    async fn finish(
+        &self,
+        context: &RequestContext<RoleServer>,
+        mut work: tasks::AbortOnDrop,
+    ) -> CallToolResult {
+        tokio::select! {
             biased;
-            _ = context.ct.cancelled() => return failure("request cancelled"),
-            permit = self.workers.clone().acquire_owned() => permit,
-        } {
-            Ok(permit) => permit,
-            Err(error) => return failure(error),
-        };
-        let root = self.root.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            f(root)
-        });
-        match tokio::select! {
-            biased;
-            _ = context.ct.cancelled() => return failure("request cancelled"),
-            result = task => result,
-        } {
-            Ok(Ok(value)) => self.success(value),
-            Ok(Err(error)) => self.failure(error),
-            Err(error) => self.failure(error),
+            _ = context.ct.cancelled() => failure("request cancelled"),
+            result = &mut work.0 => result.unwrap_or_else(|error| self.failure(error)),
         }
     }
 
-    fn success(&self, mut value: Value) -> CallToolResult {
-        if let Some(redactor) = &self.egress {
-            redactor.redact_json(&mut value);
+    /// Like [`Self::blocking`], but when the client declared the tasks extension and the
+    /// work outlasts `task_after`, answer with a task the client polls instead.
+    async fn blocking_task(
+        &self,
+        context: RequestContext<RoleServer>,
+        f: impl FnOnce(Option<PathBuf>) -> Result<Value> + Send + 'static,
+    ) -> CallToolResponse {
+        let mut work = self.start(f);
+        let owner = match tasks::owner(&context) {
+            Some(owner) if tasks::client_supports_tasks(&context) => owner,
+            _ => return self.finish(&context, work).await.into(),
+        };
+        if !self.task_after.is_zero() {
+            tokio::select! {
+                biased;
+                _ = context.ct.cancelled() => return failure("request cancelled").into(),
+                result = &mut work.0 => {
+                    return result.unwrap_or_else(|error| self.failure(error)).into();
+                }
+                _ = tokio::time::sleep(self.task_after) => {}
+            }
         }
-        CallToolResult::structured(value)
+        match self.tasks.spawn(owner, work) {
+            Ok(task) => CallToolResponse::Task(task),
+            Err(work) => self.finish(&context, work).await.into(),
+        }
+    }
+
+    #[cfg(test)]
+    fn success(&self, value: Value) -> CallToolResult {
+        redacted_success(self.egress.as_deref(), value)
     }
 
     fn failure(&self, error: impl std::fmt::Display) -> CallToolResult {
-        let message = error.to_string();
-        match &self.egress {
-            Some(redactor) => failure(redactor.redact(&message).text),
-            None => failure(message),
-        }
+        redacted_failure(self.egress.as_deref(), error)
+    }
+}
+
+fn redacted_success(egress: Option<&crate::redact::Redactor>, mut value: Value) -> CallToolResult {
+    if let Some(redactor) = egress {
+        redactor.redact_json(&mut value);
+    }
+    CallToolResult::structured(value)
+}
+
+fn redacted_failure(
+    egress: Option<&crate::redact::Redactor>,
+    error: impl std::fmt::Display,
+) -> CallToolResult {
+    let message = error.to_string();
+    match egress {
+        Some(redactor) => failure(redactor.redact(&message).text),
+        None => failure(message),
     }
 }
 
@@ -134,8 +207,8 @@ impl MemexServer {
         &self,
         Parameters(request): Parameters<SearchRequest>,
         context: RequestContext<RoleServer>,
-    ) -> CallToolResult {
-        self.blocking(context, move |root| mcp_search(root, request))
+    ) -> CallToolResponse {
+        self.blocking_task(context, move |root| mcp_search(root, request))
             .await
     }
 
@@ -279,8 +352,8 @@ impl MemexServer {
         &self,
         Parameters(request): Parameters<HydrateRequest>,
         context: RequestContext<RoleServer>,
-    ) -> CallToolResult {
-        self.blocking(context, move |root| hydrate_pages(root, request))
+    ) -> CallToolResponse {
+        self.blocking_task(context, move |root| hydrate_pages(root, request))
             .await
     }
 }
@@ -288,9 +361,43 @@ impl MemexServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for MemexServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("memex", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tasks()
+                .build(),
+        )
+        .with_server_info(Implementation::new("memex", env!("CARGO_PKG_VERSION")))
+        .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, McpError> {
+        let task = self.tasks.get(tasks::owner(&context), &request.task_id)?;
+        Ok(GetTaskResult::new(task))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.tasks.update(
+            tasks::owner(&context),
+            &request.task_id,
+            request.input_responses,
+        )
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.tasks.cancel(tasks::owner(&context), &request.task_id)
     }
 }
 
@@ -668,6 +775,14 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 /// Start MCP HTTP on a dedicated bounded runtime. This returns only after all
 /// auth, OAuth, router and listener setup has succeeded.
 pub fn spawn_http(root: Option<PathBuf>, options: HttpOptions) -> Result<BackgroundServer> {
+    spawn_http_with(root, options, tasks::TASK_AFTER)
+}
+
+fn spawn_http_with(
+    root: Option<PathBuf>,
+    options: HttpOptions,
+    task_after: Duration,
+) -> Result<BackgroundServer> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let (done_tx, done_rx) = mpsc::sync_channel(1);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -680,6 +795,7 @@ pub fn spawn_http(root: Option<PathBuf>, options: HttpOptions) -> Result<Backgro
                     options,
                     Some(ready_tx),
                     http::Shutdown::Receiver(shutdown_rx),
+                    task_after,
                 ));
                 runtime.shutdown_timeout(Duration::from_secs(1));
                 result
@@ -721,7 +837,14 @@ pub fn run(root: Option<PathBuf>, http: Option<HttpOptions>) -> Result<()> {
     let runtime = runtime()?;
     let result = runtime.block_on(async {
         if let Some(options) = http {
-            return http::run(root, options, None, http::Shutdown::Signal).await;
+            return http::run(
+                root,
+                options,
+                None,
+                http::Shutdown::Signal,
+                tasks::TASK_AFTER,
+            )
+            .await;
         }
         let service = MemexServer::new(root)
             .serve(rmcp::transport::stdio())
@@ -860,6 +983,104 @@ mod background_tests {
 
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.ends_with("memex-mcp"), "{response}");
+    }
+
+    /// One stateless HTTP request starts a task and later, separate requests read it.
+    #[test]
+    fn http_tasks_outlive_the_request_that_started_them() {
+        let root = tempfile::tempdir().expect("temporary MCP root");
+        let server = spawn_http_with(
+            Some(root.path().to_owned()),
+            options(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            Duration::ZERO,
+        )
+        .expect("start background MCP");
+        let token = std::fs::read_to_string(root.path().join("web-auth-token"))
+            .expect("bearer token")
+            .trim()
+            .to_owned();
+        let url = format!("http://{}/mcp", server.local_addr());
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("HTTP client");
+        let call = |id: u64, method: &str, params: Value, tasks: bool| {
+            let capabilities = if tasks {
+                json!({"extensions": {"io.modelcontextprotocol/tasks": {}}})
+            } else {
+                json!({})
+            };
+            let mut params = params;
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "memex-task-test", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": capabilities,
+            });
+            let mut request = client
+                .post(&url)
+                .bearer_auth(&token)
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2026-07-28")
+                .header("Mcp-Method", method);
+            // The 2026-07-28 transport names the tool, or the task, in a header.
+            if let Some(name) = params["name"].as_str().or(params["taskId"].as_str()) {
+                request = request.header("Mcp-Name", name);
+            }
+            let response = request
+                .json(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+                .send()
+                .expect("send MCP request");
+            let status = response.status();
+            let body = response.text().expect("read MCP response");
+            // Protocol errors arrive with 400; everything else must succeed.
+            assert!(
+                status == 200 || (status == 400 && body.contains("\"error\"")),
+                "{method}: {status} {body}"
+            );
+            let body = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim)
+                .rfind(|data| !data.is_empty())
+                .map(str::to_owned)
+                .unwrap_or(body);
+            serde_json::from_str::<Value>(&body).expect("JSON MCP response")
+        };
+        let hydrate = json!({
+            "name": "hydrate",
+            "arguments": {"requests": [{"session_id": "missing-session"}]},
+        });
+
+        // A client without the tasks extension still gets a plain result.
+        let plain = call(1, "tools/call", hydrate.clone(), false);
+        assert!(plain["result"].get("taskId").is_none(), "{plain}");
+        let plain_result = plain["result"]["structuredContent"].clone();
+        assert!(!plain_result.is_null(), "{plain}");
+
+        let created = call(2, "tools/call", hydrate, true);
+        assert_eq!(created["result"]["resultType"], "task", "{created}");
+        let task_id = created["result"]["taskId"]
+            .as_str()
+            .expect("task id")
+            .to_owned();
+        assert_eq!(created["result"]["ttlMs"], json!(2 * 60 * 60 * 1000));
+
+        let mut task = Value::Null;
+        for id in 3..300 {
+            task = call(id, "tasks/get", json!({"taskId": task_id}), true);
+            if task["result"]["status"] != "working" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(task["result"]["status"], "completed", "{task}");
+        assert_eq!(task["result"]["result"]["structuredContent"], plain_result);
+
+        // Reading a task needs the tasks extension, as the spec requires.
+        let refused = call(400, "tasks/get", json!({"taskId": task_id}), false);
+        assert_eq!(refused["error"]["code"], -32021, "{refused}");
+        let unknown = call(401, "tasks/get", json!({"taskId": "not-a-task"}), true);
+        assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
     }
 
     #[test]
