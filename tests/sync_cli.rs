@@ -581,7 +581,8 @@ fn environment_variables_alone_set_up_a_sandbox() {
     assert!(!pushed && said.contains("refusing to publish"), "{said}");
     assert!(reader.find("bilby").is_empty());
 
-    let (pushed, said) = push("", &[]);
+    // This only repeats the default.
+    let (pushed, said) = push("[sync]\nallow_unredacted = false\n", &[]);
     assert!(pushed, "{said}");
     let found = reader.find("bilby");
     assert_eq!(found.len(), 1);
@@ -616,12 +617,23 @@ fn a_depot_shows_this_machine_too_unless_its_local_history_is_there() {
     for machines in [&[][..], &["local", "sync"]] {
         assert_eq!(ids(machines), [local.clone(), other.clone()]);
     }
+    for overlapping in ["sync/*", &own, &other] {
+        assert_eq!(ids(&["sync", overlapping]), [own.clone(), other.clone()]);
+    }
     let sessions = laptop.sessions(&[]);
-    assert_eq!(sessions, [(own, "mu".into()), (other, "nu".into())]);
+    assert_eq!(sessions, [(own, "mu".into()), (other.clone(), "nu".into())]);
     assert_eq!(laptop.count(&[]), 2);
     assert_eq!(laptop.count(&["--query", "mulgara"]), 2);
     assert_eq!(laptop.charted("sessions", &[]), 2);
     assert_eq!(laptop.charted("tokens", &[]), 1100);
+
+    // The depot can go by another name.
+    laptop.configure(|config| {
+        format!("{config}\n[[machines]]\nid = \"archive\"\nindex = {{ type = \"depot\" }}\n")
+    });
+    assert_eq!(ids(&[]), [local, other.clone()]);
+    assert_eq!(ids(&["archive", "sync"]).len(), 2);
+    assert_eq!(ids(&["archive/*"]), [other]);
 }
 
 #[test]

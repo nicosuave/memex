@@ -42,8 +42,6 @@ use tantivy::DocAddress;
 
 /// The machine id for everything in the depot.
 pub const DEPOT_MACHINE_ID: &str = "sync";
-/// The same without what this machine published, for use next to its local history.
-pub const OTHER_MACHINES_ID: &str = "sync/*";
 
 /// Which of the machines in the depot to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,9 +56,18 @@ impl Shown {
     /// What a machine id asks for: `sync`, `sync/*` or `sync/<name>`.
     pub fn by(id: &str) -> Self {
         match id.split_once('/') {
-            _ if id == OTHER_MACHINES_ID => Self::Others,
+            Some((_, "*")) => Self::Others,
             Some((_, name)) => Self::One(name.to_string()),
             None => Self::All,
+        }
+    }
+
+    /// The machine id that asks for this, if `depot` is the one of the depot.
+    pub fn id_in(&self, depot: &str) -> String {
+        match self {
+            Self::All => depot.to_string(),
+            Self::Others => format!("{depot}/*"),
+            Self::One(name) => format!("{depot}/{name}"),
         }
     }
 }

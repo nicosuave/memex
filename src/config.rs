@@ -1340,10 +1340,11 @@ impl UserConfig {
     }
 
     /// A sandbox that is set up with `MEMEX_SYNC_*` alone has no other place to turn on the
-    /// redaction that publishing needs. Anything the settings say about it comes first.
+    /// redaction that publishing needs. Settings that turn it off, or allow publishing without
+    /// it, come first.
     pub fn redaction_is_implied(&self) -> bool {
         self.redaction.enabled.is_none()
-            && self.sync.allow_unredacted.is_none()
+            && !self.sync.allow_unredacted.unwrap_or(false)
             && self.sync.url.is_none()
             && std::env::var_os("MEMEX_SYNC_URL").is_some_and(|url| !url.is_empty())
     }

@@ -21,6 +21,7 @@ use crate::retrieval::{
     ContextOptions, ContextRelation, ContextResult, ContextSelector, canonical_record_id,
     context_records, resolve_record,
 };
+use crate::sync::{Shown, SyncTarget};
 use crate::types::{Record, SourceFilter};
 use crate::usage::{
     CacheWaste, CostMode, UsageQuery, UsageSummary, scan_usage, scan_usage_activity,
@@ -732,7 +733,7 @@ pub fn machines_supporting(
             ensure_supported(&machine, capability)?;
         }
     }
-    leave_out_what_is_local(config, &mut ids);
+    select_without_repeats(config, &mut ids);
     retain_supporting(config, &mut ids, capability);
     if ids.is_empty() {
         bail!("no default machine supports {capability}; choose one with --machine");
@@ -740,19 +741,47 @@ pub fn machines_supporting(
     Ok(ids)
 }
 
-/// Next to local history, what this machine published would show up a second time.
-fn leave_out_what_is_local(config: &UserConfig, ids: &mut Vec<String>) {
-    if !ids.iter().any(|id| id == LOCAL_MACHINE_ID) {
-        return;
-    }
-    let mut others_asked_for = false;
+/// Ask the depot for no machine twice. Whatever its ids are called, they all stand for the same
+/// one. Next to local history, what this machine published would be a repetition too, unless it
+/// is asked for by name.
+fn select_without_repeats(config: &UserConfig, ids: &mut Vec<String>) {
+    let shown = |id: &str| {
+        let is_depot = config.machine(id).is_some_and(|machine| machine.is_depot());
+        is_depot.then(|| Shown::by(id))
+    };
+    let this_machine = SyncTarget::resolve(&config.sync).map(|target| target.machine);
+    let is_this = |name: &str| this_machine.as_ref().is_ok_and(|this| this == name);
+    let asked: Vec<Shown> = ids.iter().filter_map(|id| shown(id)).collect();
+    let local = ids.iter().any(|id| id == LOCAL_MACHINE_ID);
+    let all = asked.contains(&Shown::All)
+        || asked.contains(&Shown::Others)
+            && asked
+                .iter()
+                .any(|shown| matches!(shown, Shown::One(name) if is_this(name)));
+    let widest = if all && !local {
+        Some(Shown::All)
+    } else if all || asked.contains(&Shown::Others) {
+        Some(Shown::Others)
+    } else {
+        None
+    };
+    let mut kept = Vec::new();
     ids.retain_mut(|id| {
-        if *id == crate::sync::DEPOT_MACHINE_ID
-            && config.machine(id).is_some_and(|machine| machine.is_depot())
-        {
-            *id = crate::sync::OTHER_MACHINES_ID.to_string();
+        let Some(mut shown) = shown(id) else {
+            return true;
+        };
+        match (&shown, &widest) {
+            (Shown::One(name), Some(Shown::Others)) if is_this(name) => {}
+            (_, Some(widest)) => shown = widest.clone(),
+            (_, None) => {}
         }
-        *id != crate::sync::OTHER_MACHINES_ID || !std::mem::replace(&mut others_asked_for, true)
+        if kept.contains(&shown) {
+            return false;
+        }
+        let depot = id.split('/').next().unwrap_or_default();
+        *id = shown.id_in(depot);
+        kept.push(shown);
+        true
     });
 }
 
@@ -2359,16 +2388,19 @@ pub fn federated_session_activity(
 pub fn configured_machine_summaries(config: &UserConfig) -> Result<Vec<serde_json::Value>> {
     let mut items = vec![serde_json::json!({"id": LOCAL_MACHINE_ID, "label": "This Mac"})];
     let mut seen = HashSet::from([LOCAL_MACHINE_ID.to_string()]);
+    let mut depot_listed = false;
     for machine in config.machines.iter().filter(|machine| machine.enabled()) {
         validate_machine(machine)?;
         if !seen.insert(machine.id.clone()) {
             bail!("duplicate machine id '{}'", machine.id);
         }
-        let id = if machine.is_depot() && machine.id == crate::sync::DEPOT_MACHINE_ID {
-            crate::sync::OTHER_MACHINES_ID
-        } else {
-            &machine.id
-        };
+        let mut id = machine.id.clone();
+        if machine.is_depot() {
+            if std::mem::replace(&mut depot_listed, true) {
+                continue;
+            }
+            id = Shown::Others.id_in(&machine.id);
+        }
         items.push(serde_json::json!({
             "id": id,
             "label": machine.label.as_deref().filter(|label| !label.trim().is_empty()).unwrap_or(&machine.id),
@@ -5511,29 +5543,67 @@ mod tests {
     }
 
     #[test]
-    fn the_depot_repeats_nothing_that_is_asked_of_this_machine() {
-        let depot: MachineConfig = serde_json::from_value(serde_json::json!({
-            "id": "sync", "index": {"type": "depot"}
-        }))
-        .unwrap();
-        assert!(depot.is_depot());
-        let config = UserConfig {
-            machines: vec![depot, machine("mini")],
+    fn no_machine_is_asked_for_twice() {
+        let depot = |id: &str| -> MachineConfig {
+            serde_json::from_value(serde_json::json!({"id": id, "index": {"type": "depot"}}))
+                .unwrap()
+        };
+        let config = |depots: &[&str]| UserConfig {
+            machines: depots
+                .iter()
+                .map(|id| depot(id))
+                .chain([machine("mini")])
+                .collect(),
+            sync: crate::config::SyncConfig {
+                url: Some("https://depot.example".into()),
+                token: Some("token".into()),
+                machine: Some("laptop".into()),
+                ..Default::default()
+            },
             ..UserConfig::default()
         };
-        let select = |ids: &[&str]| {
-            let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
-            selected_machine_ids(&config, &ids).unwrap()
-        };
-        assert_eq!(select(&[]), ["local", "sync/*", "mini"]);
-        assert_eq!(select(&["sync", "local"]), ["sync/*", "local"]);
-        assert_eq!(select(&["sync/*", "local", "sync"]), ["sync/*", "local"]);
-        assert_eq!(select(&["sync"]), ["sync"]);
-        assert_eq!(select(&["sync", "mini"]), ["sync", "mini"]);
-        assert_eq!(select(&["local", "sync/mini"]), ["local", "sync/mini"]);
-        let listed = configured_machine_summaries(&config).unwrap();
-        let listed: Vec<_> = listed.iter().map(|row| row["id"].clone()).collect();
-        assert_eq!(listed, ["local", "sync/*", "mini"]);
+        let one = config(&["sync"]);
+        // Loading the settings adds `sync` next to a depot of another name.
+        let renamed = config(&["archive", "sync"]);
+        for (config, asked, expected) in [
+            (&one, &[][..], &["local", "sync/*", "mini"][..]),
+            (&one, &["sync"], &["sync"]),
+            (&one, &["sync", "mini"], &["sync", "mini"]),
+            (&one, &["sync", "sync/*"], &["sync"]),
+            (&one, &["sync/*", "sync"], &["sync"]),
+            (&one, &["sync/alpha", "sync"], &["sync"]),
+            (&one, &["sync/*", "sync/alpha"], &["sync/*"]),
+            (&one, &["sync/*", "sync/laptop"], &["sync"]),
+            (
+                &one,
+                &["sync/alpha", "sync/beta"],
+                &["sync/alpha", "sync/beta"],
+            ),
+            (&one, &["sync", "local"], &["sync/*", "local"]),
+            (&one, &["local", "sync/*", "sync"], &["local", "sync/*"]),
+            (&one, &["local", "sync", "sync/alpha"], &["local", "sync/*"]),
+            (&one, &["local", "sync/alpha"], &["local", "sync/alpha"]),
+            // By its name, even what is here too.
+            (&one, &["local", "sync/laptop"], &["local", "sync/laptop"]),
+            (
+                &one,
+                &["local", "sync", "sync/laptop"],
+                &["local", "sync/*", "sync/laptop"],
+            ),
+            (&renamed, &[], &["local", "archive/*", "mini"]),
+            (&renamed, &["archive"], &["archive"]),
+            (&renamed, &["archive/*", "sync"], &["archive"]),
+            (&renamed, &["sync/alpha", "archive/alpha"], &["sync/alpha"]),
+        ] {
+            let requested: Vec<String> = asked.iter().map(|id| id.to_string()).collect();
+            let selected = selected_machine_ids(config, &requested).unwrap();
+            assert_eq!(selected, expected, "{asked:?}");
+        }
+        for (config, depot) in [(&one, "sync/*"), (&renamed, "archive/*")] {
+            let listed = configured_machine_summaries(config).unwrap();
+            let listed: Vec<_> = listed.iter().map(|row| row["id"].clone()).collect();
+            assert_eq!(listed, ["local", depot, "mini"]);
+        }
     }
 
     #[test]
