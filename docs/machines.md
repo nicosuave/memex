@@ -4,6 +4,10 @@
 
 ## Multiple machines over SSH
 
+This page covers federated search, which queries other machines live, so they must be on and
+reachable. To search machines that are off, or sandboxes that are gone, use [sync](sync.md).
+You can use both at once.
+
 Each machine keeps and updates its own index. The coordinating memex queries configured
 machines concurrently over SSH, merges their rankings, and keeps the originating machine
 attached to every result. The TUI uses the same backend for search, history previews,
