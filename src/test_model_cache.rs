@@ -6,24 +6,28 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// `MEMEX_BUILD_CACHE_ROOT` moves this and the Mac app's build output together. The
-/// default matches `apps/macos/scripts/swiftpm.sh`.
+/// default, `memex-build` in the user cache directory, can be a link to another drive. The
+/// rule matches `apps/macos/scripts/swiftpm.sh`.
 fn build_cache_root(setting: Option<OsString>, caches: Option<&Path>) -> Option<PathBuf> {
-    if let Some(root) = setting.filter(|root| !root.is_empty()) {
-        let root = PathBuf::from(root);
-        assert!(
-            root.is_absolute(),
-            "MEMEX_BUILD_CACHE_ROOT must be an absolute path: {}",
-            root.display()
-        );
-        return Some(root);
-    }
-    let shared = caches?.join("mdnb");
-    // A link whose drive is missing still counts, so tests stop instead of writing elsewhere.
-    Some(if shared.is_dir() || shared.is_symlink() {
-        shared
-    } else {
-        shared.with_file_name("memex-build")
-    })
+    let root = match setting.filter(|root| !root.is_empty()) {
+        Some(root) => {
+            let root = PathBuf::from(root);
+            assert!(
+                root.is_absolute(),
+                "MEMEX_BUILD_CACHE_ROOT must be an absolute path: {}",
+                root.display()
+            );
+            root
+        }
+        None => caches?.join("memex-build"),
+    };
+    // A link to a drive that is not connected stops the tests instead of writing elsewhere.
+    assert!(
+        !root.is_symlink() || root.is_dir(),
+        "The build cache {} links to a missing directory. Connect its drive.",
+        root.display()
+    );
+    Some(root)
 }
 
 pub fn directory() -> PathBuf {
@@ -55,14 +59,16 @@ fn one_setting_or_the_user_cache_directory_holds_test_models() {
     };
     assert_eq!(root(None), caches.path().join("memex-build"));
     assert_eq!(root(Some("")), caches.path().join("memex-build"));
-    std::fs::create_dir(caches.path().join("mdnb")).unwrap();
-    assert_eq!(root(None), caches.path().join("mdnb"));
     #[cfg(unix)]
     {
-        std::fs::remove_dir(caches.path().join("mdnb")).unwrap();
-        let missing = caches.path().join("missing drive");
-        std::os::unix::fs::symlink(missing, caches.path().join("mdnb")).unwrap();
-        assert_eq!(root(None), caches.path().join("mdnb"));
+        let drive = caches.path().join("drive");
+        std::os::unix::fs::symlink(&drive, caches.path().join("memex-build")).unwrap();
+        let missing = std::panic::catch_unwind(|| root(None));
+        assert!(missing.is_err(), "used a link to a missing drive");
+        assert!(!drive.exists());
+        std::fs::create_dir(&drive).unwrap();
+        assert_eq!(root(None), caches.path().join("memex-build"));
+        std::fs::remove_file(caches.path().join("memex-build")).unwrap();
     }
     let moved = caches.path().join("other drive");
     assert_eq!(root(moved.to_str()), moved);

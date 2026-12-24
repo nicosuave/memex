@@ -44,10 +44,12 @@ apps/macos/scripts/swiftpm.sh test
 ```
 
 `swiftpm.sh` passes its options to SwiftPM and keeps build output out of the checkout, in
-a directory per checkout under `~/Library/Caches/mdnb/swiftpm-scratch` when that shared
-Swift build cache exists, otherwise under `~/Library/Caches/memex-build`. Set
-`MEMEX_BUILD_CACHE_ROOT` to an absolute path to move it. The Rust tests keep one copy of the
-embedding models they download under the same root, in `memex-test-models`.
+a directory per checkout under `~/Library/Caches/memex-build/swiftpm-scratch`. To keep it
+on another drive, make `~/Library/Caches/memex-build` a link to a folder there, or set
+`MEMEX_BUILD_CACHE_ROOT` to an absolute path. When the link's drive is not connected,
+builds and tests stop with an error instead of writing to the internal drive. The Rust
+tests keep one copy of the embedding models they download under the same root, in
+`memex-test-models`.
 
 Check the packaged app's SDK metadata with `bash apps/macos/Tests/build-sdk.sh`.
 This builds a debug bundle and verifies that it records the selected SDK while
