@@ -199,7 +199,11 @@ fn classify(root: &Root, path: &Path) -> Match {
             };
         }
         Shape::Opencode => {
-            if parts.first().is_some_and(|part| *part == "storage") {
+            if parts.first().is_some_and(|part| *part == "storage")
+                && parts
+                    .get(1)
+                    .is_none_or(|part| ["message", "part", "session"].iter().any(|dir| part == dir))
+            {
                 // Legacy messages depend on sibling part trees, global session
                 // metadata, and database ownership across configured roots.
                 return Match::Resync;
@@ -320,6 +324,50 @@ fn classify(root: &Root, path: &Path) -> Match {
         Shape::GlobParent => None,
     };
     source.map_or(Match::Ignore, Match::File)
+}
+
+/// Whether `directory`, below `root`, holds a file that discovery would pick up.
+fn holds_sources(root: &Root, directory: &Path, excluder: &PathExcluder) -> bool {
+    let relative = directory
+        .strip_prefix(&root.lexical)
+        .expect("remapped path");
+    let parts = relative.iter().collect::<Vec<_>>();
+    // These roots also cover caches, workspaces and tools. Rule those out by name
+    // instead of walking them.
+    let possible = match root.shape {
+        // Only files directly in the root count, or, for OpenCode, its storage tree,
+        // which `classify` handles.
+        Shape::CodexHome
+        | Shape::PiSettings
+        | Shape::Opencode
+        | Shape::Bob
+        | Shape::Zcode
+        | Shape::Kilocode
+        | Shape::Goose => false,
+        Shape::Hermes => sources::hermes::may_hold_database(&root.lexical, directory),
+        Shape::OpenClaw => {
+            parts[0] == "agents"
+                && parts.len() <= 3
+                && parts
+                    .get(2)
+                    .is_none_or(|part| *part == "agent" || *part == "sessions")
+        }
+        Shape::Antigravity => {
+            (parts[0] == "conversations" && parts.len() == 1)
+                || (parts[0] == "brain" && parts.len() <= 4)
+        }
+        _ => true,
+    };
+    possible
+        && walkdir::WalkDir::new(directory)
+            .min_depth(1)
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                !entry.file_type().is_dir()
+                    && !matches!(classify(root, entry.path()), Match::Ignore)
+                    && !excluder.is_excluded(entry.path())
+            })
 }
 
 /// The `<workspace>/<session>` directory whose metadata file `path` is, under a Kimi
@@ -469,17 +517,6 @@ fn resolve(
                     missing.push(path);
                     continue;
                 };
-                if matches!(root.shape, Shape::OpenClaw) && metadata.is_dir() {
-                    // Ignore unrelated cache, workspace and tool directories.
-                    let relative = path.strip_prefix(&root.lexical).expect("remapped path");
-                    let parts = relative.iter().collect::<Vec<_>>();
-                    if parts.first().is_none_or(|part| *part != "agents")
-                        || parts.len() > 3
-                        || (parts.len() == 3 && parts[2] != "agent" && parts[2] != "sessions")
-                    {
-                        continue;
-                    }
-                }
                 if matches!(root.shape, Shape::GlobParent) {
                     // With a symlinked glob prefix, an event can use the
                     // canonical parent plus a newly linked (lexical) child.
@@ -495,15 +532,12 @@ fn resolve(
                     }
                     continue;
                 }
-                // These broad watches only own a specific file (history or
-                // settings), or OpenCode's direct DB files and storage tree.
-                // A build/worktree/cache directory elsewhere under an agent
-                // home must not turn ordinary activity into global discovery.
-                if matches!(
-                    root.shape,
-                    Shape::CodexHome | Shape::PiSettings | Shape::Opencode
-                ) && metadata.is_dir()
-                {
+                // Agents create cache, tool and session directories all the time. One
+                // without transcripts must not turn that into global discovery: a file
+                // that arrives later has its own event. One that lost its transcripts
+                // to a coalesced rename still has indexed keys, like a vanished path.
+                if metadata.is_dir() && !holds_sources(root, &path, excluder) {
+                    missing.push(path);
                     continue;
                 }
                 let key = path.to_string_lossy();
@@ -686,6 +720,21 @@ mod tests {
             tool_content_limits: IndexedToolContentLimits::default(),
             embedding_budget: None,
             redaction: std::sync::Arc::new(crate::redact::Redactor::disabled()),
+        }
+    }
+
+    fn file_state() -> FileState {
+        FileState {
+            size: 3,
+            mtime: 0,
+            offset: 3,
+            turn_id: 0,
+            legacy_turn_id: None,
+            parser_version: 0,
+            pending_tool_calls: Default::default(),
+            codex_metadata_offsets: None,
+            identity: Default::default(),
+            claude_background: None,
         }
     }
 
@@ -1141,16 +1190,110 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_directories_under_agent_homes_do_not_force_resync() {
-        let temp = tempfile::tempdir().unwrap();
-        let directory = temp.path().join("worktrees/project/target");
-        std::fs::create_dir_all(&directory).unwrap();
-        for shape in [Shape::CodexHome, Shape::PiSettings, Shape::Opencode] {
+    fn directories_without_transcripts_do_not_force_resync() {
+        for (shape, relative) in [
+            (Shape::CodexHome, "worktrees/project/target"),
+            (Shape::PiSettings, "worktrees/project/target"),
+            (Shape::Opencode, "worktrees/project/target"),
+            (Shape::Opencode, "storage/session_diff"),
+            (Shape::Hermes, "cache/scratch/t0"),
+            (Shape::Hermes, "profiles/work/cache"),
+            (Shape::Hermes, "profiles/work"),
+            (Shape::Claude, "project/session/tool-results"),
+            (Shape::Jsonl(SourceKind::Codex), "2026/12/23"),
+            (Shape::Jsonl(SourceKind::Pi), "project"),
+            (Shape::Cursor, "project/terminals"),
+            (Shape::OpenClaw, "workspace/cache"),
+            (Shape::OpenClaw, "agents/team/sessions"),
+            (Shape::Copilot, "session/checkpoints"),
+            (Shape::Grok, "project/session"),
+            (Shape::Jcode, "project"),
+            (Shape::Muse, "project/id"),
+            (Shape::Antigravity, "cache/x"),
+            (Shape::Antigravity, "brain/comp/.system_generated/logs"),
+            (Shape::Zcode, "backup"),
+            (Shape::Kiro, "project/id/snapshots"),
+            (Shape::Kilocode, "snapshot/x"),
+            (Shape::Kimi, "project/session/agents/main/tasks"),
+            (Shape::Goose, "backup"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = temp.path().join(relative);
+            write(&directory.join("nested/output.txt"));
             assert!(
                 matches!(select(&[Root::new(temp.path().to_path_buf(), shape)], &directory),
-                DirtySelection::Paths { files, databases } if files.is_empty() && databases.is_empty())
+                DirtySelection::Paths { files, databases } if files.is_empty() && databases.is_empty()),
+                "{relative}"
             );
         }
+    }
+
+    #[test]
+    fn directories_that_arrive_with_transcripts_reconcile() {
+        for (shape, directory, transcript) in [
+            (Shape::Hermes, "profiles", "work/state.db"),
+            (Shape::Hermes, "profiles/work", "state.db"),
+            (Shape::Claude, "project", "session.jsonl"),
+            (Shape::Claude, "project/session", "subagents/agent-a.jsonl"),
+            (Shape::Jsonl(SourceKind::Codex), "2026", "12/rollout.jsonl"),
+            (Shape::Cursor, "project", "agent-transcripts/id/a.jsonl"),
+            (Shape::OpenClaw, "agents/team", "sessions/session.jsonl"),
+            (Shape::Copilot, "session", "events.jsonl"),
+            (Shape::Grok, "project", "session/updates.jsonl"),
+            (Shape::Antigravity, "conversations", "abc.db"),
+            (
+                Shape::Antigravity,
+                "brain",
+                "comp/.system_generated/logs/transcript.jsonl",
+            ),
+            (Shape::Kimi, "project/session", "agents/main/wire.jsonl"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let roots = [Root::new(temp.path().to_path_buf(), shape)];
+            let directory = temp.path().join(directory);
+            let transcript = directory.join(transcript);
+            write(&transcript);
+            assert!(
+                matches!(select(&roots, &directory), DirtySelection::Resync),
+                "{}",
+                transcript.display()
+            );
+            let excluded =
+                PathExcluder::build(&[transcript.to_string_lossy().into_owned()]).unwrap();
+            assert!(matches!(
+                resolve(
+                    &roots,
+                    &HashSet::from([directory]),
+                    &checkpoint(&temp, &IngestState::default()),
+                    &excluded,
+                )
+                .unwrap(),
+                DirtySelection::Paths { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_directory_that_lost_its_indexed_transcripts_reconciles() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("projects");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut state = IngestState::default();
+        state.files.insert(
+            project.join("moved.jsonl").to_string_lossy().into_owned(),
+            file_state(),
+        );
+        assert!(matches!(
+            resolve(
+                &[Root::new(root, Shape::Claude)],
+                &HashSet::from([project]),
+                &checkpoint(&temp, &state),
+                &PathExcluder::build(&[]).unwrap(),
+            )
+            .unwrap(),
+            DirtySelection::Resync
+        ));
     }
 
     #[test]
@@ -1238,21 +1381,9 @@ mod tests {
         options.include_codex = true;
         options.include_pi = true;
         let mut state = IngestState::default();
-        state.files.insert(
-            known.to_string_lossy().into_owned(),
-            FileState {
-                size: 3,
-                mtime: 0,
-                offset: 3,
-                turn_id: 0,
-                legacy_turn_id: None,
-                parser_version: 0,
-                pending_tool_calls: Default::default(),
-                codex_metadata_offsets: None,
-                identity: Default::default(),
-                claude_background: None,
-            },
-        );
+        state
+            .files
+            .insert(known.to_string_lossy().into_owned(), file_state());
         let state = checkpoint(&temp, &state);
         let DirtySelection::Paths { files, databases } = resolve_dirty(
             &options,

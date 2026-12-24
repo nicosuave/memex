@@ -117,6 +117,19 @@ pub(crate) fn is_database_in_root(root: &Path, path: &Path) -> bool {
     }
 }
 
+/// Whether a database that [`is_database_in_root`] accepts can be below `directory`.
+pub(crate) fn may_hold_database(root: &Path, directory: &Path) -> bool {
+    let Ok(relative) = directory.strip_prefix(root) else {
+        return false;
+    };
+    let depth = relative.iter().count();
+    if root.file_name().and_then(|name| name.to_str()) == Some("profiles") {
+        depth <= 1
+    } else {
+        depth == 0 || (depth <= 2 && relative.starts_with("profiles"))
+    }
+}
+
 pub(crate) fn is_database_in_roots(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| {
         if is_database_in_root(root, path) {
