@@ -676,7 +676,7 @@ pub fn evaluate_case(
         ndcg_at_k: Some(ndcg_at_k(results, &case.relevant, k)),
         conversation_success_at_5: Some(if conversation_success { 1.0 } else { 0.0 }),
         snippet_evidence_coverage: (total_evidence > 0)
-            .then(|| found_evidence as f64 / total_evidence as f64),
+            .then_some(found_evidence as f64 / total_evidence as f64),
         no_answer_correct: None,
         returned_results: results.len(),
     })

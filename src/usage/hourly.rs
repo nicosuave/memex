@@ -317,7 +317,7 @@ impl HourlyUsage {
             credits: self.credits,
             token_usage_available: self.events > self.unavailable_token_events,
             source_cost_usd: (self.source_cost.events > 0)
-                .then(|| self.source_cost.nanos as f64 / 1_000_000_000.0),
+                .then_some(self.source_cost.nanos as f64 / 1_000_000_000.0),
             cost_authoritative: false,
             dedupe_confidence: "exact",
             conservative_undercount: self.conservative_events > 0,
