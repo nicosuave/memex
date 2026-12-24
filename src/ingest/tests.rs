@@ -3913,15 +3913,38 @@ fn unroutable_remote_runtime(dimensions: Option<usize>) -> EmbedRuntimeConfig {
     }
 }
 
-/// Answers OpenAI-style embedding requests with `width`-length vectors until 500 ms pass
-/// without one, then returns how many requests it served. Loading a remote model sends a
-/// probe, so the count also shows whether a refresh loaded one.
-fn serve_embeddings(width: usize) -> (EmbedRuntimeConfig, std::thread::JoinHandle<usize>) {
+/// A local embedding server started by [`serve_embeddings`].
+struct EmbeddingServer {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: std::thread::JoinHandle<usize>,
+}
+
+impl EmbeddingServer {
+    /// Stops the server and returns how many requests it served.
+    fn join(self) -> std::thread::Result<usize> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.handle.join()
+    }
+}
+
+/// Answers OpenAI-style embedding requests with `width`-length vectors until it is joined,
+/// then returns how many requests it served. Loading a remote model sends a probe, so the
+/// count also shows whether a refresh loaded one. It stops only when told to, not after a
+/// quiet spell, because a slow runner can take longer than any fixed idle limit to index
+/// before the first request.
+fn serve_embeddings(width: usize) -> (EmbedRuntimeConfig, EmbeddingServer) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let address = server.server_addr().to_ip().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = std::sync::Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
         let mut served = 0;
-        while let Ok(Some(mut request)) = server.recv_timeout(Duration::from_millis(500)) {
+        loop {
+            let mut request = match server.recv_timeout(Duration::from_millis(20)) {
+                Ok(Some(request)) => request,
+                Ok(None) if !stopped.load(std::sync::atomic::Ordering::SeqCst) => continue,
+                Ok(None) | Err(_) => break,
+            };
             let mut body = String::new();
             std::io::Read::read_to_string(request.as_reader(), &mut body).unwrap();
             let body: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -3942,7 +3965,7 @@ fn serve_embeddings(width: usize) -> (EmbedRuntimeConfig, std::thread::JoinHandl
     let mut runtime = unroutable_remote_runtime(Some(width));
     runtime.remote.as_mut().unwrap().endpoint.base_url = format!("http://{address}/v1");
     runtime.remote.as_mut().unwrap().endpoint.timeout = Duration::from_secs(5);
-    (runtime, handle)
+    (runtime, EmbeddingServer { stop, handle })
 }
 
 /// A refresh whose new records are all tool calls and results has nothing to embed: it loads
