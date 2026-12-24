@@ -162,11 +162,13 @@ published generations. Diagnostics go to stderr; in stdio mode, stdout is reserv
 for clients that declare the `io.modelcontextprotocol/tasks` extension, such as
 Claude Code on protocol revision 2026-07-28. A call that finishes within 20 seconds
 answers inline as before; a slower one answers with a task that the client polls
-with `tasks/get` or stops with `tasks/cancel`. Tasks live in the server process for
-two hours from creation, so a client can read a result after reconnecting, but not
-after the server restarts. Over HTTP, a task belongs to the credential that started
-it: the bearer token or one OAuth grant. Another credential's task ID answers as
-unknown. Each credential holds at most 32 tasks; past that, calls answer inline.
+with `tasks/get` or stops with `tasks/cancel`. A finished task stays readable for at
+least an hour after it ends, so a client can read a result after reconnecting, but
+not after the server restarts; a task still running after an hour fails. Over HTTP,
+a task belongs to the credential that started it: the bearer token or one OAuth
+grant, which keeps its tasks across token refresh. Another credential's task ID
+answers as unknown. Each credential runs at most 32 tasks and keeps at most 128,
+counting finished ones; past either limit, calls answer inline.
 Clients without the extension see no change.
 
 The server supplies retrieval guidance during initialization: read known IDs
