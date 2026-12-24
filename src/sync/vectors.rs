@@ -313,6 +313,7 @@ fn keep_nearest(found: &mut Vec<Near>, limit: usize) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Shown;
     use super::super::testing::FakeDepot;
     use super::*;
     use memex_depot::Head;
@@ -373,7 +374,7 @@ mod tests {
         let ids = (0..1000).chain(SHARD_IDS..SHARD_IDS + 900).collect();
         let wanted = MatchingRecords::from([("author".into(), ids)]);
         let search = |heads: &[Head], max_cached: u64| {
-            let reader = depot.seen_by("reader", root.path(), None, heads);
+            let reader = depot.seen_by("reader", root.path(), &Shown::All, heads);
             let published = open(&reader, max_cached).unwrap();
             let found = published.iter().flat_map(|vectors| {
                 let near = vectors.nearest(&first_axis(), 1500, &wanted).unwrap();
@@ -403,7 +404,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let heads = ["one", "two"]
             .map(|machine| depot.head(machine, false, &[("vectors/0", fan(0, 5000))]));
-        let reader = depot.seen_by("reader", root.path(), None, &heads);
+        let reader = depot.seen_by("reader", root.path(), &Shown::All, &heads);
         let published = open(&reader, MAX_CACHED_BYTES).unwrap();
         // The farthest two of one machine, though both machines use these numbers.
         let wanted = MatchingRecords::from([("two".into(), vec![4000, 4999, 6000])]);
@@ -457,7 +458,7 @@ mod tests {
         let depot = FakeDepot::start();
         let head = depot.head("author", false, &shards_of(&vectors));
         let reader = tempfile::tempdir().unwrap();
-        let depot = depot.seen_by("reader", reader.path(), None, &[head]);
+        let depot = depot.seen_by("reader", reader.path(), &Shown::All, &[head]);
         let wanted = MatchingRecords::from([("author".into(), sorted_ids(&vectors))]);
         let published = open(&depot, MAX_CACHED_BYTES).unwrap();
         for query in [3, 77, SHARD_IDS + 5] {

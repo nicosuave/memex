@@ -4,7 +4,7 @@
 use super::client::{DepotClient, PARALLEL_REQUESTS};
 use super::data::{self, EDITS, SESSIONS, SessionRecord, kind_of};
 use super::directory::cached_files;
-use super::{Depot, fold, hex};
+use super::{Depot, Shown, fold, hex};
 use crate::analytics::{AnalyticsStore, analytics_path};
 use crate::config::Paths;
 use crate::session_meta::{SessionEdit, SessionMetaStore, merge_edits, session_meta_path};
@@ -162,9 +162,10 @@ pub(super) fn trusted_edits(depot: &Depot) -> Result<Vec<SessionEdit>> {
 /// Several processes may do this at once, each knowing the depot as of another moment. The copy
 /// always is what one of them asked for as a whole: one transaction replaces sessions and edits.
 pub(super) fn refresh(depot: &Depot) -> Result<Paths> {
-    let name = match &depot.only {
-        Some(machine) => format!("only-{machine}"),
-        None => "all".into(),
+    let name = match &depot.shown {
+        Shown::One(machine) => format!("only-{machine}"),
+        Shown::Others => "others".into(),
+        Shown::All => "all".into(),
     };
     let mirrors = depot.paths.root.join("sync").join("mirror");
     for entry in std::fs::read_dir(&mirrors).into_iter().flatten().flatten() {
@@ -628,7 +629,7 @@ mod tests {
         let child = depot.head("child", false, &[("sessions/1", child)]);
         let laptop_edits = ("edits/0", records(&[tagged("s", "kept")]));
         let laptop = depot.head("laptop", true, &[laptop_edits]);
-        // The reader's own published sessions count as well, though its mirror leaves them out.
+        // The reader's own published sessions count as well, even in a mirror without them.
         let reader = depot.head("reader", true, &[("sessions/1", list("p", &[("s", None)]))]);
         // What the depot holds, and the tags that its copies of `s` then have.
         let states: Vec<(Vec<Head>, &[&str])> = vec![
@@ -641,15 +642,15 @@ mod tests {
             (vec![tagging.clone(), laptop.clone()], &["boxed", "kept"]),
             (vec![tagging, copy, laptop], &["kept"]),
         ];
-        for only in [None, Some("sandbox")] {
+        for shown in [Shown::All, Shown::Others, Shown::One("sandbox".into())] {
             let look = |root: &Path, heads: &[Head]| {
-                contents(&refresh(&depot.seen_by("reader", root, only, heads)).unwrap())
+                contents(&refresh(&depot.seen_by("reader", root, &shown, heads)).unwrap())
             };
             let mut fresh = Vec::new();
             for (at, (heads, tags)) in states.iter().enumerate() {
                 let found = look(tempfile::tempdir().unwrap().path(), heads);
                 for (machine, session, _, found) in &found {
-                    assert_eq!(found, tags, "state {at}, {only:?}: {session} of {machine}");
+                    assert_eq!(found, tags, "state {at}, {shown:?}: {session} of {machine}");
                 }
                 fresh.push(found);
             }
@@ -661,7 +662,7 @@ mod tests {
             for (step, at) in route.iter().enumerate() {
                 let found = look(warm.path(), &states[*at].0);
                 let before = &route[..step];
-                assert_eq!(found, fresh[*at], "state {at} after {before:?}, {only:?}");
+                assert_eq!(found, fresh[*at], "state {at} after {before:?}, {shown:?}");
             }
         }
     }
@@ -673,7 +674,7 @@ mod tests {
         let [old, new, other] = ["old", "new", "other"].map(|id| list(id, &[(id, None)]));
         let look = |data: &[(&str, Vec<u8>)]| {
             let head = depot.head("author", false, data);
-            depot.seen_by("reader", root.path(), None, &[head])
+            depot.seen_by("reader", root.path(), &Shown::All, &[head])
         };
         refresh(&look(&[("sessions/1", old.clone())])).unwrap();
         // While one reader downloads `new`, another that does not list `old` replaces it.
@@ -696,7 +697,7 @@ mod tests {
             let edits = records(&[tagged("s", name)]);
             let data = [("sessions/1", sessions.clone()), ("edits/0", edits.clone())];
             let head = depot.head("author", true, &data);
-            let depot = depot.seen_by("reader", root.path(), None, &[head]);
+            let depot = depot.seen_by("reader", root.path(), &Shown::All, &[head]);
             (depot, sessions, edits)
         };
         let mirror = refresh(&look("before").0).unwrap();

@@ -141,7 +141,8 @@ A field whose redaction takes longer than a second is replaced with `[redaction 
 `memex index` reports `redacted_secrets`, `withheld_tool_inputs`, `withheld_tool_outputs`, and
 `redaction_timeouts` with its other diagnostics.
 
-Index-time redaction is off by default. Off, records are indexed as parsed and every file's
+Index-time redaction is off by default, except where only `MEMEX_SYNC_URL` sets up
+[sync](sync.md#sandboxes). Off, records are indexed as parsed and every file's
 index checkpoint is the same as in memex releases without redaction, so upgrading reparses
 nothing. Turning it on reparses all indexed history on the next index run and, with embeddings
 enabled, re-embeds it; expect it to take as long as a first index. While it is on, so does

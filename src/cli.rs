@@ -2755,9 +2755,11 @@ fn run_poll_loop(
         }
         std::io::stdout().flush().ok();
     }
-    sync.shut_down(&paths);
-    worker.stop()?;
-    Ok(())
+    // Indexing may have to wait for this one otherwise.
+    let stopped = worker.stop();
+    let last = index.clone();
+    sync.shut_down(&paths, move || run_index_args(&last, false));
+    stopped
 }
 
 fn initialize_index_loop<T>(
@@ -2940,9 +2942,11 @@ fn run_event_loop(
         std::thread::sleep(Duration::from_millis(250));
         std::io::stdout().flush().ok();
     }
-    sync.shut_down(&paths);
-    worker.stop()?;
-    Ok(())
+    // Indexing may have to wait for this one otherwise.
+    let stopped = worker.stop();
+    let last = index.clone();
+    sync.shut_down(&paths, move || run_index_args(&last, false));
+    stopped
 }
 
 fn mark_watch_ingest_complete(

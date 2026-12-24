@@ -4,14 +4,9 @@
 use super::*;
 use crate::analytics::SessionRow;
 use crate::index::SessionScopeIdentity;
-use crate::sync::{Depot, DepotIndex, MachineSessions, SyncTarget, with_depot};
+use crate::sync::{Depot, DepotIndex, MachineSessions, Shown, SyncTarget, with_depot};
 use crate::transfer::{TransferOptions, TransferResult};
 use crate::usage::HourlyUsage;
-
-/// `sync/<name>` asks for one machine.
-fn only(machine: &MachineConfig) -> Option<&str> {
-    machine.id.split_once('/').map(|(_, name)| name)
-}
 
 pub(super) fn search(
     paths: &Paths,
@@ -19,7 +14,7 @@ pub(super) fn search(
     machine: &MachineConfig,
     spec: &SearchSpec,
 ) -> Result<Vec<LocatedRecord>> {
-    with_depot(paths, &config.sync, only(machine), |depot| {
+    with_depot(paths, &config.sync, &Shown::by(&machine.id), |depot| {
         search_depot(depot, config, spec)
     })
 }
@@ -38,7 +33,7 @@ pub(super) fn answer(
             );
         }
     }
-    with_depot(paths, &config.sync, only(machine), |depot| {
+    with_depot(paths, &config.sync, &Shown::by(&machine.id), |depot| {
         answer_from(depot, paths, &config, operation.clone())
     })
 }
@@ -58,7 +53,7 @@ pub fn transfer_synced(
     }
     let session = options.session_id.clone();
     // Importing must happen once, so only finding the session is retried.
-    let conversation = with_depot(paths, &config.sync, only(&machine), |depot| {
+    let conversation = with_depot(paths, &config.sync, &Shown::by(&machine.id), |depot| {
         let index = index_of_session(depot, &session, "")?;
         // Its transcript is on the other machine, so never look for it at the same path here.
         let cwd = depot

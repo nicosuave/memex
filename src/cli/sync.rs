@@ -2,7 +2,7 @@
 use super::{OutputArgs, OutputFormat};
 use crate::config::{Paths, UserConfig};
 use crate::sync::{DepotClient, FoldOptions, Freshness, Listing, SyncTarget, serve};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use memex_depot::{Claims, Scope, mint};
 use std::path::PathBuf;
@@ -23,6 +23,9 @@ enum SyncCommand {
         /// Publish the index as it is instead of indexing new sessions first
         #[arg(long)]
         no_index: bool,
+        /// The daemon has just indexed with the current settings
+        #[arg(long, hide = true, requires = "no_index")]
+        indexed: bool,
         #[command(flatten)]
         output: OutputArgs,
     },
@@ -125,9 +128,20 @@ pub(super) fn run(args: SyncArgs) -> Result<()> {
             );
             Ok(())
         }
-        SyncCommand::Push { no_index, output } => {
+        SyncCommand::Push {
+            no_index,
+            indexed,
+            output,
+        } => {
             let paths = Paths::new(args.root)?;
             let config = UserConfig::load(&paths)?;
+            // The index may be from before MEMEX_SYNC_URL turned redaction on.
+            if no_index && !indexed && config.redaction_is_implied() {
+                bail!(
+                    "cannot tell whether this index was redacted: leave out --no-index, or set \
+                     `[redaction] enabled = true` and run `memex index`"
+                );
+            }
             let freshness = if no_index {
                 Freshness::Background
             } else {

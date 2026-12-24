@@ -732,11 +732,28 @@ pub fn machines_supporting(
             ensure_supported(&machine, capability)?;
         }
     }
+    leave_out_what_is_local(config, &mut ids);
     retain_supporting(config, &mut ids, capability);
     if ids.is_empty() {
         bail!("no default machine supports {capability}; choose one with --machine");
     }
     Ok(ids)
+}
+
+/// Next to local history, what this machine published would show up a second time.
+fn leave_out_what_is_local(config: &UserConfig, ids: &mut Vec<String>) {
+    if !ids.iter().any(|id| id == LOCAL_MACHINE_ID) {
+        return;
+    }
+    let mut others_asked_for = false;
+    ids.retain_mut(|id| {
+        if *id == crate::sync::DEPOT_MACHINE_ID
+            && config.machine(id).is_some_and(|machine| machine.is_depot())
+        {
+            *id = crate::sync::OTHER_MACHINES_ID.to_string();
+        }
+        *id != crate::sync::OTHER_MACHINES_ID || !std::mem::replace(&mut others_asked_for, true)
+    });
 }
 
 /// Drop the machines without `capability` from an already validated selection.
@@ -2336,6 +2353,9 @@ pub fn federated_session_activity(
 
 /// Discovery deliberately ignores the configured default search subset and never
 /// exposes transport commands, hosts, credentials, or index configuration.
+///
+/// Apps ask each of these machines by itself and show the answers together, so none may repeat
+/// another's history.
 pub fn configured_machine_summaries(config: &UserConfig) -> Result<Vec<serde_json::Value>> {
     let mut items = vec![serde_json::json!({"id": LOCAL_MACHINE_ID, "label": "This Mac"})];
     let mut seen = HashSet::from([LOCAL_MACHINE_ID.to_string()]);
@@ -2344,8 +2364,13 @@ pub fn configured_machine_summaries(config: &UserConfig) -> Result<Vec<serde_jso
         if !seen.insert(machine.id.clone()) {
             bail!("duplicate machine id '{}'", machine.id);
         }
+        let id = if machine.is_depot() && machine.id == crate::sync::DEPOT_MACHINE_ID {
+            crate::sync::OTHER_MACHINES_ID
+        } else {
+            &machine.id
+        };
         items.push(serde_json::json!({
-            "id": machine.id,
+            "id": id,
             "label": machine.label.as_deref().filter(|label| !label.trim().is_empty()).unwrap_or(&machine.id),
         }));
     }
@@ -5486,6 +5511,32 @@ mod tests {
     }
 
     #[test]
+    fn the_depot_repeats_nothing_that_is_asked_of_this_machine() {
+        let depot: MachineConfig = serde_json::from_value(serde_json::json!({
+            "id": "sync", "index": {"type": "depot"}
+        }))
+        .unwrap();
+        assert!(depot.is_depot());
+        let config = UserConfig {
+            machines: vec![depot, machine("mini")],
+            ..UserConfig::default()
+        };
+        let select = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            selected_machine_ids(&config, &ids).unwrap()
+        };
+        assert_eq!(select(&[]), ["local", "sync/*", "mini"]);
+        assert_eq!(select(&["sync", "local"]), ["sync/*", "local"]);
+        assert_eq!(select(&["sync/*", "local", "sync"]), ["sync/*", "local"]);
+        assert_eq!(select(&["sync"]), ["sync"]);
+        assert_eq!(select(&["sync", "mini"]), ["sync", "mini"]);
+        assert_eq!(select(&["local", "sync/mini"]), ["local", "sync/mini"]);
+        let listed = configured_machine_summaries(&config).unwrap();
+        let listed: Vec<_> = listed.iter().map(|row| row["id"].clone()).collect();
+        assert_eq!(listed, ["local", "sync/*", "mini"]);
+    }
+
+    #[test]
     fn usage_session_keys_are_partitioned_by_machine() {
         let spec = UsageSpec {
             source: None,
@@ -6139,7 +6190,7 @@ mod tests {
         };
         assert_eq!(
             select(&config, &[], Capability::Conversations).unwrap(),
-            ["local", "mini", "sync"]
+            ["local", "mini", "sync/*"]
         );
         for capability in [Capability::Sql, Capability::Memories] {
             assert_eq!(select(&config, &[], capability).unwrap(), ["local", "mini"]);

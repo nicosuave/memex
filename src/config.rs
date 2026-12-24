@@ -657,7 +657,8 @@ pub struct UserConfig {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RedactionConfig {
     /// Redact built-in credential formats and withhold credential tool output at index time
-    /// (default false). While enabled, changing any setting here reparses indexed history.
+    /// (default false, or true if only `MEMEX_SYNC_URL` sets up sync). While enabled, changing
+    /// any setting here reparses indexed history.
     pub enabled: Option<bool>,
     /// Extra regexes. A `secret` capture group limits replacement to that span.
     #[serde(default)]
@@ -701,6 +702,8 @@ pub struct SyncConfig {
     /// of any folder on the way.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// With `exclude`, still publish sessions whose folder is not known (default false).
+    pub allow_unknown_folders: Option<bool>,
 }
 
 /// `[dream]`: the offline pass that consolidates agent history into cited dreams. Opt-in:
@@ -1330,10 +1333,25 @@ impl UserConfig {
         }
     }
 
-    /// Index-time redaction under `[redaction]`, or a disabled one unless `enabled = true`.
+    /// Whether indexed content is redacted.
+    pub fn redacts_index(&self) -> bool {
+        let configured = self.redaction.enabled;
+        configured.unwrap_or_else(|| self.redaction_is_implied())
+    }
+
+    /// A sandbox that is set up with `MEMEX_SYNC_*` alone has no other place to turn on the
+    /// redaction that publishing needs. Anything the settings say about it comes first.
+    pub fn redaction_is_implied(&self) -> bool {
+        self.redaction.enabled.is_none()
+            && self.sync.allow_unredacted.is_none()
+            && self.sync.url.is_none()
+            && std::env::var_os("MEMEX_SYNC_URL").is_some_and(|url| !url.is_empty())
+    }
+
+    /// Index-time redaction under `[redaction]`, or a disabled one unless [`Self::redacts_index`].
     pub fn redactor(&self) -> Result<std::sync::Arc<crate::redact::Redactor>> {
         let redaction = &self.redaction;
-        let redactor = if redaction.enabled.unwrap_or(false) {
+        let redactor = if self.redacts_index() {
             crate::redact::Redactor::new(&redaction.patterns, &redaction.sensitive_files)?
         } else {
             crate::redact::Redactor::disabled()
