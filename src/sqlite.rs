@@ -322,7 +322,7 @@ fn is_readonly_directory(error: &Error) -> bool {
     matches!(
         error,
         Error::SqliteFailure(err, _)
-            if err.extended_code == rusqlite::ffi::SQLITE_READONLY_DIRECTORY
+            if err.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_DIRECTORY
     )
 }
 
@@ -330,8 +330,8 @@ fn is_explicit_readonly_code(error: &Error) -> bool {
     matches!(
         error,
         Error::SqliteFailure(err, _)
-            if err.extended_code == rusqlite::ffi::SQLITE_READONLY
-                || err.extended_code == rusqlite::ffi::SQLITE_READONLY_CANTINIT
+            if err.extended_code.get() == rusqlite::ffi::SQLITE_READONLY
+                || err.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_CANTINIT
     )
 }
 
@@ -340,7 +340,7 @@ fn is_attach_cantopen(error: &Error) -> bool {
         || matches!(
             error,
             Error::SqliteFailure(err, Some(message))
-                if err.extended_code == rusqlite::ffi::SQLITE_ERROR
+                if err.extended_code.get() == rusqlite::ffi::SQLITE_ERROR
                     && message.contains("unable to open database")
         )
 }
@@ -739,7 +739,7 @@ mod tests {
             matches!(
                 err,
                 Error::SqliteFailure(code, _)
-                    if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+                    if code.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
             ),
             "expected SQLITE_READONLY_ROLLBACK without mutating DB, got {err:?}"
         );
@@ -776,7 +776,7 @@ mod tests {
             matches!(
                 attach_err,
                 Error::SqliteFailure(code, _)
-                    if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+                    if code.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
             ),
             "expected SQLITE_READONLY_ROLLBACK on attached DB, got {attach_err:?}"
         );

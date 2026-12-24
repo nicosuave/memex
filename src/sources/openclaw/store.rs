@@ -27,7 +27,6 @@ impl<'a> Store<'a> {
         let columns = db
             .prepare("select * from transcript_events limit 0")?
             .column_names()
-            .into_iter()
             .map(str::to_owned)
             .collect::<HashSet<_>>();
         let payload_columns = if columns.contains("event_zstd") {
