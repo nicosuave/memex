@@ -17,7 +17,7 @@ trap 'rm -rf "$work"' EXIT
 cd "$work"
 
 version=1.8.0
-digest=146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89
+digest=9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1
 if [[ -n ${TLA2TOOLS_JAR:-} ]]; then
     cp "$TLA2TOOLS_JAR" tla2tools.jar
 else
