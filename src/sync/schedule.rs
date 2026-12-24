@@ -15,6 +15,8 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Service managers kill a daemon that takes much longer to stop.
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(10);
+/// How long indexing may take before the last upload, out of [`SHUTDOWN_LIMIT`].
+const SHUTDOWN_INDEX_LIMIT: Duration = Duration::from_secs(5);
 
 /// When to upload: whichever of these comes first.
 #[derive(Debug, Clone, PartialEq)]
@@ -185,10 +187,16 @@ impl SyncScheduler {
         }
     }
 
-    /// Upload what is left if that is wanted, then stop.
-    pub fn shut_down(&mut self, paths: &Paths) {
+    /// Upload what is left if that is wanted, then stop. `index` adds what was said since the
+    /// daemon last looked.
+    pub fn shut_down(
+        &mut self,
+        paths: &Paths,
+        index: impl FnOnce() -> Result<()> + Send + 'static,
+    ) {
         let deadline = Instant::now() + SHUTDOWN_LIMIT;
         if self.flush(paths).is_some_and(|flush| flush.on_shutdown) {
+            index_within(SHUTDOWN_INDEX_LIMIT, index);
             self.wait_for_upload(deadline);
             // Always, because tags and the like change without the index. An upload with
             // nothing new writes nothing.
@@ -261,7 +269,13 @@ impl SyncScheduler {
     fn start_push(&self) -> std::io::Result<Child> {
         let mut command = Command::new(std::env::current_exe()?);
         // The daemon has just indexed, so the push only publishes.
-        command.args(["--no-update-check", "sync", "push", "--no-index"]);
+        command.args([
+            "--no-update-check",
+            "sync",
+            "push",
+            "--no-index",
+            "--indexed",
+        ]);
         if let Some(root) = &self.root {
             command.arg("--root").arg(root);
         }
@@ -274,6 +288,21 @@ impl SyncScheduler {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+/// Whatever goes wrong here, what is already indexed can still be uploaded.
+fn index_within(limit: Duration, index: impl FnOnce() -> Result<()> + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    // If it takes too long, it ends with the process. Interrupting it is safe: the next start
+    // repeats what was not finished.
+    std::thread::spawn(move || {
+        let _ = done.send(index());
+    });
+    match finished.recv_timeout(limit) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("sync: cannot index before the last upload: {error:#}"),
+        Err(_) => eprintln!("sync: not everything was indexed before the last upload"),
     }
 }
 
@@ -310,6 +339,18 @@ mod tests {
             assert!(error.contains("flush_interval"), "{wrong}: {error}");
         }
         assert!(flush("5m", Some("16m"), None).is_err());
+    }
+
+    #[test]
+    fn indexing_that_fails_or_hangs_does_not_hold_up_the_last_upload() {
+        let started = Instant::now();
+        index_within(Duration::from_secs(60), || bail!("no space left"));
+        index_within(Duration::from_secs(60), || panic!("a broken transcript"));
+        index_within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(60));
+            Ok(())
+        });
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

@@ -447,10 +447,7 @@ fn a_machine_searches_and_reads_what_another_published() {
         laptop.find("quokka"),
         ["the quokka deadlock came from the connection pool"]
     );
-    assert!(
-        laptop.find("wombat").is_empty(),
-        "own history comes from the local index"
-    );
+    assert_eq!(laptop.find("wombat").len(), 1, "own history is there too");
     let everywhere = laptop.run(&["search", "wombat", "--format", "jsonl"]);
     assert_eq!(
         everywhere.len(),
@@ -551,6 +548,92 @@ fn secrets_are_not_published() {
     if let Some((_, data)) = &depot.server {
         assert!(!contains(data.path(), secret.as_bytes()));
     }
+}
+
+/// A sandbox often has no settings at all.
+#[test]
+fn environment_variables_alone_set_up_a_sandbox() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let sandbox = Machine::new(&depot, "sandbox", "push", "");
+    let token = depot.token(&sandbox.name, "push");
+    let secret = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    sandbox.say("epsilon", 1, &format!("bilby token {secret}"));
+    let push = |settings: &str, options: &[&str]| {
+        sandbox.configure(|_| format!("embeddings = false\n{settings}"));
+        let output = sandbox
+            .command(&[&["sync", "push"], options].concat())
+            .env("MEMEX_SYNC_URL", &depot.url)
+            .env("MEMEX_SYNC_TOKEN", &token)
+            .env("MEMEX_SYNC_MACHINE", &sandbox.name)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), said)
+    };
+    // This index was built without redaction, and pushing it as it is would not change that.
+    sandbox.configure(|_| "embeddings = false\n".into());
+    sandbox.output(&["index"]);
+    let (pushed, said) = push("", &["--no-index"]);
+    assert!(!pushed && said.contains("--no-index"), "{said}");
+    // Someone who turned redaction off still has to say that publishing is fine.
+    let (pushed, said) = push(UNREDACTED, &[]);
+    assert!(!pushed && said.contains("refusing to publish"), "{said}");
+    assert!(reader.find("bilby").is_empty());
+
+    // This only repeats the default.
+    let (pushed, said) = push("[sync]\nallow_unredacted = false\n", &[]);
+    assert!(pushed, "{said}");
+    let found = reader.find("bilby");
+    assert_eq!(found.len(), 1);
+    assert!(!found[0].contains(&secret), "{found:?}");
+    if let Some((_, data)) = &depot.server {
+        assert!(!contains(data.path(), secret.as_bytes()));
+    }
+}
+
+#[test]
+fn a_depot_shows_this_machine_too_unless_its_local_history_is_there() {
+    let depot = Depot::start();
+    let usage = format!("token_usage = true\n{REDACTED}");
+    let laptop = Machine::new(&depot, "laptop", "full", &usage);
+    let sandbox = Machine::new(&depot, "sandbox", "push", &usage);
+    for (machine, session, tokens) in [(&laptop, "mu", 90), (&sandbox, "nu", 990)] {
+        machine.say(session, 1, &format!("a mulgara in {session}"));
+        machine.reply(session, 2, "understood", tokens);
+        machine.push();
+    }
+    let ids = |machines: &[&str]| {
+        let mut args = vec!["mulgara"];
+        args.extend(machines.iter().flat_map(|machine| ["--machine", machine]));
+        let mut ids: Vec<_> = laptop.hits(&args).into_iter().map(|hit| hit.0).collect();
+        ids.sort();
+        ids
+    };
+    let (own, other, local) = (laptop.id(), sandbox.id(), "local".to_string());
+    assert_eq!(ids(&["sync"]), [own.clone(), other.clone()]);
+    assert_eq!(ids(&["sync/*"]), [other.clone()]);
+    assert_eq!(ids(&[&own]), [own.clone()]);
+    for machines in [&[][..], &["local", "sync"]] {
+        assert_eq!(ids(machines), [local.clone(), other.clone()]);
+    }
+    for overlapping in ["sync/*", &own, &other] {
+        assert_eq!(ids(&["sync", overlapping]), [own.clone(), other.clone()]);
+    }
+    let sessions = laptop.sessions(&[]);
+    assert_eq!(sessions, [(own, "mu".into()), (other.clone(), "nu".into())]);
+    assert_eq!(laptop.count(&[]), 2);
+    assert_eq!(laptop.count(&["--query", "mulgara"]), 2);
+    assert_eq!(laptop.charted("sessions", &[]), 2);
+    assert_eq!(laptop.charted("tokens", &[]), 1100);
+
+    // The depot can go by another name.
+    laptop.configure(|config| {
+        format!("{config}\n[[machines]]\nid = \"archive\"\nindex = {{ type = \"depot\" }}\n")
+    });
+    assert_eq!(ids(&[]), [local, other.clone()]);
+    assert_eq!(ids(&["archive", "sync"]).len(), 2);
+    assert_eq!(ids(&["archive/*"]), [other]);
 }
 
 #[test]
@@ -1897,6 +1980,37 @@ fn the_daemon_uploads_when_things_go_quiet_and_when_it_stops() {
     assert_eq!(reader.find("quokka").len(), 1);
 }
 
+/// A sandbox is often stopped right after the last message.
+#[cfg(unix)]
+#[test]
+fn the_daemon_indexes_what_is_left_before_it_stops() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    author
+        .configure(|config| format!("{config}flush_interval = \"1h\"\nflush_on_shutdown = true\n"));
+    author.say("mu", 1, "a mulgara from before");
+    // It would not look again by itself during this test.
+    let mut daemon = author
+        .command(&["daemon", "run", "--watch-mode", "poll"])
+        .args(["--poll-interval", "3600"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while reader.find("mulgara").is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    author.say("mu", 2, "a quokka at the very end");
+    let stopped = Command::new("kill")
+        .arg(daemon.id().to_string())
+        .status()
+        .unwrap();
+    assert!(stopped.success() && daemon.wait().unwrap().success());
+    assert_eq!(reader.find("quokka").len(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn the_daemon_uploads_new_tags_when_it_stops() {
@@ -2141,6 +2255,29 @@ fn nothing_of_a_held_back_session_reaches_the_depot() {
         "jsonl",
     ];
     assert_eq!(author.run(&local).len(), 3);
+}
+
+#[test]
+fn sessions_without_a_folder_are_published_if_that_is_allowed() {
+    let depot = Depot::start();
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    let author = Machine::new(&depot, "author", "push", REDACTED);
+    mixed_history(&author);
+    author.exclude(EXCLUDE);
+    author.push();
+    assert!(reader.find("dibblerword").is_empty());
+    author.exclude(&format!("{EXCLUDE}\nallow_unknown_folders = true"));
+    author.push();
+    assert_eq!(reader.find("dibblerword").len(), 1);
+    assert_eq!(reader.find("numbat").len(), 2);
+    assert_eq!(reader.sessions(&[]).len(), 2);
+    if let Some((_, data)) = &depot.server {
+        let everything = everything_in(data.path());
+        let allowed = ["private-nowhere", "dibblerword"];
+        for word in PRIVATE.iter().filter(|word| !allowed.contains(word)) {
+            assert!(!says(&everything, word), "{word}");
+        }
+    }
 }
 
 #[test]

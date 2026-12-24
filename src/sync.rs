@@ -40,8 +40,37 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tantivy::DocAddress;
 
-/// The machine id that searches the depot.
+/// The machine id for everything in the depot.
 pub const DEPOT_MACHINE_ID: &str = "sync";
+
+/// Which of the machines in the depot to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shown {
+    All,
+    /// Every machine but this one, whose local index already answers for it.
+    Others,
+    One(String),
+}
+
+impl Shown {
+    /// What a machine id asks for: `sync`, `sync/*` or `sync/<name>`.
+    pub fn by(id: &str) -> Self {
+        match id.split_once('/') {
+            Some((_, "*")) => Self::Others,
+            Some((_, name)) => Self::One(name.to_string()),
+            None => Self::All,
+        }
+    }
+
+    /// The machine id that asks for this, if `depot` is the one of the depot.
+    pub fn id_in(&self, depot: &str) -> String {
+        match self {
+            Self::All => depot.to_string(),
+            Self::Others => format!("{depot}/*"),
+            Self::One(name) => format!("{depot}/{name}"),
+        }
+    }
+}
 
 /// Where this machine publishes, resolved from `[sync]` and `MEMEX_SYNC_*`.
 #[derive(Clone)]
@@ -137,8 +166,7 @@ fn host_name() -> Result<String> {
 
 /// Published history may contain credentials unless the index was redacted.
 fn check_redaction(config: &UserConfig) -> Result<()> {
-    let redacting = config.redaction.enabled.unwrap_or(false);
-    if !redacting && !config.sync.allow_unredacted.unwrap_or(false) {
+    if !config.redacts_index() && !config.sync.allow_unredacted.unwrap_or(false) {
         bail!(
             "refusing to publish unredacted history: this index can contain credentials that \
              appeared in sessions. Set `[redaction] enabled = true` and run `memex index`, or \
@@ -166,7 +194,7 @@ pub fn is_depot_id(id: &str) -> bool {
 
 const SNAPSHOT_ATTEMPTS: usize = 3;
 
-/// The published history of other machines, as of one moment.
+/// The published history of machines, as of one moment.
 pub struct Depot {
     client: DepotClient,
     cache: PathBuf,
@@ -174,9 +202,7 @@ pub struct Depot {
     paths: Paths,
     snapshot: Snapshot,
     this_machine: String,
-    /// Show only this machine. Otherwise every machine but this one, whose local index already
-    /// answers for it.
-    only: Option<String>,
+    shown: Shown,
     indexes: OnceLock<Vec<DepotIndex>>,
     catalog: OnceLock<Paths>,
 }
@@ -197,19 +223,19 @@ impl DepotIndex {
     }
 }
 
-/// Run `read` over other machines' published history, starting over from a new snapshot if files
+/// Run `read` over the published history of the `shown` machines, starting over from a new snapshot if files
 /// disappear underneath it.
 pub fn with_depot<T>(
     paths: &Paths,
     config: &SyncConfig,
-    only: Option<&str>,
+    shown: &Shown,
     read: impl Fn(&Depot) -> Result<T>,
 ) -> Result<T> {
     let target = SyncTarget::resolve(config)?;
     let client = DepotClient::new(&target);
     let mut attempt = 1;
     loop {
-        let result = Depot::open(paths, &target, &client, only).and_then(|depot| {
+        let result = Depot::open(paths, &target, &client, shown).and_then(|depot| {
             let result = read(&depot);
             depot.pages.keep();
             result
@@ -227,7 +253,7 @@ impl Depot {
         paths: &Paths,
         target: &SyncTarget,
         client: &DepotClient,
-        only: Option<&str>,
+        shown: &Shown,
     ) -> Result<Self> {
         let snapshot = client.snapshot()?;
         let cache = paths.root.join("sync").join("cache");
@@ -240,12 +266,12 @@ impl Depot {
             paths: paths.clone(),
             snapshot,
             this_machine: target.machine.clone(),
-            only: only.map(str::to_owned),
+            shown: shown.clone(),
             indexes: OnceLock::new(),
             catalog: OnceLock::new(),
         };
-        if let Some(name) = only
-            && !depot.machines().contains(name)
+        if let Shown::One(name) = shown
+            && !depot.machines().contains(name.as_str())
         {
             bail!("no machine named '{name}' has published history; see `memex sync status`");
         }
@@ -253,9 +279,10 @@ impl Depot {
     }
 
     fn selected(&self, machine: &str) -> bool {
-        match &self.only {
-            Some(only) => only == machine,
-            None => machine != self.this_machine,
+        match &self.shown {
+            Shown::All => true,
+            Shown::Others => machine != self.this_machine,
+            Shown::One(name) => name == machine,
         }
     }
 
@@ -442,7 +469,7 @@ pub fn is_trusted(target: &SyncTarget) -> bool {
 /// Take over edits of tags and projects that other trusted machines made. This machine publishes
 /// them too, so they outlive the machine that made them. Returns what the depot holds.
 pub fn adopt_edits(paths: &Paths, config: &UserConfig) -> Result<Snapshot> {
-    with_depot(paths, &config.sync, None, |depot| {
+    with_depot(paths, &config.sync, &Shown::Others, |depot| {
         let edits = mirror::trusted_edits(depot)?;
         if !edits.is_empty() {
             SessionMetaStore::open(&paths.state)?.merge(&edits)?;
@@ -547,7 +574,7 @@ mod tests {
             let spans: Vec<_> = spans.iter().map(|span| ("removed", span)).collect();
             Ok(directory::cached_files(&depot.client, &depot.cache, &spans)?.len())
         };
-        assert_eq!(with_depot(&paths, &config, None, read).unwrap(), 0);
+        assert_eq!(with_depot(&paths, &config, &Shown::All, read).unwrap(), 0);
         assert_eq!(snapshots.load(Ordering::SeqCst), 2);
     }
 

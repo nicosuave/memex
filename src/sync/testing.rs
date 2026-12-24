@@ -2,7 +2,7 @@
 
 use super::client::DepotClient;
 use super::pages::Pages;
-use super::{Depot, SyncTarget, hex};
+use super::{Depot, Shown, SyncTarget, hex};
 use crate::config::Paths;
 use axum::extract::{Path as Route, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -93,7 +93,7 @@ impl FakeDepot {
     }
 
     /// What the machine `reader`, which keeps its files in `root`, sees of `heads`.
-    pub fn seen_by(&self, reader: &str, root: &Path, only: Option<&str>, heads: &[Head]) -> Depot {
+    pub fn seen_by(&self, reader: &str, root: &Path, shown: &Shown, heads: &[Head]) -> Depot {
         let target = SyncTarget {
             url: self.url.clone(),
             token: "token".into(),
@@ -112,7 +112,7 @@ impl FakeDepot {
                 removed: Default::default(),
             },
             this_machine: reader.into(),
-            only: only.map(str::to_owned),
+            shown: shown.clone(),
             indexes: OnceLock::new(),
             catalog: OnceLock::new(),
         }

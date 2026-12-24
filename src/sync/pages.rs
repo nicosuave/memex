@@ -307,6 +307,7 @@ fn covering(blob: &Arc<StoredBlob>, range: &Range<u64>) -> impl Iterator<Item = 
 
 #[cfg(test)]
 mod tests {
+    use super::super::Shown;
     use super::super::testing::FakeDepot;
     use super::*;
     use std::time::Duration;
@@ -333,7 +334,7 @@ mod tests {
         let bytes = noise(1);
         let (head, blob) = published(&depot, &bytes);
         let root = tempfile::tempdir().unwrap();
-        let reader = depot.seen_by("reader", root.path(), None, &[head]);
+        let reader = depot.seen_by("reader", root.path(), &Shown::All, &[head]);
         depot.before_sending(&bytes, || std::thread::sleep(Duration::from_millis(300)));
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -350,7 +351,7 @@ mod tests {
     fn a_failed_request_leaves_nobody_waiting() {
         let depot = FakeDepot::start();
         let root = tempfile::tempdir().unwrap();
-        let reader = depot.seen_by("reader", root.path(), None, &[]);
+        let reader = depot.seen_by("reader", root.path(), &Shown::All, &[]);
         let gone = Arc::new(StoredBlob {
             machine: "author".into(),
             name: "gone".into(),
@@ -376,7 +377,7 @@ mod tests {
         let bytes = noise(far);
         let (head, blob) = published(&depot, &bytes);
         let root = tempfile::tempdir().unwrap();
-        let reader = depot.seen_by("reader", root.path(), None, &[head]);
+        let reader = depot.seen_by("reader", root.path(), &Shown::All, &[head]);
         let last = far * PAGE_BYTES;
         let ranges = [0..5, 3 * PAGE_BYTES..3 * PAGE_BYTES + 5, last..last + 100];
         let read = |range: &Range<u64>| reader.pages.read_or_await(&blob, range.clone(), range);
@@ -403,7 +404,7 @@ mod tests {
     fn whoever_waits_for_a_failed_request_hears_of_it() {
         let depot = FakeDepot::start();
         let root = tempfile::tempdir().unwrap();
-        let reader = depot.seen_by("reader", root.path(), None, &[]);
+        let reader = depot.seen_by("reader", root.path(), &Shown::All, &[]);
         let gone = Arc::new(StoredBlob {
             machine: "author".into(),
             name: "gone".into(),
@@ -424,7 +425,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         // Each reader starts with what the last one left on disk.
         let fetched = || {
-            let reader = depot.seen_by("reader", root.path(), None, std::slice::from_ref(&head));
+            let reader = depot.seen_by(
+                "reader",
+                root.path(),
+                &Shown::All,
+                std::slice::from_ref(&head),
+            );
             let read = reader
                 .pages
                 .read(&blob, 0..blob.bytes, &(0..blob.bytes))

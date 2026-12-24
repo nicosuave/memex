@@ -38,6 +38,8 @@ pub(super) enum Reason {
 pub(super) struct Rules {
     folders: GlobSet,
     names: GlobSet,
+    /// Publish sessions even if their folder is not known.
+    allow_unknown_folders: bool,
     /// Changes when the settings do.
     pub digest: String,
     /// Paths already compared: many records share few.
@@ -56,10 +58,17 @@ impl Rules {
             add_glob(setting.trim(), &mut folders, &mut names)
                 .with_context(|| format!("invalid glob {setting:?} in `[sync] exclude`"))?;
         }
-        let settings = serde_json::to_vec(&(METHOD, &config.exclude))?;
+        let allow_unknown_folders = config.allow_unknown_folders.unwrap_or(false);
+        // Without the newer setting this stays what it was, so nothing is uploaded again.
+        let settings = if allow_unknown_folders {
+            serde_json::to_vec(&(METHOD, &config.exclude, "allow_unknown_folders"))?
+        } else {
+            serde_json::to_vec(&(METHOD, &config.exclude))?
+        };
         Ok(Some(Self {
             folders: folders.build()?,
             names: names.build()?,
+            allow_unknown_folders,
             digest: hex(&Sha256::digest(settings))[..32].to_string(),
             compared: RefCell::default(),
         }))
@@ -379,7 +388,8 @@ impl Selection {
             {
                 hold(id, Reason::Folder);
             }
-            if id.is_empty() || (row.cwd.is_none() && row.git_root.is_none()) {
+            let known = row.cwd.is_some() || row.git_root.is_some();
+            if id.is_empty() || (!known && !rules.allow_unknown_folders) {
                 hold(id, Reason::Unknown);
             }
             if let Some(parent) = &row.parent_session_id {
@@ -761,6 +771,42 @@ mod tests {
         assert!(!usage("/logs/copy.jsonl", Some("listed")));
         assert!(!usage("/logs/elsewhere.jsonl", None));
         assert!(!usage("/work/agent.jsonl", Some("listed")));
+    }
+
+    #[test]
+    fn sessions_without_a_folder_can_be_allowed() {
+        let settings = |allow| SyncConfig {
+            exclude: vec!["/work".into(), "secret-*".into()],
+            allow_unknown_folders: allow,
+            ..SyncConfig::default()
+        };
+        let read = |allow| Rules::read(&settings(allow)).unwrap().unwrap();
+        assert_eq!(read(None).digest, read(Some(false)).digest);
+        assert_ne!(read(None).digest, read(Some(true)).digest);
+
+        let mut assigned = row("assigned", None, None);
+        assigned.assigned_project = Some("Secret-plans".into());
+        let mut elsewhere = row("elsewhere", None, None);
+        elsewhere.source_path = "/work/agent.jsonl".into();
+        let rows = vec![
+            row("nowhere", None, None),
+            row("private", Some("/work"), None),
+            row("child", None, Some("private")),
+            assigned,
+            elsewhere,
+        ];
+        let findings = [found("unlisted", None)];
+        let present = HashSet::from(["unlisted".to_string()]);
+        let decided = Selection::decide(read(Some(true)), rows, &[], &findings, &present);
+        for (id, reason) in [
+            ("nowhere", None),
+            ("child", Some(Reason::Related)),
+            ("assigned", Some(Reason::Folder)),
+            ("elsewhere", Some(Reason::Folder)),
+            ("unlisted", Some(Reason::Unknown)),
+        ] {
+            assert_eq!(decided.reason(id), reason, "{id}");
+        }
     }
 
     #[test]

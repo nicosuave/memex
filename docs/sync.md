@@ -137,7 +137,7 @@ token = "mxd1...."
 machine = "laptop"   # the name in the token; default: the host name
 ```
 
-In a sandbox, set `MEMEX_SYNC_URL`, `MEMEX_SYNC_TOKEN` and `MEMEX_SYNC_MACHINE` instead.
+A sandbox can do with [environment variables](#sandboxes) instead.
 
 To leave some sessions out, set that up [before the first upload](#keep-sessions-on-this-machine).
 Now upload, and see what the depot has:
@@ -161,7 +161,7 @@ memex search "pool deadlock" --machine sync
 
 ```bash
 memex search "pool deadlock"                  # this machine and all synced ones
-memex search "pool deadlock" --machine sync   # only synced machines
+memex search "pool deadlock" --machine sync   # everything in the depot
 memex search "pool deadlock" --machine sync/sandbox-7
 memex sessions --machine sync --tag release
 memex usage --machine sync/old-laptop
@@ -170,6 +170,10 @@ memex sync push             # index new sessions and publish them now
 memex sync status           # what each machine has published
 memex sync remove old-laptop
 ```
+
+`sync` stands for everything in the depot, including what this machine published. Where local history
+is searched as well, as by default, that is left out, so nothing appears twice. `sync/*` always
+leaves it out.
 
 Results name the machine they came from as `sync/<machine>`, and that name works wherever
 Memex takes `--machine`. Searches, sessions, activity, usage, and filters by directory, tag and
@@ -239,8 +243,26 @@ less and less often, up to `flush_interval`. At shutdown it always tries once, s
 you just changed are included; if that takes longer than ten seconds it is abandoned and made at
 the next start. With `auto = false`, only `memex sync push` uploads.
 
-A sandbox usually has no daemon. Run `memex sync push` as its last step, or whenever you want its
-history saved.
+With `flush_on_shutdown`, the daemon first indexes what was said since it last looked, for up to five
+of those ten seconds.
+
+## Sandboxes
+
+Set `MEMEX_SYNC_URL`, `MEMEX_SYNC_TOKEN` and `MEMEX_SYNC_MACHINE` for everything that runs Memex
+there. Redaction is then on unless the settings say otherwise. Give each sandbox a name of its own
+and a token that can only `push`.
+
+Run `memex sync push` as the last step. It indexes and uploads everything, and needs no daemon.
+
+A sandbox that can end without warning loses what it has not uploaded by then. To keep that short,
+run `memex daemon run` in it too, with these settings:
+
+```toml
+[sync]
+flush_idle = "10s"         # soon after each turn
+flush_interval = "30s"     # and during long ones
+flush_on_shutdown = true   # when it is asked to stop
+```
 
 ## Keep sessions on this machine
 
@@ -262,8 +284,18 @@ While anything is excluded, Memex also holds back sessions without a known direc
 whose session is not in the session list, because it cannot tell where those belong. An invalid glob
 stops the push.
 
-Older versions of Memex do not know this setting and ignore it, so update every Memex that
+Older versions of Memex do not know `exclude` and ignore it, so update every Memex that
 pushes from this machine, and restart its daemon, before you rely on it.
+
+Some agents, such as Antigravity, do not always record a directory. To publish those sessions as well:
+
+```toml
+allow_unknown_folders = true
+```
+
+They are still held back if their transcript, project or a related session is excluded. Otherwise
+Memex cannot tell whether one was about excluded work, so look at
+`memex sync preview --list held` first.
 
 Look at the result before the first push. This uploads nothing, and needs no depot or token:
 
