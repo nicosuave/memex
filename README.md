@@ -5,8 +5,8 @@ from coding tools so you and your agents can find previous work, read the origin
 transcripts, and resume sessions in their original tool where supported.
 
 Keyword search uses BM25. Optional local embeddings add semantic and hybrid search.
-You can also search saved Claude and Codex memories, query history across machines
-over SSH, and track token usage from local logs.
+You can also search saved Claude and Codex memories, search other machines over SSH
+or through a synced depot, and track token usage from local logs.
 
 ![Memex terminal session browser](docs/tui.png?raw=1&v=4)
 
@@ -259,22 +259,26 @@ Memex also serves authenticated Streamable HTTP with `memex mcp`, or alongside
 background indexing with `memex daemon enable --mcp`. See the [MCP guide](docs/mcp.md)
 for client setup, OAuth, remote access, and the retrieval tool contracts.
 
-## Multiple machines over SSH
+## Multiple machines
 
-Each machine keeps its own index. Memex queries configured machines over SSH and
-returns results with their originating machine attached. Unavailable machines
-produce partial search results with a warning. SQL fails if a selected peer is
-unavailable so an aggregate cannot silently omit a machine.
+There are two ways to search history from other machines, and you can use both at once:
+
+| | Federated search over SSH | Sync |
+| --- | --- | --- |
+| How it works | Queries each machine's own index live | Each machine uploads its index to a depot you host |
+| Other machines | Must be on and reachable over SSH | Can be off or gone, such as a finished sandbox |
+| You need | Memex and SSH access on each machine | Cloudflare, your own server, or a container host |
+| SQL and memory search | Yes | No |
+| Setup | [Multiple machines](docs/machines.md) | [Sync](docs/sync.md) |
 
 ```bash
-memex search "deployment rollback" --machine mini
-memex session SESSION_ID --machine mini
-memex sql "select machine, count(*) from memex.sessions group by machine"
+memex search "deployment rollback" --machine mini   # over SSH
+memex search "deployment rollback" --machine sync   # everything in the depot
 ```
 
-Install Memex on each machine and add its SSH configuration to
-`~/.memex/config.toml`. See [multiple-machine setup](docs/machines.md) for a complete
-example and remote reading and resume behavior.
+Results name the machine they came from. If a machine is unavailable, search returns
+partial results with a warning. SQL fails instead, so an aggregate cannot silently omit
+a machine.
 
 ## Token usage
 
@@ -336,7 +340,7 @@ destination can reproduce the original session's behavior.
 | [Configuration and embeddings](docs/configuration.md) | Config file, models, execution providers, exclusions, resume templates |
 | [Projects and tags](docs/projects.md) | Project assignments, tags, inheritance, storage |
 | [Background indexing and Web UI](docs/daemon.md) | Services, browser authentication, index cleanup |
-| [Multiple machines](docs/machines.md) | SSH setup, remote reads, batch retrieval |
+| [Multiple machines](docs/machines.md) | Search other machines live over SSH (federated search), read and resume their sessions |
 | [Sync](docs/sync.md) | Search other machines and sandboxes through a depot on Cloudflare, your own server or any container host |
 | [MCP server](docs/mcp.md) | Transports, authentication, client setup, retrieval tools |
 | [Token usage](docs/usage.md) | Counters, pricing, cache estimates, Hermes coverage |

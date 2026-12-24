@@ -8,6 +8,9 @@ The depot only stores files and checks access. It runs no searches, and there is
 service behind it other than the host you choose. How it works inside is in
 [sync internals](sync-internals.md).
 
+If your machines are on and reachable over SSH, you can search them
+[without a depot](machines.md). You can use both at once.
+
 ## Set up
 
 ### 1. Choose where the depot runs
