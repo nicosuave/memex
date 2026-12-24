@@ -10,17 +10,19 @@ if [[ $# -eq 0 ]]; then
   exit 2
 fi
 
-# MEMEX_BUILD_CACHE_ROOT moves this and the test model cache together. By default
-# use the Swift build cache other projects on this Mac already share, if there is one.
+# MEMEX_BUILD_CACHE_ROOT moves this and the test model cache together. The default,
+# ~/Library/Caches/memex-build, can be a link to another drive.
 # src/test_model_cache.rs applies the same rule.
 CACHE_ROOT=${MEMEX_BUILD_CACHE_ROOT:-}
-if [[ -z "$CACHE_ROOT" ]]; then
-  CACHE_ROOT="$HOME/Library/Caches/mdnb"
-  [[ -d "$CACHE_ROOT" ]] || CACHE_ROOT="$HOME/Library/Caches/memex-build"
-fi
+[[ -n "$CACHE_ROOT" ]] || CACHE_ROOT="$HOME/Library/Caches/memex-build"
 if [[ "$CACHE_ROOT" != /* ]]; then
   echo "MEMEX_BUILD_CACHE_ROOT must be an absolute path: $CACHE_ROOT" >&2
   exit 2
+fi
+# A link to a drive that is not connected stops the build instead of writing elsewhere.
+if [[ -L "$CACHE_ROOT" && ! -d "$CACHE_ROOT" ]]; then
+  echo "The build cache links to $(readlink "$CACHE_ROOT"), which is missing. Connect its drive." >&2
+  exit 1
 fi
 
 # Each checkout has its own directory, so parallel builds never share mutable output.
@@ -28,9 +30,6 @@ name=$(basename "$REPO" | LC_ALL=C tr -c 'A-Za-z0-9._\n-' '_')
 identity=$(printf '%s' "$REPO" | shasum -a 256 | cut -c 1-12)
 scratch="$CACHE_ROOT/swiftpm-scratch/$name-$identity-memex-app"
 mkdir -p "$scratch"
-# The shared cache's cleanup reads these to expire idle builds and those whose checkout is gone.
-printf '%s\n' "$REPO" > "$scratch/.mdnb-scratch-owner"
-touch "$scratch/.mdnb-scratch-last-used"
 
 command=$1
 shift

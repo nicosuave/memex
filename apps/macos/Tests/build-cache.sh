@@ -29,10 +29,17 @@ one=$(output one/memex)
 [[ "$one" == "$caches/memex-build/swiftpm-scratch/memex-"*-memex-app ]] || fail "Unexpected default: $one"
 [[ $(output one/memex) == "$one" ]] || fail 'A second build did not reuse the first output'
 [[ $(output two/memex) != "$one" ]] || fail 'Two checkouts share mutable output'
-[[ $(cat "$one/.mdnb-scratch-owner") == "$scratch/one/memex" ]] || fail 'Missing owner for cleanup'
-[[ -f "$one/.mdnb-scratch-last-used" ]] || fail 'Missing last use for cleanup'
-mkdir -p "$caches/mdnb"
-[[ $(output one/memex) == "$caches/mdnb/swiftpm-scratch/"* ]] || fail 'Ignored the shared cache'
+rm -r "$caches/memex-build"
+ln -s "$scratch/drive/memex-build" "$caches/memex-build"
+if "$scratch/one/memex/apps/macos/scripts/swiftpm.sh" build 2>/dev/null; then
+  fail 'Built with the build drive missing'
+fi
+[[ ! -e "$scratch/drive" ]] || fail 'Created the missing drive'
+mkdir -p "$scratch/drive/memex-build"
+[[ $(output one/memex) == "$caches/memex-build/swiftpm-scratch/"* ]] || fail 'Ignored the linked cache'
+[[ -d "$scratch/drive/memex-build/swiftpm-scratch" ]] || fail 'Did not write to the linked drive'
+rm "$caches/memex-build"
+
 export MEMEX_BUILD_CACHE_ROOT="$scratch/other drive"
 [[ $(output one/memex) == "$scratch/other drive/swiftpm-scratch/"* ]] || fail 'Ignored the setting'
 if MEMEX_BUILD_CACHE_ROOT=relative "$scratch/one/memex/apps/macos/scripts/swiftpm.sh" build 2>/dev/null; then
