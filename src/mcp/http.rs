@@ -19,7 +19,7 @@ use rmcp::transport::streamable_http_server::{
 use tokio::sync::{Semaphore, oneshot};
 use tower_http::cors::{AllowHeaders, Any, CorsLayer};
 
-use super::{MemexServer, oauth::OAuthServer};
+use super::{MemexServer, oauth::OAuthServer, tasks::TaskOwner};
 use crate::{
     config::Paths,
     web_auth::{self, WebAuth},
@@ -45,7 +45,11 @@ struct Access {
     origins: Vec<HeaderValue>,
 }
 
-async fn authorize(State(access): State<Arc<Access>>, request: Request, next: Next) -> Response {
+async fn authorize(
+    State(access): State<Arc<Access>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     // Check every Origin, including preflight, before CORS can short-circuit.
     // An empty allowlist denies browser origins; clients without Origin still
     // need the bearer token. Cookie and query-string credentials are not used.
@@ -62,11 +66,11 @@ async fn authorize(State(access): State<Arc<Access>>, request: Request, next: Ne
             .and_then(|value| value.split_once(' '))
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
             .map(|(_, token)| token.to_owned());
-        let authorized = if values.next().is_some() {
-            false
+        let owner = if values.next().is_some() {
+            None
         } else if let Some(token) = token {
             if access.auth.authorize_bearer(&token) {
-                true
+                Some(TaskOwner::bearer())
             } else if let Some(oauth) = &access.oauth {
                 let Ok(permit) = access.oauth_checks.clone().try_acquire_owned() else {
                     return (StatusCode::TOO_MANY_REQUESTS, "authentication is busy")
@@ -81,7 +85,7 @@ async fn authorize(State(access): State<Arc<Access>>, request: Request, next: Ne
                 })
                 .await
                 {
-                    Ok(Ok(valid)) => valid,
+                    Ok(Ok(grant)) => grant.as_deref().map(TaskOwner::oauth_grant),
                     _ => {
                         return (
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -91,12 +95,12 @@ async fn authorize(State(access): State<Arc<Access>>, request: Request, next: Ne
                     }
                 }
             } else {
-                false
+                None
             }
         } else {
-            false
+            None
         };
-        if !authorized {
+        let Some(owner) = owner else {
             let challenge = access
                 .oauth
                 .as_ref()
@@ -107,7 +111,9 @@ async fn authorize(State(access): State<Arc<Access>>, request: Request, next: Ne
                 "bearer token required",
             )
                 .into_response();
-        }
+        };
+        // Tasks belong to the credential that started them.
+        request.extensions_mut().insert(owner);
     }
     next.run(request).await
 }
@@ -117,6 +123,7 @@ pub(super) async fn run(
     options: HttpOptions,
     ready: Option<SyncSender<std::result::Result<SocketAddr, String>>>,
     shutdown: Shutdown,
+    task_after: std::time::Duration,
 ) -> Result<()> {
     let startup = async {
         let paths = Paths::new(root.clone())?;
@@ -162,7 +169,9 @@ pub(super) async fn run(
         // Responses leave the machine (possibly to a hosted client over OAuth), so they are
         // redacted regardless of what the index holds.
         let egress = crate::config::UserConfig::load(&paths)?.egress_redactor()?;
-        let server = MemexServer::new(root).with_egress_redaction(egress);
+        let server = MemexServer::new(root)
+            .with_egress_redaction(egress)
+            .with_task_after(task_after);
         let service = StreamableHttpService::<MemexServer, NeverSessionManager>::new(
             move || Ok(server.clone()),
             Default::default(),

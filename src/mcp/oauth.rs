@@ -205,13 +205,14 @@ impl OAuthServer {
         )
     }
 
-    pub(super) fn authorize_access(&self, token: &str) -> Result<bool> {
+    /// The grant behind a valid access token, or `None` when the token does not authorize.
+    pub(super) fn authorize_access(&self, token: &str) -> Result<Option<String>> {
         let hash = token_hash(token);
         let now = now_seconds()?;
         let connection = self.open_database(false)?;
         Ok(connection
             .query_row(
-                "select 1
+                "select g.id
                    from oauth_access_tokens a
                    join oauth_grants g on g.id = a.grant_id
                   where a.token_hash = ?1
@@ -220,10 +221,9 @@ impl OAuthServer {
                     and g.resource = ?3
                     and (' ' || g.scope || ' ') like '% memex:read %'",
                 params![hash.as_slice(), now, self.resource],
-                |_| Ok(()),
+                |row| row.get(0),
             )
-            .optional()?
-            .is_some())
+            .optional()?)
     }
 
     pub(super) fn router(self: Arc<Self>) -> Router {
@@ -1599,6 +1599,53 @@ fn internal_error(error: anyhow::Error) -> Response {
     )
 }
 
+/// Seed a client, grant, access token and refresh token, as a completed authorization
+/// would. Returns the access and refresh tokens.
+#[cfg(test)]
+pub(super) fn seed_test_grant(
+    paths: &Paths,
+    public_url: &str,
+    grant_id: &str,
+) -> Result<(String, String)> {
+    let server = OAuthServer::new(paths, public_url, Arc::new(WebAuth::load_or_create(paths)?))?;
+    let (access, refresh) = (random_token()?, random_token()?);
+    let now = now_seconds()?;
+    let client_id = format!("client-{grant_id}");
+    let connection = server.open_database(false)?;
+    connection.execute(
+        "insert into oauth_clients (client_id, client_name, redirect_uris, created_at, approved_at)
+         values (?1, ?1, '[]', ?2, ?2)",
+        params![client_id, now],
+    )?;
+    connection.execute(
+        "insert into oauth_grants (id, family_id, client_id, resource, scope, created_at, revoked_at)
+         values (?1, ?1, ?2, ?3, ?4, ?5, null)",
+        params![grant_id, client_id, server.resource, SCOPE_READ, now],
+    )?;
+    connection.execute(
+        "insert into oauth_access_tokens (token_hash, grant_id, expires_at) values (?1, ?2, ?3)",
+        params![
+            token_hash(&access).as_slice(),
+            grant_id,
+            now + ACCESS_TTL_SECONDS
+        ],
+    )?;
+    connection.execute(
+        "insert into oauth_refresh_tokens
+         (token_hash, grant_id, family_id, client_id, resource, scope, expires_at, used_at)
+         values (?1, ?2, ?2, ?3, ?4, ?5, ?6, null)",
+        params![
+            token_hash(&refresh).as_slice(),
+            grant_id,
+            client_id,
+            server.resource,
+            SCOPE_READ,
+            now + REFRESH_TTL_SECONDS
+        ],
+    )?;
+    Ok((access, refresh))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1694,9 +1741,9 @@ mod tests {
             )
             .unwrap();
 
-        assert!(first.authorize_access(token).unwrap());
+        assert!(first.authorize_access(token).unwrap().is_some());
         let second = OAuthServer::new(&paths, "https://second.example", owner).unwrap();
-        assert!(!second.authorize_access(token).unwrap());
+        assert!(second.authorize_access(token).unwrap().is_none());
     }
 
     #[test]
