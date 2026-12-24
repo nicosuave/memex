@@ -1,12 +1,18 @@
 # memex
 
-Search, browse, and revisit your local agent history. Memex indexes conversations
-from coding tools so you and your agents can find previous work, read the original
-transcripts, and resume sessions in their original tool where supported.
+Search, browse, and revisit your agent history across every coding tool and every
+machine you use. Memex indexes conversations from coding tools so you and your agents
+can find previous work, read the original transcripts, and resume sessions in their
+original tool where supported.
 
 Keyword search uses BM25. Optional local embeddings add semantic and hybrid search.
-You can also search saved Claude and Codex memories, search other machines over SSH
-or through a synced depot, and track token usage from local logs.
+You can also search saved Claude and Codex memories and track token usage from local logs.
+
+**Search all your machines from one place.** [Sync](docs/sync.md) uploads each machine's
+index to a depot you host (Cloudflare, your own server, or a container), so a laptop, a
+desktop, and short-lived sandboxes all show up in one search, even when they are off or
+gone. Machines that are online can also be searched live
+[over SSH](docs/machines.md). See [multiple machines](#multiple-machines).
 
 ![Memex terminal session browser](docs/tui.png?raw=1&v=4)
 
@@ -53,6 +59,9 @@ memex search "deployment rollback" --source codex --project my-project
 Search defaults to conversations and JSONL output. Embeddings, plaintext reasoning,
 and token tracking are off by default. Searches refresh stale indexes automatically;
 for background indexing, run `memex daemon enable --continuous`.
+
+To include your other machines and sandboxes, connect them with
+[sync](#multiple-machines), then search with `--machine sync`.
 
 Use [`memex sql`](docs/sql.md) to query committed events and sessions with DuckDB.
 SQL uses the same machines as search by default. Use `--machine local` for this machine only.
