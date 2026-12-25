@@ -7300,7 +7300,7 @@ fn run_index_service_enable(
         wait_for_http_health(&address, "memex-mcp", Duration::from_secs(5))?;
         println!("MCP: http://{address}/mcp");
         if let Some(public_url) = config.mcp.public_url.as_deref() {
-            println!("MCP OAuth: {public_url}/mcp");
+            println!("MCP OAuth: {}/mcp", public_url.trim_end_matches('/'));
         }
     }
     Ok(())

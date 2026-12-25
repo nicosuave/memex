@@ -46,7 +46,12 @@ const MAX_FAILED_APPROVALS: usize = 8;
 const FAILED_APPROVAL_WINDOW: Duration = Duration::from_secs(60);
 
 pub(super) struct OAuthServer {
+    /// Scheme and host of the public URL.
     origin: String,
+    /// Path of the public URL: empty, or with a leading and no trailing slash.
+    path: String,
+    /// The public URL itself.
+    issuer: String,
     resource: String,
     database: PathBuf,
     owner: Arc<WebAuth>,
@@ -173,11 +178,14 @@ struct OAuthError<'a> {
 
 impl OAuthServer {
     pub(super) fn new(paths: &Paths, public_url: &str, owner: Arc<WebAuth>) -> Result<Self> {
-        let origin = validate_public_origin(public_url)?;
-        let resource = format!("{origin}{RESOURCE_PATH}");
+        let (origin, path) = validate_public_url(public_url)?;
+        let issuer = format!("{origin}{path}");
+        let resource = format!("{issuer}{RESOURCE_PATH}");
         let database = paths.root.join(DATABASE_FILE);
         let server = Self {
             origin,
+            path,
+            issuer,
             resource,
             database,
             owner,
@@ -198,10 +206,14 @@ impl OAuthServer {
         &self.origin
     }
 
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
     pub(super) fn challenge(&self) -> String {
         format!(
-            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", scope=\"memex:read\"",
-            self.origin
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource{}{RESOURCE_PATH}\", scope=\"memex:read\"",
+            self.origin, self.path
         )
     }
 
@@ -231,25 +243,29 @@ impl OAuthServer {
             .allow_origin(Any)
             .allow_methods([Method::GET, Method::POST])
             .allow_headers(Any);
+        // Discovery inserts the well-known part between the host and the path.
+        let path = self.path.as_str();
         let interoperable = Router::new()
             .route(
-                "/.well-known/oauth-protected-resource",
+                &format!("/.well-known/oauth-protected-resource{path}"),
                 get(protected_resource_metadata),
             )
             .route(
-                "/.well-known/oauth-protected-resource/mcp",
+                &format!("/.well-known/oauth-protected-resource{path}{RESOURCE_PATH}"),
                 get(protected_resource_metadata),
             )
             .route(
-                "/.well-known/oauth-authorization-server",
+                &format!("/.well-known/oauth-authorization-server{path}"),
                 get(authorization_server_metadata),
             )
-            .route("/oauth/register", post(register))
-            .route("/oauth/token", post(token))
-            .route("/oauth/revoke", post(revoke))
+            .route(&format!("{path}/oauth/register"), post(register))
+            .route(&format!("{path}/oauth/token"), post(token))
+            .route(&format!("{path}/oauth/revoke"), post(revoke))
             .layer(cors);
-        let approval =
-            Router::new().route("/oauth/authorize", get(authorize_get).post(authorize_post));
+        let approval = Router::new().route(
+            &format!("{path}/oauth/authorize"),
+            get(authorize_get).post(authorize_post),
+        );
 
         let security_state = Arc::clone(&self);
         interoperable
@@ -289,7 +305,7 @@ impl OAuthServer {
             pending.requests.remove(&oldest);
         }
         let request_id = random_token()?;
-        let response = approval_response(&request, &request_id, None);
+        let response = approval_response(&self.path, &request, &request_id, None);
         pending.requests.insert(request_id.clone(), request);
         Ok((request_id, response))
     }
@@ -318,7 +334,7 @@ impl OAuthServer {
         pending
             .requests
             .get(request_id)
-            .map(|request| approval_response(request, request_id, Some(error)))
+            .map(|request| approval_response(&self.path, request, request_id, Some(error)))
     }
 
     fn approval_allowed(&self) -> bool {
@@ -415,7 +431,7 @@ async fn protected_resource_metadata(
 ) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "resource": server.resource,
-        "authorization_servers": [server.origin],
+        "authorization_servers": [server.issuer],
         "scopes_supported": [SCOPE_READ, SCOPE_OFFLINE],
         "bearer_methods_supported": ["header"]
     }))
@@ -425,11 +441,11 @@ async fn authorization_server_metadata(
     State(server): State<Arc<OAuthServer>>,
 ) -> Json<serde_json::Value> {
     Json(serde_json::json!({
-        "issuer": server.origin,
-        "authorization_endpoint": format!("{}/oauth/authorize", server.origin),
-        "token_endpoint": format!("{}/oauth/token", server.origin),
-        "registration_endpoint": format!("{}/oauth/register", server.origin),
-        "revocation_endpoint": format!("{}/oauth/revoke", server.origin),
+        "issuer": server.issuer,
+        "authorization_endpoint": format!("{}/oauth/authorize", server.issuer),
+        "token_endpoint": format!("{}/oauth/token", server.issuer),
+        "registration_endpoint": format!("{}/oauth/register", server.issuer),
+        "revocation_endpoint": format!("{}/oauth/revoke", server.issuer),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "token_endpoint_auth_methods_supported": ["none"],
@@ -677,7 +693,7 @@ async fn authorize_post(
     if form.decision == "deny" {
         return authorization_redirect(
             &request.redirect_uri,
-            &server.origin,
+            &server.issuer,
             request.state.as_deref(),
             [("error", "access_denied")],
         );
@@ -726,7 +742,7 @@ async fn authorize_post(
     match result {
         Ok(Ok(())) => authorization_redirect(
             &redirect_uri,
-            &server.origin,
+            &server.issuer,
             state.as_deref(),
             [("code", code.as_str())],
         ),
@@ -1362,7 +1378,9 @@ fn open_private_read(path: &Path) -> Result<File> {
     Ok(OpenOptions::new().read(true).open(path)?)
 }
 
-fn validate_public_origin(value: &str) -> Result<String> {
+/// The origin and path of a public URL. A path lets one host serve Memex next to
+/// other services.
+fn validate_public_url(value: &str) -> Result<(String, String)> {
     let url = Url::parse(value).context("public URL must be an absolute URL")?;
     ensure!(
         url.scheme() == "https" || (url.scheme() == "http" && is_loopback_host(&url)),
@@ -1374,10 +1392,25 @@ fn validate_public_origin(value: &str) -> Result<String> {
     );
     ensure!(url.host_str().is_some(), "public URL must contain a host");
     ensure!(
-        url.path() == "/" && url.query().is_none() && url.fragment().is_none(),
-        "public URL must be a base origin without a path, query, or fragment"
+        url.query().is_none() && url.fragment().is_none(),
+        "public URL must not contain a query or fragment"
     );
-    Ok(url.origin().ascii_serialization())
+    let path = url.path().strip_suffix('/').unwrap_or(url.path());
+    let segments: Vec<_> = path.split('/').skip(1).collect();
+    ensure!(
+        segments.iter().all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        }),
+        "public URL path may contain only letters, digits, '-', '_', and '.'"
+    );
+    ensure!(
+        !matches!(segments.first(), Some(&("mcp" | ".well-known"))),
+        "public URL path must not start with /mcp or /.well-known"
+    );
+    Ok((url.origin().ascii_serialization(), path.to_owned()))
 }
 
 fn is_loopback_host(url: &Url) -> bool {
@@ -1498,7 +1531,12 @@ fn now_seconds() -> Result<i64> {
         .context("timestamp overflow")
 }
 
-fn approval_response(request: &PendingRequest, request_id: &str, error: Option<&str>) -> Response {
+fn approval_response(
+    path: &str,
+    request: &PendingRequest,
+    request_id: &str,
+    error: Option<&str>,
+) -> Response {
     let Ok(callback) = Url::parse(&request.redirect_uri) else {
         return authorization_error("stored redirect URI is invalid");
     };
@@ -1512,19 +1550,24 @@ fn approval_response(request: &PendingRequest, request_id: &str, error: Option<&
     let Ok(policy) = HeaderValue::from_str(&policy) else {
         return authorization_error("stored redirect origin is invalid");
     };
-    let mut response = Html(approval_html(request, request_id, error)).into_response();
+    let mut response = Html(approval_html(path, request, request_id, error)).into_response();
     response
         .headers_mut()
         .insert(header::CONTENT_SECURITY_POLICY, policy);
     response
 }
 
-fn approval_html(request: &PendingRequest, request_id: &str, error: Option<&str>) -> String {
+fn approval_html(
+    path: &str,
+    request: &PendingRequest,
+    request_id: &str,
+    error: Option<&str>,
+) -> String {
     let error = error
         .map(|message| format!("<p role=\"alert\">{}</p>", html_escape(message)))
         .unwrap_or_default();
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Approve Memex access</title><style>body{{font:16px system-ui,sans-serif;max-width:42rem;margin:4rem auto;padding:0 1.25rem;color:#171717}}main{{border:1px solid #ddd;border-radius:12px;padding:1.5rem}}code{{overflow-wrap:anywhere}}label{{display:block;margin:1.25rem 0 .5rem}}input{{box-sizing:border-box;width:100%;padding:.7rem}}.actions{{display:flex;gap:.75rem;margin-top:1rem}}button{{padding:.7rem 1rem}}</style></head><body><main><h1>Approve Memex access</h1><p>App label supplied by the client: <strong>{}</strong></p><p>This grants read access to your full Memex history, including configured remote history.</p><p>After approval, your browser will return to this exact destination:</p><p><code>{}</code></p>{error}<form method="post" action="/oauth/authorize"><input type="hidden" name="request_id" value="{}"><label for="owner_key">Owner key</label><input id="owner_key" name="owner_key" type="password" required autocomplete="off"><div class="actions"><button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="deny" formnovalidate>Deny</button></div></form></main></body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Approve Memex access</title><style>body{{font:16px system-ui,sans-serif;max-width:42rem;margin:4rem auto;padding:0 1.25rem;color:#171717}}main{{border:1px solid #ddd;border-radius:12px;padding:1.5rem}}code{{overflow-wrap:anywhere}}label{{display:block;margin:1.25rem 0 .5rem}}input{{box-sizing:border-box;width:100%;padding:.7rem}}.actions{{display:flex;gap:.75rem;margin-top:1rem}}button{{padding:.7rem 1rem}}</style></head><body><main><h1>Approve Memex access</h1><p>App label supplied by the client: <strong>{}</strong></p><p>This grants read access to your full Memex history, including configured remote history.</p><p>After approval, your browser will return to this exact destination:</p><p><code>{}</code></p>{error}<form method="post" action="{path}/oauth/authorize"><input type="hidden" name="request_id" value="{}"><label for="owner_key">Owner key</label><input id="owner_key" name="owner_key" type="password" required autocomplete="off"><div class="actions"><button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="deny" formnovalidate>Deny</button></div></form></main></body></html>"#,
         html_escape(&request.client_name),
         html_escape(&request.redirect_uri),
         html_escape(request_id)
@@ -1652,18 +1695,34 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn public_origin_requires_https_or_loopback_http() {
-        assert_eq!(
-            validate_public_origin("https://example.com/").unwrap(),
-            "https://example.com"
-        );
-        assert_eq!(
-            validate_public_origin("http://127.0.0.1:4567").unwrap(),
-            "http://127.0.0.1:4567"
-        );
-        assert!(validate_public_origin("http://example.com").is_err());
-        assert!(validate_public_origin("https://example.com/base").is_err());
-        assert!(validate_public_origin("https://user@example.com").is_err());
+    fn public_url_requires_https_or_loopback_http() {
+        for (value, origin, path) in [
+            ("https://example.com/", "https://example.com", ""),
+            ("http://127.0.0.1:4567", "http://127.0.0.1:4567", ""),
+            (
+                "https://example.com/memex/",
+                "https://example.com",
+                "/memex",
+            ),
+            ("https://example.com/a/b", "https://example.com", "/a/b"),
+        ] {
+            assert_eq!(
+                validate_public_url(value).unwrap(),
+                (origin.to_owned(), path.to_owned())
+            );
+        }
+        for refused in [
+            "http://example.com",
+            "https://user@example.com",
+            "https://example.com/a?b",
+            "https://example.com/a//b",
+            "https://example.com/{a}",
+            "https://example.com/a%22b",
+            "https://example.com/mcp",
+            "https://example.com/.well-known/a",
+        ] {
+            assert!(validate_public_url(refused).is_err(), "{refused}");
+        }
         assert!(validate_redirect_uri("javascript:alert(1)").is_err());
         assert!(validate_redirect_uri("http://example.com/callback").is_err());
         assert!(validate_redirect_uri("http://127.0.0.1:4567/callback").is_ok());
@@ -1694,7 +1753,7 @@ mod tests {
             scope: SCOPE_READ.into(),
             state: None,
         };
-        let html = approval_html(&request, "request&one", None);
+        let html = approval_html("", &request, "request&one", None);
         assert!(!html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;"));
         assert!(html.contains("request&amp;one"));

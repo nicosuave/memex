@@ -34,15 +34,15 @@ public_url = "https://memex.example.com"
 Command-line values override the corresponding shared configuration values.
 
 For self-hosted ChatGPT or Claude access, enable the built-in single-owner OAuth
-flow with the public origin of your instance:
+flow with the public URL of your instance:
 
 ```bash
 memex mcp --public-url https://memex.example.com
 ```
 
 Point your existing HTTPS reverse proxy at `http://127.0.0.1:5363`, forwarding
-both `/mcp` and the OAuth/discovery routes at the root. The public URL must be an
-origin, without a path prefix, query, or fragment. Plain HTTP is accepted only
+both `/mcp` and the OAuth/discovery routes at the root. To share the host with
+another service, see [Share a host](#share-a-host). Plain HTTP is accepted only
 for loopback development. Memex automatically allows the configured public Host.
 
 Add `https://memex.example.com/mcp` as a custom connector in ChatGPT or Claude,
@@ -56,6 +56,28 @@ including its configured remote machines.
 Every HTTP tool response has credentials redacted before it is sent (`[redaction] egress`, on by
 default), whether or not index-time redaction is enabled, and including results from remote
 machines; see [Secret redaction](configuration.md#secret-redaction).
+
+### Share a host
+
+One address can serve Memex next to something else. Give `public_url` a path:
+
+```toml
+[mcp]
+public_url = "https://mac.example.ts.net/memex"
+```
+
+The connector URL is then `https://mac.example.ts.net/memex/mcp`. Forward
+`/memex` and its two login metadata paths, which the OAuth standards place
+outside it. Keep the paths in the forwarded requests. With Tailscale Funnel:
+
+```sh
+for path in /memex /.well-known/oauth-protected-resource/memex /.well-known/oauth-authorization-server/memex; do
+  tailscale funnel --bg --set-path "$path" "http://127.0.0.1:5363$path"
+done
+```
+
+Local clients keep using `http://127.0.0.1:5363/mcp`. Changing the public URL
+disconnects apps that used the old one; add the connector again with the new URL.
 
 The owner key is in `<root>/web-auth-token` (normally `~/.memex/web-auth-token`),
 the same restricted key file used by Memex's web server. Startup prints its path,
