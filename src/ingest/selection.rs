@@ -181,9 +181,7 @@ fn classify(root: &Root, path: &Path) -> Match {
         .is_some_and(|extension| extension == "jsonl");
     let source = match root.shape {
         Shape::Claude => {
-            let subagents = path
-                .ancestors()
-                .any(|ancestor| ancestor.file_name().is_some_and(|name| name == "subagents"));
+            let subagents = sources::claude::in_subagents_directory(path);
             (jsonl && (!subagents || name.starts_with("agent-")) && (parts.len() <= 2 || subagents))
                 .then_some(SourceKind::Claude)
         }
@@ -797,6 +795,31 @@ mod tests {
             resolve_dirty(&options, &HashSet::from([account]), &state).unwrap(),
             DirtySelection::Resync
         ));
+    }
+
+    #[test]
+    fn claude_home_under_a_subagents_directory_selects_its_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let projects = temp.path().join("subagents/claude/projects");
+        let session = projects.join("-work/2f0c.jsonl");
+        let journal = projects.join("-work/2f0c/subagents/journal.jsonl");
+        write(&session);
+        write(&journal);
+        let mut options = options();
+        options.claude_sources = vec![projects];
+        let state = checkpoint(&temp, &IngestState::default());
+        let hints = HashSet::from([session.clone(), journal]);
+        let DirtySelection::Paths { files, .. } = resolve_dirty(&options, &hints, &state).unwrap()
+        else {
+            panic!("expected targeted selection");
+        };
+        assert_eq!(
+            files,
+            vec![SourceFile {
+                source: SourceKind::Claude,
+                path: session,
+            }]
+        );
     }
 
     #[test]

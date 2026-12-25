@@ -526,9 +526,7 @@ pub fn discover(
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let is_agent = name.starts_with("agent-");
-        let under_subagents = path.ancestors().any(|ancestor| {
-            ancestor.file_name().and_then(|name| name.to_str()) == Some("subagents")
-        });
+        let under_subagents = in_subagents_directory(&path);
         if under_subagents && !is_agent {
             // Workflow journals and other non-transcript files.
             continue;
@@ -928,10 +926,17 @@ fn last_record_timestamp(path: &Path) -> Option<String> {
 }
 
 pub fn is_subagent_path(path: &Path) -> bool {
-    session_id_from_path(path).starts_with("agent-")
-        || path
-            .components()
-            .any(|component| component.as_os_str().to_str() == Some("subagents"))
+    session_id_from_path(path).starts_with("agent-") || in_subagents_directory(path)
+}
+
+/// Whether Claude put this file in a session's `subagents` directory. Claude's own home can
+/// also be in a directory with that name, above `projects`.
+pub(crate) fn in_subagents_directory(path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .filter_map(|ancestor| ancestor.file_name()?.to_str())
+        .find(|name| matches!(*name, "subagents" | "projects"))
+        == Some("subagents")
 }
 
 pub fn classify(path: &Path, is_sidechain: bool) -> ConversationKind {
@@ -2182,6 +2187,25 @@ mod tests {
             files[0].path.file_name().and_then(|name| name.to_str()),
             Some("agent-child.jsonl")
         );
+    }
+
+    #[test]
+    fn a_claude_home_under_a_subagents_directory_holds_ordinary_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("subagents/claude/projects");
+        let session = root.join("-Users-nico-Code-memex/2f0c.jsonl");
+        let journal = root.join("-Users-nico-Code-memex/2f0c/subagents/journal.jsonl");
+        let agent = journal.with_file_name("agent-a1.jsonl");
+        fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        for path in [&session, &journal, &agent] {
+            fs::write(path, "{}\n").unwrap();
+        }
+
+        let files = discover(&root, false, None).unwrap();
+        let paths: Vec<_> = files.into_iter().map(|file| file.path).collect();
+        assert_eq!(paths, [agent.clone(), session.clone()]);
+        assert_eq!(classify(&session, false), ConversationKind::Main);
+        assert_eq!(classify(&agent, false), ConversationKind::Subagent);
     }
 
     #[test]
