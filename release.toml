@@ -14,6 +14,12 @@ tag = true
 # Commit message format (no "chore: " prefix)
 pre-release-commit-message = "Release {{crate_name}} version {{version}}"
 
+# One commit per released crate. Memex is a workspace (crates/depot), and cargo-release
+# makes one consolidated commit for a workspace by default, rendering the message without
+# {{crate_name}} or, unless every crate shares a version, {{version}}. That left v0.43.0's
+# commit titled with the raw template. `cargo release` from the root releases only memex.
+consolidate-commits = false
+
 # Sign commits (set to true if you use GPG signing)
 sign-commit = false
 sign-tag = false
