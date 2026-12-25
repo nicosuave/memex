@@ -1566,11 +1566,31 @@ fn approval_html(
     let error = error
         .map(|message| format!("<p role=\"alert\">{}</p>", html_escape(message)))
         .unwrap_or_default();
+    let place = match Url::parse(&request.redirect_uri) {
+        Ok(url) if is_loopback_host(&url) => "an app on the computer you are using now".to_owned(),
+        Ok(url) => url.host_str().unwrap_or_default().to_owned(),
+        Err(_) => String::new(),
+    };
+    // Kept in step with Comradex's page, which people see alongside this one.
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Approve Memex access</title><style>body{{font:16px system-ui,sans-serif;max-width:42rem;margin:4rem auto;padding:0 1.25rem;color:#171717}}main{{border:1px solid #ddd;border-radius:12px;padding:1.5rem}}code{{overflow-wrap:anywhere}}label{{display:block;margin:1.25rem 0 .5rem}}input{{box-sizing:border-box;width:100%;padding:.7rem}}.actions{{display:flex;gap:.75rem;margin-top:1rem}}button{{padding:.7rem 1rem}}</style></head><body><main><h1>Approve Memex access</h1><p>App label supplied by the client: <strong>{}</strong></p><p>This grants read access to your full Memex history, including configured remote history.</p><p>After approval, your browser will return to this exact destination:</p><p><code>{}</code></p>{error}<form method="post" action="{path}/oauth/authorize"><input type="hidden" name="request_id" value="{}"><label for="owner_key">Owner key</label><input id="owner_key" name="owner_key" type="password" required autocomplete="off"><div class="actions"><button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="deny" formnovalidate>Deny</button></div></form></main></body></html>"#,
-        html_escape(&request.client_name),
-        html_escape(&request.redirect_uri),
-        html_escape(request_id)
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect to Memex</title><style>
+:root{{color-scheme:light dark;--line:light-dark(#e4e4e7,#27272a);--muted:light-dark(#71717a,#a1a1aa);--card:light-dark(#fff,#18181b);--text:light-dark(#09090b,#fafafa)}}
+*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:1rem;background:light-dark(#fafafa,#09090b);color:var(--text);font:14px/1.5 system-ui,sans-serif}}
+main{{width:100%;max-width:26rem;padding:1.5rem;border:1px solid var(--line);border-radius:.75rem;background:var(--card)}}
+h1{{margin:0 0 .5rem;font-size:1.125rem}}p{{margin:0 0 1rem}}strong,code{{overflow-wrap:anywhere}}.muted{{color:var(--muted)}}[role=alert]{{color:light-dark(#dc2626,#f87171)}}
+label{{display:block;margin-bottom:.375rem;font-weight:500}}input{{width:100%;height:2.25rem;margin-bottom:1rem;padding:0 .75rem;border:1px solid var(--line);border-radius:.375rem;background:transparent;color:inherit;font:inherit}}
+div{{display:flex;gap:.5rem}}button{{flex:1;height:2.25rem;border:1px solid var(--line);border-radius:.375rem;background:transparent;color:inherit;font:inherit;font-weight:500;cursor:pointer}}button.main{{border-color:var(--text);background:var(--text);color:var(--card)}}
+</style></head><body><main><h1>Connect to Memex</h1>
+<p>An app calling itself <strong>{name}</strong> wants to read your full Memex history, including configured remote history.</p>
+<p class="muted">Access goes to <strong>{place}</strong><br><code>{redirect}</code></p>{error}
+<form method="post" action="{path}/oauth/authorize"><input type="hidden" name="request_id" value="{id}">
+<label for="owner_key">Owner key</label><input id="owner_key" name="owner_key" type="password" required autofocus autocomplete="off">
+<p class="muted">On the computer running Memex, it is normally in <code>~/.memex/web-auth-token</code>.</p>
+<div><button type="submit" name="decision" value="deny" formnovalidate>Deny</button><button class="main" type="submit" name="decision" value="approve">Approve</button></div></form></main></body></html>"#,
+        name = html_escape(&request.client_name),
+        place = html_escape(&place),
+        redirect = html_escape(&request.redirect_uri),
+        id = html_escape(request_id),
     )
 }
 
@@ -1757,6 +1777,14 @@ mod tests {
         assert!(!html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;"));
         assert!(html.contains("request&amp;one"));
+        assert!(html.contains("<strong>example.com</strong>"));
+
+        let local = PendingRequest {
+            redirect_uri: "http://127.0.0.1:4100/callback".into(),
+            ..request
+        };
+        let html = approval_html("", &local, "request", None);
+        assert!(html.contains("an app on the computer you are using now"));
     }
 
     #[test]
