@@ -2954,10 +2954,14 @@ fn infer_session_kind(
         // on projects such as `my-subagents-tool`.
         SourceKind::Muse | SourceKind::Claude | SourceKind::Cursor => {
             let normalized = source_path.replace('\\', "/");
-            if normalized
-                .split('/')
-                .any(|c| c == "subagents" || c == "subagent")
-            {
+            let subagent = if source == SourceKind::Claude {
+                crate::sources::claude::in_subagents_directory(Path::new(&normalized))
+            } else {
+                normalized
+                    .split('/')
+                    .any(|c| c == "subagents" || c == "subagent")
+            };
+            if subagent {
                 return Some("subagent".to_string());
             }
             // Same agent-file convention as the Claude parser's
