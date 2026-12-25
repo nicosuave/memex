@@ -1074,6 +1074,19 @@ mod background_tests {
             .to_owned()
     }
 
+    /// A data root whose reads never refresh the index. With the default freshness, each
+    /// hydrate first indexes the transcripts under the real HOME, which on a machine with a
+    /// large `~/.claude` outlasts the client timeout. These tests exercise tasks, not indexing.
+    fn task_root() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("temporary MCP root");
+        std::fs::write(
+            root.path().join("config.toml"),
+            "auto_index_on_search = false\n",
+        )
+        .expect("write MCP test config");
+        root
+    }
+
     fn task_id(created: &Value) -> String {
         assert_eq!(created["result"]["resultType"], "task", "{created}");
         created["result"]["taskId"]
@@ -1085,7 +1098,7 @@ mod background_tests {
     /// One stateless HTTP request starts a task and later, separate requests read it.
     #[test]
     fn http_tasks_outlive_the_request_that_started_them() {
-        let root = tempfile::tempdir().expect("temporary MCP root");
+        let root = task_root();
         let server = spawn_http_with(
             Some(root.path().to_owned()),
             options(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
@@ -1120,7 +1133,7 @@ mod background_tests {
     /// that declares the tasks extension.
     #[test]
     fn http_calls_within_the_threshold_answer_inline() {
-        let root = tempfile::tempdir().expect("temporary MCP root");
+        let root = task_root();
         let server = spawn_http(
             Some(root.path().to_owned()),
             options(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
@@ -1141,7 +1154,7 @@ mod background_tests {
     /// Each OAuth grant sees only its own tasks, and keeps them across a token refresh.
     #[test]
     fn http_tasks_belong_to_one_oauth_grant_across_refresh() {
-        let root = tempfile::tempdir().expect("temporary MCP root");
+        let root = task_root();
         // OAuth binds tokens to the public URL, so the port has to be known up front.
         let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .and_then(|listener| listener.local_addr())
