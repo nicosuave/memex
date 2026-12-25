@@ -32,7 +32,14 @@ impl OAuthMcpServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("reserve OAuth MCP port");
         let address = listener.local_addr().expect("reserved OAuth MCP address");
         drop(listener);
-        Self::start_at(root, address)
+        Self::start_at(root, address, "")
+    }
+
+    fn start_under(root: &Path, path: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve OAuth MCP port");
+        let address = listener.local_addr().expect("reserved OAuth MCP address");
+        drop(listener);
+        Self::start_at(root, address, path)
     }
 
     fn restart(root: &Path, public_url: &str) -> Self {
@@ -41,11 +48,11 @@ impl OAuthMcpServer {
             .expect("test OAuth URL uses loopback HTTP")
             .parse::<SocketAddr>()
             .expect("OAuth MCP socket address");
-        Self::start_at(root, address)
+        Self::start_at(root, address, "")
     }
 
-    fn start_at(root: &Path, address: SocketAddr) -> Self {
-        let public_url = format!("http://{address}");
+    fn start_at(root: &Path, address: SocketAddr, path: &str) -> Self {
+        let public_url = format!("http://{address}{path}");
         let mcp_url = format!("{public_url}/mcp");
 
         let mut child = Command::new(env!("CARGO_BIN_EXE_memex"))
@@ -83,7 +90,7 @@ impl OAuthMcpServer {
                     );
                 }
             };
-            if line == format!("MCP listening on {mcp_url}") {
+            if line == format!("MCP listening on http://{address}/mcp") {
                 break;
             }
             startup_lines.push(line);
@@ -100,6 +107,14 @@ impl OAuthMcpServer {
             mcp_url,
             client,
         }
+    }
+
+    /// What a browser sends: the public URL without its path.
+    fn origin(&self) -> String {
+        reqwest::Url::parse(&self.public_url)
+            .expect("public URL")
+            .origin()
+            .ascii_serialization()
     }
 
     fn endpoint(&self, path: &str) -> String {
@@ -191,7 +206,7 @@ impl OAuthMcpServer {
     fn approval(&self, request_id: &str, owner_key: &str, decision: &str) -> Response {
         self.client
             .post(self.endpoint("/oauth/authorize"))
-            .header("Origin", &self.public_url)
+            .header("Origin", self.origin())
             .form(&[
                 ("request_id", request_id),
                 ("owner_key", owner_key),
@@ -824,6 +839,75 @@ fn read_scope_grants_refresh_beyond_the_previous_history_cap() {
         StatusCode::UNAUTHORIZED,
         "replaying the first retained refresh token must revoke the latest access token"
     );
+}
+
+#[test]
+fn a_public_url_with_a_path_keeps_everything_under_it() {
+    let root = tempfile::tempdir().expect("OAuth MCP root");
+    let server = OAuthMcpServer::start_under(root.path(), "/memex");
+    let origin = server.origin();
+    let get = |url: String| server.client.get(url).send().expect("request");
+
+    let challenge = server.mcp_tools(None);
+    assert_eq!(challenge.status(), StatusCode::UNAUTHORIZED);
+    let metadata = format!("{origin}/.well-known/oauth-protected-resource/memex/mcp");
+    assert!(
+        challenge.headers()["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .contains(&format!("resource_metadata=\"{metadata}\""))
+    );
+    let protected = json_response(get(metadata), StatusCode::OK);
+    assert_eq!(protected["resource"], server.mcp_url);
+    assert_eq!(
+        protected["authorization_servers"],
+        json!([server.public_url])
+    );
+    let authorization = json_response(
+        get(format!(
+            "{origin}/.well-known/oauth-authorization-server/memex"
+        )),
+        StatusCode::OK,
+    );
+    assert_eq!(authorization["issuer"], server.public_url);
+    assert_eq!(
+        authorization["token_endpoint"],
+        server.endpoint("/oauth/token")
+    );
+    // Another service may own these.
+    for other in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server",
+        "/oauth/authorize",
+    ] {
+        let response = get(format!("{origin}{other}"));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{other}");
+    }
+
+    let owner_key = OAuthMcpServer::owner_key(root.path());
+    let client_id = server.register("path test client");
+    let page = server
+        .authorize_get(&client_id, REDIRECT_URI, &server.mcp_url, VERIFIER, "page")
+        .text()
+        .expect("approval page");
+    assert!(page.contains("action=\"/memex/oauth/authorize\""), "{page}");
+    let code = server.approve_code(&client_id, &owner_key, VERIFIER, "path");
+    let issued =
+        tokens(server.exchange_code(&client_id, &code, REDIRECT_URI, VERIFIER, &server.mcp_url));
+    let listed = mcp_payload(server.mcp_tools(Some(&issued.access)));
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
+
+    // Local clients keep the address they had.
+    let local = server
+        .client
+        .post(format!("{origin}/mcp"))
+        .bearer_auth(&owner_key)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+        .send()
+        .expect("local MCP request");
+    assert_eq!(local.status(), StatusCode::OK);
 }
 
 #[test]

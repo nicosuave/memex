@@ -184,8 +184,14 @@ pub(super) async fn run(
             // Origins are explicitly allowlisted and credentials remain bearer-only.
             .allow_headers(AllowHeaders::mirror_request())
             .expose_headers(Any);
-        let protected = Router::new()
-            .nest_service("/mcp", service)
+        // Local clients keep using /mcp when the public URL has a path.
+        let mut resource = Router::new().nest_service("/mcp", service.clone());
+        if let Some(path) = oauth.as_ref().map(|oauth| oauth.path())
+            && !path.is_empty()
+        {
+            resource = resource.nest_service(&format!("{path}/mcp"), service);
+        }
+        let protected = resource
             .layer(cors)
             .layer(middleware::from_fn_with_state(access, authorize));
         // Health is deliberately outside resource authorization so the daemon
