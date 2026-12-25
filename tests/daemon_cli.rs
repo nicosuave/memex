@@ -381,13 +381,88 @@ fn mcp_initialize_response(
     host: Option<&str>,
     origin: Option<&str>,
 ) -> (reqwest::StatusCode, String) {
-    let owner_key =
+    mcp_initialize_with(&owner_key(root), address, host, origin)
+}
+
+fn owner_key(root: &Path) -> String {
+    let key =
         std::fs::read_to_string(root.join("web-auth-token")).expect("generated MCP owner key");
-    assert!(!owner_key.trim().is_empty());
+    assert!(!key.trim().is_empty());
+    key.trim().to_owned()
+}
+
+/// Sign in as an app does, and return its access token.
+fn sign_in(root: &Path, url: &str) -> String {
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let callback = "http://127.0.0.1/callback";
+    // The example pair of RFC 7636.
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let resource = format!("{url}/mcp");
+    let app: serde_json::Value = client
+        .post(format!("{url}/oauth/register"))
+        .json(&json!({"redirect_uris":[callback]}))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let app = app["client_id"].as_str().unwrap();
+    let page = client
+        .get(format!("{url}/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", app),
+            ("redirect_uri", callback),
+            ("code_challenge", challenge),
+            ("code_challenge_method", "S256"),
+            ("resource", &resource),
+        ])
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    let request = page.split("name=\"request_id\" value=\"").nth(1).unwrap();
+    let approved = client
+        .post(format!("{url}/oauth/authorize"))
+        .form(&[
+            ("request_id", request.split('"').next().unwrap()),
+            ("owner_key", &owner_key(root)),
+            ("decision", "approve"),
+        ])
+        .send()
+        .unwrap();
+    let location = approved.headers()["location"].to_str().unwrap();
+    let code = location.split("code=").nth(1).unwrap();
+    let tokens: serde_json::Value = client
+        .post(format!("{url}/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", app),
+            ("code", code.split('&').next().unwrap()),
+            ("redirect_uri", callback),
+            ("code_verifier", verifier),
+            ("resource", &resource),
+        ])
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    tokens["access_token"].as_str().unwrap().to_owned()
+}
+
+fn mcp_initialize_with(
+    token: &str,
+    address: SocketAddr,
+    host: Option<&str>,
+    origin: Option<&str>,
+) -> (reqwest::StatusCode, String) {
     let client = client();
     let mut request = client
         .post(format!("http://{address}/mcp"))
-        .bearer_auth(owner_key.trim())
+        .bearer_auth(token)
         .header("Accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", MCP_PROTOCOL)
         .json(&json!({
@@ -551,12 +626,14 @@ fn standalone_mcp_uses_config_and_explicit_options_replace_it() {
 
     let mut from_config = ChildGuard::spawn(&dirs, &["mcp", "--root", root]);
     wait_for_health(&mut from_config, configured, "memex-mcp");
-    initialize_mcp(
-        dirs.root.path(),
+    let token = sign_in(dirs.root.path(), &format!("http://{configured}"));
+    let (status, body) = mcp_initialize_with(
+        &token,
         configured,
         Some("config.example"),
         Some("https://config.example"),
     );
+    assert_eq!(status, 200, "{body}");
     from_config.stop();
     assert_listener_closes(configured);
 
@@ -594,15 +671,17 @@ fn standalone_mcp_uses_config_and_explicit_options_replace_it() {
         .json()
         .expect("OAuth metadata JSON");
     assert_eq!(metadata["issuer"], explicit_url);
-    initialize_mcp(
-        dirs.root.path(),
+    let token = sign_in(dirs.root.path(), &explicit_url);
+    let (status, body) = mcp_initialize_with(
+        &token,
         explicit,
         Some("override.example"),
         Some("https://override.example"),
     );
+    assert_eq!(status, 200, "{body}");
     assert_eq!(
-        mcp_initialize_response(
-            dirs.root.path(),
+        mcp_initialize_with(
+            &token,
             explicit,
             Some("stale.example"),
             Some("https://override.example"),
@@ -611,8 +690,8 @@ fn standalone_mcp_uses_config_and_explicit_options_replace_it() {
         reqwest::StatusCode::FORBIDDEN
     );
     assert_eq!(
-        mcp_initialize_response(
-            dirs.root.path(),
+        mcp_initialize_with(
+            &token,
             explicit,
             Some("override.example"),
             Some("https://stale.example"),

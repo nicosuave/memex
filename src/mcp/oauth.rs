@@ -366,6 +366,8 @@ impl OAuthServer {
 }
 
 pub(super) fn revoke_all(paths: &Paths) -> Result<usize> {
+    // First, so that nothing can be approved with the old key meanwhile.
+    crate::web_auth::replace_secret(paths)?;
     let database = paths.root.join(DATABASE_FILE);
     if !database.exists() {
         return Ok(0);

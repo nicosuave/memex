@@ -23,22 +23,34 @@ pub(crate) const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const TOKEN_FILE: &str = "web-auth-token";
 type HmacSha256 = Hmac<Sha256>;
 
+/// When a browser session started, and the owner key it was opened with.
+type Session = (Instant, [u8; ACCESS_TOKEN_BYTES]);
+
 pub struct WebAuth {
-    secret: [u8; ACCESS_TOKEN_BYTES],
-    sessions: Mutex<HashMap<[u8; 32], Instant>>,
+    path: PathBuf,
+    /// The secret each session came from, and when: replacing it ends them.
+    sessions: Mutex<HashMap<[u8; 32], Session>>,
     used_bootstrap_tokens: Mutex<HashMap<[u8; 32], u64>>,
 }
 
 impl WebAuth {
     pub fn load_or_create(paths: &Paths) -> Result<Self> {
+        load_or_create_secret(paths)?;
         Ok(Self {
-            secret: load_or_create_secret(paths)?,
+            path: token_path(paths),
             sessions: Mutex::new(HashMap::new()),
             used_bootstrap_tokens: Mutex::new(HashMap::new()),
         })
     }
 
+    /// Read each time, so that `memex mcp --revoke-all` reaches servers that
+    /// are already running.
+    fn secret(&self) -> Result<[u8; ACCESS_TOKEN_BYTES]> {
+        read_secret(&self.path)
+    }
+
     pub fn create_bootstrap_token(&self) -> Result<String> {
+        let secret = self.secret()?;
         let expires_at = SystemTime::now()
             .checked_add(BOOTSTRAP_TTL)
             .ok_or_else(|| anyhow!("bootstrap expiry overflow"))?
@@ -49,7 +61,7 @@ impl WebAuth {
         payload[..8].copy_from_slice(&expires_at.to_be_bytes());
         fill_random(&mut payload[8..])?;
 
-        let signature = sign_bootstrap(&self.secret, &payload);
+        let signature = sign_bootstrap(&secret, &payload);
         let mut token = [0_u8; BOOTSTRAP_TOKEN_BYTES];
         token[..BOOTSTRAP_PAYLOAD_BYTES].copy_from_slice(&payload);
         token[BOOTSTRAP_PAYLOAD_BYTES..].copy_from_slice(&signature);
@@ -64,7 +76,8 @@ impl WebAuth {
             .try_into()
             .map_err(|_| anyhow!("invalid bootstrap token"))?;
         let (payload, signature) = token.split_at(BOOTSTRAP_PAYLOAD_BYTES);
-        let mut mac = HmacSha256::new_from_slice(&self.secret).expect("valid HMAC key");
+        let secret = self.secret()?;
+        let mut mac = HmacSha256::new_from_slice(&secret).expect("valid HMAC key");
         mac.update(payload);
         if mac.verify_slice(signature).is_err() {
             bail!("invalid bootstrap token");
@@ -96,7 +109,7 @@ impl WebAuth {
         self.sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(session_fingerprint, Instant::now());
+            .insert(session_fingerprint, (Instant::now(), secret));
         Ok(URL_SAFE_NO_PAD.encode(session))
     }
 
@@ -107,7 +120,8 @@ impl WebAuth {
         let Ok(candidate) = <[u8; ACCESS_TOKEN_BYTES]>::try_from(decoded) else {
             return false;
         };
-        bool::from(self.secret.ct_eq(&candidate))
+        self.secret()
+            .is_ok_and(|secret| bool::from(secret.ct_eq(&candidate)))
     }
 
     pub fn authorize_session(&self, encoded: &str) -> bool {
@@ -118,12 +132,17 @@ impl WebAuth {
             return false;
         };
         let fingerprint: [u8; 32] = Sha256::digest(session).into();
+        let Ok(secret) = self.secret() else {
+            return false;
+        };
         let now = Instant::now();
         let mut sessions = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sessions.retain(|_, created_at| now.duration_since(*created_at) <= SESSION_TTL);
+        sessions.retain(|_, (created_at, from)| {
+            *from == secret && now.duration_since(*created_at) <= SESSION_TTL
+        });
         sessions.contains_key(&fingerprint)
     }
 
@@ -136,7 +155,7 @@ impl WebAuth {
             .saturating_sub(1);
         let mut payload = [0_u8; BOOTSTRAP_PAYLOAD_BYTES];
         payload[..8].copy_from_slice(&expires_at.to_be_bytes());
-        let signature = sign_bootstrap(&self.secret, &payload);
+        let signature = sign_bootstrap(&self.secret().unwrap(), &payload);
         let mut token = [0_u8; BOOTSTRAP_TOKEN_BYTES];
         token[..BOOTSTRAP_PAYLOAD_BYTES].copy_from_slice(&payload);
         token[BOOTSTRAP_PAYLOAD_BYTES..].copy_from_slice(&signature);
@@ -158,7 +177,43 @@ fn load_or_create_secret(paths: &Paths) -> Result<[u8; ACCESS_TOKEN_BYTES]> {
     }
 }
 
+/// Replace the secret, if there is one. Everything that relied on it ends.
+pub fn replace_secret(paths: &Paths) -> Result<bool> {
+    let path = token_path(paths);
+    match read_secret(&path) {
+        Ok(_) => {}
+        Err(_) if !path.exists() => return Ok(false),
+        // Do not follow or overwrite something that is not Memex's key file.
+        Err(error) => return Err(error),
+    }
+    let (_, temp_path) = write_new_secret(&path)?;
+    if let Err(error) = std::fs::rename(&temp_path, &path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error).with_context(|| format!("failed to replace {}", path.display()));
+    }
+    sync_directory(path.parent().unwrap_or(Path::new(".")))?;
+    Ok(true)
+}
+
 fn publish_new_secret(path: &Path) -> Result<Option<[u8; ACCESS_TOKEN_BYTES]>> {
+    let (secret, temp_path) = write_new_secret(path)?;
+    let published = std::fs::hard_link(&temp_path, path);
+    let removed = std::fs::remove_file(&temp_path);
+    match published {
+        Ok(()) => {
+            removed.with_context(|| {
+                format!("failed to remove temporary token {}", temp_path.display())
+            })?;
+            sync_directory(path.parent().unwrap_or(Path::new(".")))?;
+            Ok(Some(secret))
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("failed to publish {}", path.display())),
+    }
+}
+
+/// A new secret, in a private temporary file next to `path`.
+fn write_new_secret(path: &Path) -> Result<([u8; ACCESS_TOKEN_BYTES], PathBuf)> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("web auth token path has no parent: {}", path.display()))?;
@@ -194,23 +249,7 @@ fn publish_new_secret(path: &Path) -> Result<Option<[u8; ACCESS_TOKEN_BYTES]>> {
         }
         drop(file);
 
-        match std::fs::hard_link(&temp_path, path) {
-            Ok(()) => {
-                std::fs::remove_file(&temp_path).with_context(|| {
-                    format!("failed to remove temporary token {}", temp_path.display())
-                })?;
-                sync_directory(parent)?;
-                return Ok(Some(secret));
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                let _ = std::fs::remove_file(&temp_path);
-                return Ok(None);
-            }
-            Err(err) => {
-                let _ = std::fs::remove_file(&temp_path);
-                return Err(err).with_context(|| format!("failed to publish {}", path.display()));
-            }
-        }
+        return Ok((secret, temp_path));
     }
 
     bail!("failed to allocate a temporary web auth token file")
@@ -374,6 +413,27 @@ mod tests {
 
         assert!(auth.authorize_session(&session));
         assert!(auth.exchange_bootstrap_token(&bootstrap).is_err());
+    }
+
+    #[test]
+    fn replacing_the_secret_reaches_running_servers_and_ends_sessions() {
+        let temp = TempDir::new().unwrap();
+        let paths = Paths::new(Some(temp.path().to_path_buf())).unwrap();
+        assert!(!replace_secret(&paths).unwrap());
+        let auth = WebAuth::load_or_create(&paths).unwrap();
+        let old = std::fs::read_to_string(token_path(&paths)).unwrap();
+        let session = auth
+            .exchange_bootstrap_token(&auth.create_bootstrap_token().unwrap())
+            .unwrap();
+        let unused = auth.create_bootstrap_token().unwrap();
+
+        assert!(replace_secret(&paths).unwrap());
+        let new = std::fs::read_to_string(token_path(&paths)).unwrap();
+        assert!(!auth.authorize_bearer(old.trim()));
+        assert!(auth.authorize_bearer(new.trim()));
+        assert!(!auth.authorize_session(&session));
+        assert!(auth.exchange_bootstrap_token(&unused).is_err());
+        assert_eq!(std::fs::read_dir(&paths.root).unwrap().count(), 1);
     }
 
     #[test]

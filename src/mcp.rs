@@ -1169,7 +1169,6 @@ mod background_tests {
         let (alice, alice_refresh) =
             oauth::seed_test_grant(&paths, &public_url, "alice").expect("seed alice");
         let (bob, _) = oauth::seed_test_grant(&paths, &public_url, "bob").expect("seed bob");
-        let bearer = bearer_token(&root);
         let mcp = McpClient::new(&server);
 
         let task_id = task_id(&mcp.hydrate(&alice, true));
@@ -1178,16 +1177,14 @@ mod background_tests {
             "completed"
         );
 
-        // Neither another grant nor the local bearer token can read or cancel it, and both
-        // get the same answer as for an ID that never existed.
+        // Another grant cannot read or cancel it, and gets the same answer as for an ID
+        // that never existed.
         let missing = mcp.get_task(&bob, "not-a-task")["error"]["code"].clone();
         assert_eq!(missing, -32602);
-        for token in [&bob, &bearer] {
-            let read = mcp.get_task(token, &task_id);
-            assert_eq!(read["error"]["code"], missing, "{read}");
-            let cancel = mcp.call(token, "tasks/cancel", json!({"taskId": task_id}), true);
-            assert_eq!(cancel["error"]["code"], missing, "{cancel}");
-        }
+        let read = mcp.get_task(&bob, &task_id);
+        assert_eq!(read["error"]["code"], missing, "{read}");
+        let cancel = mcp.call(&bob, "tasks/cancel", json!({"taskId": task_id}), true);
+        assert_eq!(cancel["error"]["code"], missing, "{cancel}");
 
         // Refreshing rotates the access token but keeps the grant, and with it the task.
         let refreshed: Value = mcp

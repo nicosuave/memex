@@ -542,8 +542,11 @@ fn metadata_registration_authentication_and_public_url_validation() {
     );
 
     let owner_key = OAuthMcpServer::owner_key(root.path());
-    let owner_access = mcp_payload(server.mcp_tools(Some(&owner_key)));
-    assert_eq!(owner_access["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        server.mcp_tools(Some(&owner_key)).status(),
+        StatusCode::UNAUTHORIZED,
+        "the owner key only approves apps"
+    );
 
     let client_id = server.register("metadata test client");
     let wrong_redirect = server.authorize_get(
@@ -898,16 +901,20 @@ fn a_public_url_with_a_path_keeps_everything_under_it() {
     let listed = mcp_payload(server.mcp_tools(Some(&issued.access)));
     assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 6);
 
-    // Local clients keep the address they had.
-    let local = server
-        .client
-        .post(format!("{origin}/mcp"))
-        .bearer_auth(&owner_key)
-        .header("Accept", "application/json, text/event-stream")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
-        .send()
-        .expect("local MCP request");
-    assert_eq!(local.status(), StatusCode::OK);
+    // Local clients keep the address they had, and sign in too.
+    let local = |token: &str| {
+        server
+            .client
+            .post(format!("{origin}/mcp"))
+            .bearer_auth(token)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+            .send()
+            .expect("local MCP request")
+            .status()
+    };
+    assert_eq!(local(&issued.access), StatusCode::OK);
+    assert_eq!(local(&owner_key), StatusCode::UNAUTHORIZED);
 }
 
 #[test]
@@ -938,8 +945,8 @@ fn grants_persist_and_revoke_individually_or_all_at_once() {
     let code = server.approve_code(&client_id, &owner_key, VERIFIER, "revoke-all");
     let revoke_all =
         tokens(server.exchange_code(&client_id, &code, REDIRECT_URI, VERIFIER, &server.mcp_url));
-    drop(server);
 
+    // While the server runs, as when a key has leaked.
     let output = Command::new(env!("CARGO_BIN_EXE_memex"))
         .args(["mcp", "--root"])
         .arg(root.path())
@@ -952,7 +959,6 @@ fn grants_persist_and_revoke_individually_or_all_at_once() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let server = OAuthMcpServer::restart(root.path(), &public_url);
     assert_eq!(
         server.mcp_tools(Some(&revoke_all.access)).status(),
         StatusCode::UNAUTHORIZED
@@ -961,4 +967,48 @@ fn grants_persist_and_revoke_individually_or_all_at_once() {
         server.refresh(&client_id, &revoke_all.refresh),
         "invalid_grant",
     );
+    let new_key = OAuthMcpServer::owner_key(root.path());
+    assert_ne!(new_key, owner_key);
+    let page = server
+        .authorize_get(&client_id, REDIRECT_URI, &server.mcp_url, VERIFIER, "old")
+        .text()
+        .expect("approval page");
+    let old = server.approval(&input_value(&page, "request_id"), &owner_key, "approve");
+    assert_eq!(old.status(), StatusCode::UNAUTHORIZED);
+    let code = server.approve_code(&client_id, &new_key, VERIFIER, "new");
+    let issued =
+        tokens(server.exchange_code(&client_id, &code, REDIRECT_URI, VERIFIER, &server.mcp_url));
+    assert_eq!(
+        server.mcp_tools(Some(&issued.access)).status(),
+        StatusCode::OK
+    );
+}
+
+#[test]
+fn unfinished_requests_do_not_block_others_for_good() {
+    use std::io::{Read, Write};
+    let root = tempfile::tempdir().expect("OAuth MCP root");
+    let server = OAuthMcpServer::start(root.path());
+    let address = server.public_url.strip_prefix("http://").unwrap();
+    let stuck: Vec<_> = (0..140)
+        .map(|_| {
+            let mut stream = std::net::TcpStream::connect(address).expect("connect");
+            let _ = write!(
+                stream,
+                "POST /oauth/register HTTP/1.1\r\nHost: {address}\r\n\
+                 Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{"
+            );
+            stream
+        })
+        .collect();
+    let mut first = &stuck[0];
+    first
+        .set_read_timeout(Some(Duration::from_secs(45)))
+        .unwrap();
+    let mut answer = [0; 12];
+    first.read_exact(&mut answer).expect("an answer in time");
+    assert_eq!(&answer, b"HTTP/1.1 408");
+    // The others are let go just after the first.
+    std::thread::sleep(Duration::from_secs(2));
+    server.register("another app");
 }
