@@ -3153,6 +3153,8 @@ dependencies = [
  "hashbrown 0.17.2",
  "hf-hub 0.5.0",
  "hmac",
+ "hyper",
+ "hyper-util",
  "indicatif 0.17.11",
  "libc",
  "libloading 0.8.9",

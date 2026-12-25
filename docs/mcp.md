@@ -85,15 +85,19 @@ never the key. Enter it only on your Memex instance's approval page; the chat
 client receives its own access and refresh tokens, including when it requests only
 `memex:read` or omits the scope. Access tokens last one hour; rotating refresh tokens
 last 30 days from issuance. Grants survive server restarts.
-To disconnect all OAuth clients, run:
+If a login or the owner key may have leaked, run:
 
 ```bash
 memex mcp --revoke-all
 ```
 
-Use the same `--root` as the server if customized. Revocation invalidates issued
-OAuth grants without rotating the owner key. Existing direct bearer clients can
-still use that key, so revoke-all does not disconnect those clients.
+It disconnects every app and replaces the owner key, also for a running server.
+Browser sessions of Memex's web server end too. Use the same `--root` as the server
+if customized.
+
+With a public URL, the owner key only approves apps. It is not accepted as a bearer
+token, on this computer either: connect local clients over stdio
+(`memex mcp --transport stdio`), or let them sign in like any other app.
 
 Without `--public-url`, HTTP uses the existing static bearer configuration:
 `Authorization: Bearer <token>` from `web-auth-token`. For a browser that calls

@@ -980,7 +980,7 @@ EXAMPLES:
         /// Public HTTPS origin enabling built-in OAuth (e.g. https://memex.example.com)
         #[arg(long)]
         public_url: Option<String>,
-        /// Revoke all OAuth grants in this data directory and exit
+        /// Disconnect every app, replace the owner key and exit
         #[arg(long)]
         revoke_all: bool,
     },
@@ -2295,7 +2295,7 @@ pub fn run() -> Result<()> {
         } => {
             if revoke_all {
                 let count = crate::mcp::revoke_all(root)?;
-                println!("Revoked {count} OAuth grants");
+                println!("Revoked {count} OAuth grants and replaced the owner key");
                 return Ok(());
             }
             anyhow::ensure!(
