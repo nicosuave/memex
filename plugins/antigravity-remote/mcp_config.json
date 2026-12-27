@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "memex-remote": {
+      "url": "${MEMEX_MCP_URL}",
+      "variables": [
+        {
+          "name": "MEMEX_MCP_URL",
+          "title": "Memex MCP URL",
+          "description": "Full Streamable HTTP endpoint URL for your Memex MCP server, such as https://memex.example.com/mcp"
+        }
+      ]
+    }
+  }
+}
