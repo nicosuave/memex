@@ -9,7 +9,7 @@
 +  depends_on "duckdb"
    depends_on "onnxruntime"
 -
--  uses_from_macos "sqlite"
+-  uses_from_macos "sqlite", since: :tahoe # requires sqlite3_set_clientdata
 +  # Apple's SQLite cannot open a checkpointed WAL database read-only after its sidecars are removed.
 +  depends_on "sqlite"
 

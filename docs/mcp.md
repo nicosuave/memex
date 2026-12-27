@@ -139,6 +139,25 @@ the client's PATH. For a local build, run `mbx build` (or `cargo build` when
 Boxington is unavailable) and use the resulting binary. Existing installed
 versions need this change before they can run `mcp`.
 
+### Antigravity
+
+From a checkout of this repository, install the local stdio plugin:
+
+```sh
+agy plugin install plugins/antigravity
+```
+
+To connect to a remote Memex MCP server over Streamable HTTP and OAuth instead,
+install the remote plugin:
+
+```sh
+agy plugin install plugins/antigravity-remote
+```
+
+Open the plugin in Antigravity's Customizations page, set `MEMEX_MCP_URL` to your
+server's endpoint (such as `https://memex.example.com/mcp`), enable it, and
+approve the OAuth prompt with your owner key.
+
 | Tool | Behavior |
 | --- | --- |
 | `search` | Compact hits with provenance, match snippets, selected machines, and failures. Shares CLI ranking, multi-query fusion, filters and projection. `content: "all"` also returns dreams consolidated by [`memex dream`](dreaming.md#reading-dreams) as `kind: "dream"` hits with citations; `content: "dreams"` returns them alone. |

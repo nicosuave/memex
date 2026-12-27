@@ -1,0 +1,12 @@
+{
+  "name": "memex",
+  "displayName": "Memex",
+  "version": "0.1.0",
+  "description": "Search and read agent conversation history, saved memories, and dreams via the local Memex MCP server.",
+  "repository": "https://github.com/nicosuave/memex",
+  "suggestedPrompts": [
+    "Search Memex for how we handled deployment rollbacks",
+    "Find recent sessions for this repository in Memex",
+    "Check Memex memories and conversations for our database conventions"
+  ]
+}

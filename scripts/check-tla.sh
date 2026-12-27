@@ -16,14 +16,17 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/memex-tlc.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 
-version=1.8.0
+# Upstream overwrites the v1.8.0 jar. The versioned TLA+ extension
+# archives the same jar (tlaplus/tlaplus cc8aa01).
+extension_version=2026.12.242030
 digest=9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1
 if [[ -n ${TLA2TOOLS_JAR:-} ]]; then
     cp "$TLA2TOOLS_JAR" tla2tools.jar
 else
     curl --fail --silent --show-error --location --retry 3 \
-        "https://github.com/tlaplus/tlaplus/releases/download/v$version/tla2tools.jar" \
-        -o tla2tools.jar
+        "https://open-vsx.org/api/tlaplus/vscode-ide/$extension_version/file/tlaplus.vscode-ide-$extension_version.vsix" \
+        -o tla.vsix
+    unzip -p tla.vsix extension/tools/tla2tools.jar > tla2tools.jar
 fi
 if command -v sha256sum >/dev/null; then
     sha256sum -c <<< "$digest  tla2tools.jar"
