@@ -1,8 +1,9 @@
 # Memex publication protocols
 
-Run `bash scripts/check-tla.sh` from the repository root with Java 21, Bash
-and curl. The script downloads the pinned TLA+ tools release, checks its
-SHA-256 and runs TLC in a temporary directory. For offline use set
+Run `bash scripts/check-tla.sh` from the repository root with Java 21, Bash,
+curl and unzip. The script extracts the pinned TLA+ tools jar from a versioned
+TLA+ extension on Open VSX, checks its SHA-256 and runs TLC in a temporary
+directory. For offline use set
 `TLA2TOOLS_JAR` to the absolute path of the same jar. CI runs this command
 on pull requests and pushes to main. The [scheduled workflow](../.github/workflows/protocols.yml)
 runs `bash scripts/check-tla.sh --deep` nightly and on manual dispatch.
