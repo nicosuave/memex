@@ -4,7 +4,7 @@
 
 ## Memex daemon
 
-Works on macOS (launchd) and Linux (systemd).
+Works on macOS (launchd), Linux (systemd), and Windows (Task Scheduler).
 
 Run indexing and any configured Web UI or MCP server in the foreground:
 
@@ -105,7 +105,7 @@ unreachable generations. It does not rebuild the index and does not rewrite live
 The explicit command retains an `--offline` acknowledgement because it performs cleanup without a
 normal index publication.
 
-On Linux, creates systemd user units in `~/.config/systemd/user/`. On macOS, creates a launchd plist in `~/.memex/`.
+On Linux, creates systemd user units in `~/.config/systemd/user/`. On macOS, creates a launchd plist in `~/.memex/`. On Windows, registers a per-user Task Scheduler task (no administrator rights required) and saves its XML definition in `~/.memex/index-service.xml`; continuous mode starts hidden at logon and restarts if it exits, and interval mode runs at the configured interval (at least 60 seconds) without overlapping an in-progress run.
 On successful enable, memex writes `auto_index_on_search = false` to config when that setting is absent, so searches do not duplicate daemon work. Explicit user config is preserved.
 
 `--web-ui` implies continuous mode and serves a local search and transcript browser at

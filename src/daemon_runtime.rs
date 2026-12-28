@@ -34,6 +34,7 @@ pub struct RuntimeInfo {
 pub struct DaemonRuntime {
     lock: File,
     state_path: PathBuf,
+    stop_path: PathBuf,
     info: RuntimeInfo,
 }
 
@@ -70,9 +71,13 @@ impl DaemonRuntime {
         lock.write_all(instance_id.as_bytes())?;
         lock.flush()?;
 
+        let stop_path = stop_path(paths);
+        let _ = std::fs::remove_file(&stop_path);
+
         let runtime = Self {
             lock,
             state_path: state_path(paths),
+            stop_path,
             info: RuntimeInfo {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -99,6 +104,13 @@ impl DaemonRuntime {
         self.publish()
     }
 
+    /// Returns true once a stop request targeting this daemon instance has been written.
+    pub fn stop_requested(&self) -> bool {
+        std::fs::read_to_string(&self.stop_path)
+            .ok()
+            .is_some_and(|token| token.trim() == self.info.instance_id)
+    }
+
     fn publish(&self) -> Result<()> {
         let parent = self.state_path.parent().context("runtime state parent")?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
@@ -115,8 +127,22 @@ impl Drop for DaemonRuntime {
         // Remove metadata while still holding the lock. Never unlink the lock
         // file: another opener must always contend on the same inode.
         let _ = std::fs::remove_file(&self.state_path);
+        let _ = std::fs::remove_file(&self.stop_path);
         let _ = unlock_with_metadata(&self.lock);
     }
+}
+
+/// Request a graceful shutdown for the specific daemon instance authenticated by `read()`.
+pub fn request_stop(paths: &Paths, instance_id: &str) -> Result<()> {
+    std::fs::create_dir_all(&paths.state)?;
+    let path = stop_path(paths);
+    let parent = path.parent().context("runtime stop parent")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(instance_id.as_bytes())?;
+    temporary.write_all(b"\n")?;
+    temporary.flush()?;
+    temporary.persist(&path)?;
+    Ok(())
 }
 
 /// Read a snapshot only when a daemon holds the runtime lock. A stale PID in a
@@ -218,6 +244,10 @@ fn state_path(paths: &Paths) -> PathBuf {
     paths.state.join("daemon-runtime.json")
 }
 
+fn stop_path(paths: &Paths) -> PathBuf {
+    paths.state.join("daemon-stop")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +273,30 @@ mod tests {
             read(&paths).unwrap().unwrap().instance_id,
             initial.instance_id
         );
+    }
+
+    #[test]
+    fn stop_request_targets_only_the_matching_instance() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(Some(temp.path().to_path_buf())).unwrap();
+        let runtime = DaemonRuntime::start(&paths).unwrap();
+        let info = read(&paths).unwrap().unwrap();
+        assert!(!runtime.stop_requested());
+
+        request_stop(&paths, "wrong-instance").unwrap();
+        assert!(!runtime.stop_requested());
+
+        request_stop(&paths, &info.instance_id).unwrap();
+        assert!(runtime.stop_requested());
+
+        drop(runtime);
+        assert!(!stop_path(&paths).exists());
+
+        // A stale stop file left behind before startup must not stop the next instance.
+        request_stop(&paths, &info.instance_id).unwrap();
+        let next = DaemonRuntime::start(&paths).unwrap();
+        assert!(!next.stop_requested());
+        assert!(!stop_path(&paths).exists());
     }
 
     #[test]

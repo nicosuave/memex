@@ -57,6 +57,7 @@ mod stats;
 mod surface;
 mod sync;
 mod why;
+mod windows_task;
 use crate::dream::search::{DreamSearchHit, DreamSearchOptions, search_dreams};
 use dream::{
     DreamCommand, DreamRunArgs, DreamSearchArgs, collect_dream_search, project_dream_hit,
@@ -1367,11 +1368,11 @@ enum IndexServiceCommand {
         #[command(flatten)]
         mcp: DaemonMcpArgs,
     },
-    /// Enable the background daemon (launchd on macOS, systemd on Linux)
+    /// Enable the background daemon (launchd on macOS, systemd on Linux, Task Scheduler on Windows)
     Enable {
         #[command(flatten)]
         index: IndexArgs,
-        /// Service label/name [default: com.memex.index (macOS) or memex-index (Linux)]
+        /// Service label/name [default: com.memex.index (macOS) or memex-index (Linux/Windows)]
         #[arg(long)]
         label: Option<String>,
         /// Run as a long-lived process instead of periodic execution
@@ -1411,7 +1412,7 @@ enum IndexServiceCommand {
     Restart {
         #[command(flatten)]
         index: IndexArgs,
-        /// Service label/name [default: com.memex.index (macOS) or memex-index (Linux)]
+        /// Service label/name [default: com.memex.index (macOS) or memex-index (Linux/Windows)]
         #[arg(long)]
         label: Option<String>,
         /// Run as a long-lived process instead of periodic execution
@@ -1461,7 +1462,7 @@ enum IndexServiceCommand {
     },
     /// Show daemon, web UI, and MCP status
     Status {
-        /// Service label/name [default: com.memex.index (macOS) or memex-index (Linux)]
+        /// Service label/name [default: com.memex.index (macOS) or memex-index (Linux/Windows)]
         #[arg(long)]
         label: Option<String>,
         /// Path to launchd plist (macOS only) [default: ~/.memex/index-service.plist]
@@ -1476,7 +1477,7 @@ enum IndexServiceCommand {
     },
     /// Disable and remove the background daemon
     Disable {
-        /// Service label/name [default: com.memex.index (macOS) or memex-index (Linux)]
+        /// Service label/name [default: com.memex.index (macOS) or memex-index (Linux/Windows)]
         #[arg(long)]
         label: Option<String>,
         /// Path to launchd plist (macOS only) [default: ~/.memex/index-service.plist]
@@ -2610,13 +2611,20 @@ fn watch_shutdown_flag() -> Result<Arc<AtomicBool>> {
     Ok(shutdown)
 }
 
-fn wait_for_next_index_cycle(interval: Duration, shutdown: &AtomicBool) -> bool {
+fn wait_for_next_index_cycle(
+    interval: Duration,
+    shutdown: &AtomicBool,
+    runtime: &crate::daemon_runtime::DaemonRuntime,
+) -> bool {
     let started = Instant::now();
-    while !shutdown.load(AtomicOrdering::Relaxed) && started.elapsed() < interval {
+    while !shutdown.load(AtomicOrdering::Relaxed)
+        && !runtime.stop_requested()
+        && started.elapsed() < interval
+    {
         let remaining = interval.saturating_sub(started.elapsed());
         std::thread::sleep(remaining.min(Duration::from_millis(250)));
     }
-    !shutdown.load(AtomicOrdering::Relaxed)
+    !shutdown.load(AtomicOrdering::Relaxed) && !runtime.stop_requested()
 }
 
 fn run_index_loop(
@@ -2671,7 +2679,7 @@ fn run_index_loop(
         // Existing launchd jobs use KeepAlive=true. Stay idle instead of exiting
         // into a restart loop; an executable replacement can still recover us.
         let shutdown = watch_shutdown_flag()?;
-        while wait_for_next_index_cycle(Duration::from_secs(1), &shutdown) {
+        while wait_for_next_index_cycle(Duration::from_secs(1), &shutdown, &runtime) {
             upgrade.check(|| Ok(()));
         }
         return Ok(());
@@ -2713,7 +2721,7 @@ fn run_poll_loop(
         },
     )?;
     runtime.mark_ready()?;
-    while !shutdown.load(AtomicOrdering::Relaxed) {
+    while !shutdown.load(AtomicOrdering::Relaxed) && !runtime.stop_requested() {
         service_embedding_worker(
             embedding_index,
             &paths,
@@ -2723,7 +2731,10 @@ fn run_poll_loop(
         )?;
 
         let deadline = Instant::now() + Duration::from_secs(interval_secs);
-        while Instant::now() < deadline && !shutdown.load(AtomicOrdering::Relaxed) {
+        while Instant::now() < deadline
+            && !shutdown.load(AtomicOrdering::Relaxed)
+            && !runtime.stop_requested()
+        {
             dreams.service(&paths);
             sync.service(&paths);
             upgrade.check(|| {
@@ -2735,14 +2746,14 @@ fn run_poll_loop(
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_secs(1));
             if let Some(server) = &mcp_server {
-                if !server.wait_timeout(remaining)? {
+                if !server.wait_timeout(remaining.min(Duration::from_millis(250)))? {
                     return Ok(());
                 }
-            } else if !wait_for_next_index_cycle(remaining, &shutdown) {
+            } else if !wait_for_next_index_cycle(remaining, &shutdown, runtime) {
                 break;
             }
         }
-        if shutdown.load(AtomicOrdering::Relaxed) {
+        if shutdown.load(AtomicOrdering::Relaxed) || runtime.stop_requested() {
             break;
         }
         if let Err(error) =
@@ -2832,7 +2843,7 @@ fn run_event_loop(
     runtime.mark_ready()?;
     service.mark_complete(FireCause::Resync);
     let mut last_sweep = Instant::now();
-    while !shutdown.load(AtomicOrdering::Relaxed) {
+    while !shutdown.load(AtomicOrdering::Relaxed) && !runtime.stop_requested() {
         service_embedding_worker(
             embedding_index,
             &paths,
@@ -7278,9 +7289,19 @@ fn run_index_service_enable(
             &exe,
             &program_args,
         )
+    } else if cfg!(target_os = "windows") {
+        windows_task::enable(
+            &config,
+            &paths,
+            label,
+            continuous,
+            interval,
+            &exe,
+            &program_args,
+        )
     } else {
         Err(anyhow!(
-            "background service scheduling is only supported on macOS and Linux"
+            "background service scheduling is only supported on macOS, Linux, and Windows"
         ))
     };
 
@@ -7691,9 +7712,11 @@ fn run_index_service_disable(
         run_index_service_disable_launchd(&config, &paths, label, plist)
     } else if cfg!(target_os = "linux") {
         run_index_service_disable_systemd(&config, label, systemd_dir)
+    } else if cfg!(target_os = "windows") {
+        windows_task::disable(&config, &paths, label)
     } else {
         Err(anyhow!(
-            "background service scheduling is only supported on macOS and Linux"
+            "background service scheduling is only supported on macOS, Linux, and Windows"
         ))
     }
 }
@@ -7711,6 +7734,8 @@ fn run_index_service_status(
         run_index_service_status_launchd(&config, &paths, label, plist)
     } else if cfg!(target_os = "linux") {
         run_index_service_status_systemd(&config, label, systemd_dir)
+    } else if cfg!(target_os = "windows") {
+        windows_task::status(&config, &paths, label)
     } else {
         Ok(())
     };
