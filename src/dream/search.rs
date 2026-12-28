@@ -5,6 +5,7 @@ use super::model::{Citation, CitationTarget, Dream, DreamStatus, clip_chars};
 use super::store::DreamStore;
 use crate::config::Paths;
 use crate::machine::LOCAL_MACHINE_ID;
+use crate::tokenizer;
 use crate::types::SourceKind;
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
@@ -174,12 +175,13 @@ pub fn search_dreams(paths: &Paths, options: &DreamSearchOptions) -> Result<Vec<
     let key = schema.add_u64_field("key", INDEXED | STORED);
     let stemmed = TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
-            .set_tokenizer("en_stem")
+            .set_tokenizer(tokenizer::FOLDED_STEM)
             .set_index_option(IndexRecordOption::WithFreqsAndPositions),
     );
     let text = schema.add_text_field("text", stemmed.clone());
     let labels = schema.add_text_field("labels", stemmed);
     let index = Index::create_in_ram(schema.build());
+    tokenizer::register(&index);
     let mut writer = index.writer(15_000_000)?;
     for (position, dream) in eligible.iter().enumerate() {
         let mut row = TantivyDocument::default();

@@ -11,6 +11,7 @@ use crate::memory::{
     MemorySnapshot, MemoryStore, reparse_memory_document,
 };
 use crate::read_budget::{ContentContinuation, ContentPage, ReadField};
+use crate::tokenizer;
 use crate::types::SourceKind;
 use crate::vector::VectorIndex;
 use anyhow::{Context, Result, anyhow, bail};
@@ -990,13 +991,14 @@ impl LexicalMemoryIndex {
         let key = schema.add_u64_field("key", INDEXED | STORED);
         let stemmed = TextOptions::default().set_indexing_options(
             TextFieldIndexing::default()
-                .set_tokenizer("en_stem")
+                .set_tokenizer(tokenizer::FOLDED_STEM)
                 .set_index_option(IndexRecordOption::WithFreqsAndPositions),
         );
         let text = schema.add_text_field("text", stemmed.clone());
         let heading = schema.add_text_field("heading", stemmed.clone());
         let title = schema.add_text_field("title", stemmed);
         let index = Index::create_in_ram(schema.build());
+        tokenizer::register(&index);
         let mut writer = index.writer(15_000_000)?;
         for candidate in candidates {
             let document = &snapshot.documents[candidate.document];

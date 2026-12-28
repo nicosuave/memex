@@ -8848,9 +8848,11 @@ pub(crate) fn build_matchers(query: &str) -> Result<Vec<regex::Regex>> {
     query_literals(query)
         .into_iter()
         .map(|term| {
-            Ok(RegexBuilder::new(&regex::escape(&term))
-                .case_insensitive(true)
-                .build()?)
+            Ok(
+                RegexBuilder::new(&crate::tokenizer::accent_insensitive_pattern(&term))
+                    .case_insensitive(true)
+                    .build()?,
+            )
         })
         .collect()
 }

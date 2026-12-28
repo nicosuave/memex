@@ -18,6 +18,7 @@ pub(crate) use published::{HotRanges, hot_ranges_in};
 pub(crate) use remote::{RemoteDirectory, deletion_list, in_parallel, merge_all, stub_store};
 
 use crate::state::SessionScope;
+use crate::tokenizer;
 use crate::types::{Record, RecordLinks, SourceFilter};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -870,6 +871,7 @@ impl SearchIndex {
         } else {
             Index::create(directory, build_schema()?, docstore_settings())?
         };
+        tokenizer::register(&index);
         Ok(Self {
             fields: load_fields(index.schema())?,
             index,
@@ -896,6 +898,7 @@ impl SearchIndex {
 
     fn open_legacy(dir: &Path, writable: bool) -> Result<Self> {
         let index = Index::open_in_dir(dir)?;
+        tokenizer::register(&index);
         if !schema_is_current(&index.schema()) {
             return Err(stale_schema_error(dir));
         }
@@ -1004,6 +1007,7 @@ impl SearchIndex {
         snapshot_version: String,
     ) -> Result<Self> {
         let index = Index::open(directory.clone())?;
+        tokenizer::register(&index);
         if !schema_is_current(&index.schema()) {
             bail!("this index was written by an incompatible Memex version; update Memex");
         }
@@ -2784,6 +2788,7 @@ fn create_index_in_dir(dir: &Path) -> Result<SearchIndex> {
         .schema(schema.clone())
         .settings(docstore_settings())
         .create_in_dir(dir)?;
+    tokenizer::register(&index);
     let fields = load_fields(schema)?;
     Ok(SearchIndex {
         index,
@@ -2831,6 +2836,7 @@ fn open_sealed_generation(dir: &Path) -> Result<SearchIndex> {
         })
     };
     let index = Index::open(directory)?;
+    tokenizer::register(&index);
     if !schema_is_current(&index.schema()) {
         return Err(stale_schema_error(dir));
     }
@@ -3240,11 +3246,11 @@ fn build_schema_with_options(
     builder.add_text_field("role", STRING | STORED | FAST);
     builder.add_text_field("source", session_identity_options.clone());
 
-    // `en_stem` lowercases and applies the English Snowball stemmer, so a query for
+    // Lowercases, folds accents and applies the English Snowball stemmer, so a query for
     // "migration" also matches "migrations" and "migrated". Existing indexes keep the
     // tokenizer recorded in their on-disk schema until `memex index rebuild`.
     let text_indexing = TextFieldIndexing::default()
-        .set_tokenizer("en_stem")
+        .set_tokenizer(tokenizer::FOLDED_STEM)
         .set_index_option(IndexRecordOption::WithFreqsAndPositions);
     let text_options = TextOptions::default()
         .set_indexing_options(text_indexing)
@@ -5617,6 +5623,45 @@ mod tests {
         assert_eq!(search_text_count(&index, "migrated"), 1);
         assert_eq!(search_text_count(&index, "Databases"), 1);
         assert_eq!(search_text_count(&index, "rollback"), 0);
+    }
+
+    #[test]
+    fn text_search_ignores_accents_after_reopening() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        {
+            let index = SearchIndex::open_or_create(tmp.path()).expect("index");
+            let mut writer = index.writer().expect("writer");
+            for (id, text) in [(1, "cambié la batería"), (2, "bateria nova")] {
+                index
+                    .add_record(&mut writer, &test_record(id, text))
+                    .expect("add record");
+            }
+            writer.commit().expect("commit");
+        }
+
+        let index = SearchIndex::open_or_create(tmp.path()).expect("reopen");
+        assert_eq!(search_text_count(&index, "bateria"), 2);
+        assert_eq!(search_text_count(&index, "BATERÍA"), 2);
+        assert_eq!(search_text_count(&index, "\"cambie la bateria\""), 1);
+    }
+
+    #[test]
+    fn index_built_with_en_stem_stays_searchable_and_writable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let schema = serde_json::to_string(&build_schema().unwrap())
+            .unwrap()
+            .replace(tokenizer::FOLDED_STEM, "en_stem");
+        let schema: Schema = serde_json::from_str(&schema).unwrap();
+        drop(Index::create_in_dir(tmp.path(), schema).expect("en_stem index"));
+
+        let index = SearchIndex::open_or_create(tmp.path()).expect("index");
+        let mut writer = index.writer().expect("writer");
+        index
+            .add_record(&mut writer, &test_record(1, "cambié la batería"))
+            .expect("add record");
+        writer.commit().expect("commit");
+        assert_eq!(search_text_count(&index, "batería"), 1);
+        assert_eq!(search_text_count(&index, "bateria"), 0);
     }
 
     #[test]

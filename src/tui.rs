@@ -6717,7 +6717,7 @@ fn build_matchers(query: &str) -> Result<Vec<regex::Regex>> {
     }
     let mut out = Vec::new();
     for term in terms {
-        let re = regex::RegexBuilder::new(&regex::escape(&term))
+        let re = regex::RegexBuilder::new(&crate::tokenizer::accent_insensitive_pattern(&term))
             .case_insensitive(true)
             .build()?;
         out.push(re);
