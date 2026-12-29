@@ -15,10 +15,9 @@ use crate::usage::{CostMode, UsageQuery, scan_usage_activity};
 use anyhow::Result;
 use chrono::SecondsFormat;
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton,
-    MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use crossterm::{execute, terminal};
+use crossterm::execute;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -30,15 +29,12 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 #[cfg(not(unix))]
 use std::io::Stdout;
-use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tui_markdown::{AlertKind, Options as MarkdownOptions, StyleSheet, from_str_with_options};
 
-#[cfg(unix)]
-use std::ffi::CString;
-#[cfg(unix)]
-use std::fs::OpenOptions;
+mod terminal_session;
+use terminal_session::{TerminalSession, with_terminal};
 
 type TuiBackend = CrosstermBackend<TuiWriter>;
 type TuiTerminal = Terminal<TuiBackend>;
@@ -56,6 +52,7 @@ enum IndexUpdate {
 }
 
 enum SearchUpdate {
+    WorkerPanic(String),
     Results {
         request_id: u64,
         sessions: Vec<SessionSummary>,
@@ -699,7 +696,7 @@ struct App {
     dragging: bool,
     text_selection: Option<TextSelection>,
     rendered: ratatui::buffer::Buffer,
-    stdio_redirect: Option<StdIoRedirect>,
+    terminal_session: Option<std::sync::Arc<TerminalSession>>,
 }
 
 #[derive(Clone, Debug)]
@@ -825,104 +822,6 @@ impl Theme {
     }
 }
 
-#[cfg(unix)]
-struct StdIoRedirect {
-    stdout_fd: i32,
-    stderr_fd: i32,
-    devnull_fd: i32,
-    active: bool,
-}
-
-#[cfg(unix)]
-impl StdIoRedirect {
-    fn new() -> Result<Self> {
-        let devnull = CString::new("/dev/null").unwrap();
-        let devnull_fd = unsafe { libc::open(devnull.as_ptr(), libc::O_WRONLY) };
-        if devnull_fd < 0 {
-            return Err(anyhow::anyhow!("failed to open /dev/null"));
-        }
-        let stdout_fd = unsafe { libc::dup(libc::STDOUT_FILENO) };
-        if stdout_fd < 0 {
-            unsafe { libc::close(devnull_fd) };
-            return Err(anyhow::anyhow!("failed to dup stdout"));
-        }
-        let stderr_fd = unsafe { libc::dup(libc::STDERR_FILENO) };
-        if stderr_fd < 0 {
-            unsafe {
-                libc::close(devnull_fd);
-                libc::close(stdout_fd);
-            }
-            return Err(anyhow::anyhow!("failed to dup stderr"));
-        }
-        Ok(Self {
-            stdout_fd,
-            stderr_fd,
-            devnull_fd,
-            active: false,
-        })
-    }
-
-    fn enable(&mut self) -> Result<()> {
-        if self.active {
-            return Ok(());
-        }
-        let stdout_rc = unsafe { libc::dup2(self.devnull_fd, libc::STDOUT_FILENO) };
-        if stdout_rc < 0 {
-            return Err(anyhow::anyhow!("failed to redirect stdout"));
-        }
-        let stderr_rc = unsafe { libc::dup2(self.devnull_fd, libc::STDERR_FILENO) };
-        if stderr_rc < 0 {
-            return Err(anyhow::anyhow!("failed to redirect stderr"));
-        }
-        self.active = true;
-        Ok(())
-    }
-
-    fn disable(&mut self) -> Result<()> {
-        if !self.active {
-            return Ok(());
-        }
-        let stdout_rc = unsafe { libc::dup2(self.stdout_fd, libc::STDOUT_FILENO) };
-        if stdout_rc < 0 {
-            return Err(anyhow::anyhow!("failed to restore stdout"));
-        }
-        let stderr_rc = unsafe { libc::dup2(self.stderr_fd, libc::STDERR_FILENO) };
-        if stderr_rc < 0 {
-            return Err(anyhow::anyhow!("failed to restore stderr"));
-        }
-        self.active = false;
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-impl Drop for StdIoRedirect {
-    fn drop(&mut self) {
-        let _ = self.disable();
-        unsafe {
-            libc::close(self.devnull_fd);
-            libc::close(self.stdout_fd);
-            libc::close(self.stderr_fd);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-struct StdIoRedirect;
-
-#[cfg(not(unix))]
-impl StdIoRedirect {
-    fn new() -> Result<Self> {
-        Ok(Self)
-    }
-    fn enable(&mut self) -> Result<()> {
-        Ok(())
-    }
-    fn disable(&mut self) -> Result<()> {
-        Ok(())
-    }
-}
-
 /// The freshness a TUI refresh runs under. `force` is the user asking for one, which runs as
 /// `strict` whatever `index_freshness` says; automatic refreshes follow `index_freshness`.
 fn index_refresh_freshness(config: &UserConfig, force: bool) -> Result<crate::ingest::Freshness> {
@@ -984,7 +883,6 @@ pub fn run(
             detail_tx,
         },
     );
-    app.stdio_redirect = Some(StdIoRedirect::new()?);
     app.update_rx = update_rx;
     // Seed filters before the first search so the TUI opens pre-scoped (the
     // herdr plugin uses this for its palette and "recent here" actions).
@@ -999,12 +897,10 @@ pub fn run(
     app.kickoff_home_activity();
     app.kickoff_home_filters();
 
-    let mut terminal = enter_terminal()?;
-    app.suppress_stdio()?;
-    let res = run_loop(&mut terminal, &mut app);
-    app.restore_stdio()?;
-    exit_terminal(&mut terminal)?;
-    res
+    with_terminal(|session, terminal| {
+        app.terminal_session = Some(session.clone());
+        run_loop(terminal, &mut app)
+    })
 }
 
 impl App {
@@ -1121,7 +1017,7 @@ impl App {
             dragging: false,
             text_selection: None,
             rendered: ratatui::buffer::Buffer::empty(Rect::default()),
-            stdio_redirect: None,
+            terminal_session: None,
         }
     }
 
@@ -1205,7 +1101,7 @@ impl App {
         let paths = self.paths.clone();
         let config = self.config.clone();
         let tx = self.index_tx.clone();
-        std::thread::spawn(move || {
+        spawn_worker(self.search_tx.clone(), move || {
             let _ = tx.send(IndexUpdate::Started);
             let result = (|| -> Result<Option<crate::ingest::IngestReport>> {
                 let embeddings_default = config.embeddings_default();
@@ -1426,7 +1322,7 @@ impl App {
         let paths = self.paths.clone();
         let tx = self.search_tx.clone();
         let grouping = self.project_display.grouping();
-        std::thread::spawn(move || {
+        spawn_worker(self.search_tx.clone(), move || {
             let result = collect_projects_from_analytics(&paths, source.as_filter(), grouping)
                 .or_else(|_| {
                     let index = SearchIndex::open_or_create(&paths.index)?;
@@ -1463,7 +1359,7 @@ impl App {
         let kind = self.session_kind;
         self.timeline_loaded = Some((source, range, grouping, query.clone(), kind));
         self.set_status("loading timeline...");
-        std::thread::spawn(move || {
+        spawn_worker(self.search_tx.clone(), move || {
             let result =
                 build_project_timeline(&paths, source.as_filter(), range, grouping, &query, kind);
             match result {
@@ -1509,7 +1405,7 @@ impl App {
         let project_grouping = self.project_display.grouping();
         let tx = self.search_tx.clone();
         let range = self.home_activity_range;
-        std::thread::spawn(move || {
+        spawn_worker(self.search_tx.clone(), move || {
             let since_ms = range.since_ms(now_ms());
             let result = if config.machines.is_empty() {
                 (|| -> Result<(Vec<HomeChartPoint>, bool)> {
@@ -1623,7 +1519,7 @@ impl App {
         query.include_reviews = session_kind == crate::analytics::SessionKindFilter::All;
         query.claude_sources = Some(config.claude_sources());
         query.extra_paths = config.extra_paths.clone();
-        std::thread::spawn(move || {
+        spawn_worker(self.search_tx.clone(), move || {
             if !config.machines.is_empty() {
                 let result = federated_usage_activity(
                     &paths,
@@ -1729,7 +1625,7 @@ impl App {
         let paths = self.paths.clone();
         let tx = self.search_tx.clone();
         let grouping = self.project_display.grouping();
-        std::thread::spawn(move || {
+        spawn_worker(self.search_tx.clone(), move || {
             let (sources, projects) = (|| -> Result<(Vec<SourceChoice>, Vec<String>)> {
                 let store = AnalyticsStore::open_read_only(analytics_path(&paths.state))?;
                 let labels = store.query_source_labels()?;
@@ -2732,9 +2628,16 @@ impl App {
             &cwd,
         );
         let command = if remote {
-            let machine = machine_by_id(&self.config, &session.machine)
-                .ok_or_else(|| anyhow::anyhow!("unknown machine '{}'", session.machine))?;
-            remote_shell_command(&machine, &local_command)?
+            let command = machine_by_id(&self.config, &session.machine)
+                .ok_or_else(|| anyhow::anyhow!("unknown machine '{}'", session.machine))
+                .and_then(|machine| remote_shell_command(&machine, &local_command));
+            match command {
+                Ok(command) => command,
+                Err(err) => {
+                    self.set_status(format!("cannot resume remote session: {err}"));
+                    return Ok(());
+                }
+            }
         } else {
             local_command
         };
@@ -2931,24 +2834,26 @@ impl App {
         }
         Ok(())
     }
+}
 
-    fn suppress_stdio(&mut self) -> Result<()> {
-        if let Some(redirect) = self.stdio_redirect.as_mut() {
-            redirect.enable()?;
+// A parser may catch a panic and quarantine a single file. Only an unwind
+// that escapes the worker should take the TUI down. Deliver it to the owner
+// so teardown cannot race setup, rendering, or a resumed command.
+fn spawn_worker(tx: std::sync::mpsc::Sender<SearchUpdate>, job: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown panic");
+            let _ = tx.send(SearchUpdate::WorkerPanic(message.to_owned()));
         }
-        Ok(())
-    }
-
-    fn restore_stdio(&mut self) -> Result<()> {
-        if let Some(redirect) = self.stdio_redirect.as_mut() {
-            redirect.disable()?;
-        }
-        Ok(())
-    }
+    });
 }
 
 fn run_loop(terminal: &mut TuiTerminal, app: &mut App) -> Result<()> {
-    terminal.draw(|frame| draw_ui(frame, app))?;
+    let mut first_frame = true;
     loop {
         let mut dirty = app.clear_status_if_old() || app.tick_spinner();
         if app.flush_home_search_if_due() {
@@ -2965,8 +2870,16 @@ fn run_loop(terminal: &mut TuiTerminal, app: &mut App) -> Result<()> {
             dirty = true;
         }
         while let Ok(update) = app.search_rx.try_recv() {
+            if let SearchUpdate::WorkerPanic(message) = update {
+                anyhow::bail!("TUI worker panicked: {message}");
+            }
             app.handle_search_update(update);
             dirty = true;
+        }
+        if first_frame {
+            terminal.draw(|frame| draw_ui(frame, app))?;
+            first_frame = false;
+            dirty = false;
         }
         let mut should_quit = false;
         if crossterm::event::poll(Duration::from_millis(16))? {
@@ -3293,7 +3206,7 @@ fn handle_key(key: KeyEvent, terminal: &mut TuiTerminal, app: &mut App) -> Resul
             app.toggle_tools();
         }
         KeyCode::Char('r') => {
-            let _ = app.resume_selected(terminal);
+            app.resume_selected(terminal)?;
         }
         KeyCode::Char('/') => {
             if matches!(app.focus, Focus::Preview) {
@@ -3419,7 +3332,7 @@ fn handle_home_key(key: KeyEvent, terminal: &mut TuiTerminal, app: &mut App) -> 
             app.move_selection(-8);
         }
         KeyCode::Enter | KeyCode::Char('r') => {
-            let _ = app.resume_selected(terminal);
+            app.resume_selected(terminal)?;
         }
         KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('l') => {
             app.enter_browse();
@@ -5968,7 +5881,7 @@ fn spawn_search_worker(
     rx: std::sync::mpsc::Receiver<SearchRequest>,
     tx: std::sync::mpsc::Sender<SearchUpdate>,
 ) {
-    std::thread::spawn(move || {
+    spawn_worker(tx.clone(), move || {
         while let Ok(mut request) = rx.recv() {
             // Keep only the newest queued query so fast typing cannot build a
             // backlog of obsolete searches.
@@ -6259,7 +6172,7 @@ fn spawn_detail_worker(
     rx: std::sync::mpsc::Receiver<DetailRequest>,
     tx: std::sync::mpsc::Sender<SearchUpdate>,
 ) {
-    std::thread::spawn(move || {
+    spawn_worker(tx.clone(), move || {
         while let Ok(mut request) = rx.recv() {
             while let Ok(newer) = rx.try_recv() {
                 request = newer;
@@ -6434,8 +6347,8 @@ fn run_external_command(
     command: &str,
     cwd: Option<&str>,
 ) -> Result<()> {
-    app.restore_stdio()?;
-    exit_terminal(terminal)?;
+    let session = app.terminal_session.as_ref().expect("active TUI session");
+    session.restore()?;
     let mut shell = std::process::Command::new("sh");
     shell.args(["-lc", command]);
     if let Some(cwd) = cwd {
@@ -6452,39 +6365,7 @@ fn run_external_command(
     }
     println!("press Enter to return to memex");
     let _ = std::io::stdin().read_line(&mut String::new());
-    *terminal = enter_terminal()?;
-    app.suppress_stdio()?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn open_tty() -> Result<TuiWriter> {
-    Ok(OpenOptions::new().read(true).write(true).open("/dev/tty")?)
-}
-
-#[cfg(not(unix))]
-fn open_tty() -> Result<TuiWriter> {
-    Ok(std::io::stdout())
-}
-
-fn enter_terminal() -> Result<TuiTerminal> {
-    let mut writer = open_tty()?;
-    terminal::enable_raw_mode()?;
-    execute!(writer, terminal::EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(writer);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-    Ok(terminal)
-}
-
-fn exit_terminal(terminal: &mut TuiTerminal) -> Result<()> {
-    terminal::disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        terminal::LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.backend_mut().flush()?;
+    *terminal = session.enter()?;
     Ok(())
 }
 

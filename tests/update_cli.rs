@@ -416,6 +416,21 @@ fn bare_human_startup_accepts_cached_update_before_tui() {
 }
 
 #[test]
+fn dumb_terminal_rejects_tui_before_updates_or_screen_changes() {
+    let fixture = Fixture::new();
+    fixture.cache_update();
+    let output = run_pty(fixture.command().env("TERM", "dumb"), b"");
+    assert!(!output.status.success());
+    assert!(output.output.contains("TERM=dumb"), "{}", output.output);
+    assert!(!output.output.contains("\x1b[?1049h"));
+    assert!(
+        !output
+            .output
+            .contains("Update memex and its installed skills now?")
+    );
+}
+
+#[test]
 fn pressing_enter_declines_startup_update_and_enters_tui_without_mutation() {
     let fixture = Fixture::new();
     fixture.cache_update();
