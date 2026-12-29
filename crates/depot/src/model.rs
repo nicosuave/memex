@@ -43,8 +43,10 @@ pub struct Head {
     /// One more than the head this replaces. Never starts over, even after the machine was
     /// removed or folded.
     pub generation: u64,
-    /// Tantivy's `meta.json`, opaque to the depot.
+    /// Tantivy's `meta.json`, opaque to the depot. Omitted when `manifest` is set.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub meta: serde_json::Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub files: BTreeMap<String, FileSpan>,
     pub blobs: BTreeMap<String, Blob>,
     /// Published alongside the index: session lists, edits, usage and vectors, named by kind.
@@ -52,6 +54,14 @@ pub struct Head {
     pub data: BTreeMap<String, FileSpan>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folds: Vec<Fold>,
+    /// Encrypted manifest carrying `meta`, `files`, `data`, `folds`, and per-blob keys.
+    /// Opaque to the depot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<String>,
+    /// Minimal fold-origin markers used by the depot to close folded heads and drop removal
+    /// markers when `folds` are stored inside `manifest`. Only set on the shared `folds` head.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folded_origins: Vec<FoldedOrigin>,
     /// Published with a `full` token, so what it says about other machines' sessions counts.
     /// Set by the depot.
     #[serde(default)]
@@ -61,6 +71,14 @@ pub struct Head {
     #[serde(default)]
     pub retired: Vec<Retired>,
     #[serde(default)]
+    pub committed_at_ms: u64,
+}
+
+/// Minimal origin triple visible to the depot when `FOLDS` uses an encrypted manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldedOrigin {
+    pub machine: String,
+    pub generation: u64,
     pub committed_at_ms: u64,
 }
 

@@ -102,15 +102,18 @@ impl FakeDepot {
         let client = DepotClient::new(&target);
         let cache = root.join("sync").join("cache");
         let pages = Pages::open(client.clone(), &cache, heads);
+        let snapshot = Snapshot {
+            heads: heads.to_vec(),
+            removed: Default::default(),
+        };
         Depot {
             client,
             cache,
             pages: Arc::new(pages),
             paths: Paths::new(Some(root.to_path_buf())).unwrap(),
-            snapshot: Snapshot {
-                heads: heads.to_vec(),
-                removed: Default::default(),
-            },
+            raw_snapshot: snapshot.clone(),
+            snapshot,
+            locked: HashMap::new(),
             this_machine: reader.into(),
             shown: shown.clone(),
             indexes: OnceLock::new(),

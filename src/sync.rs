@@ -5,6 +5,7 @@
 
 mod bucket;
 mod client;
+mod crypto;
 mod data;
 mod directory;
 mod exclude;
@@ -23,6 +24,7 @@ mod vectors;
 mod view;
 
 pub use client::DepotClient;
+pub use crypto::{KeyRing, VaultPrivateKey, VaultPublicKey};
 pub use data::Freshness;
 pub use fold::{FoldOptions, FoldReport, fold};
 pub use preview::{Listing, preview};
@@ -200,7 +202,12 @@ pub struct Depot {
     cache: PathBuf,
     pages: Arc<pages::Pages>,
     paths: Paths,
+    /// Wire snapshot as received from the depot (kept untouched for `adopt_edits` -> `fold`).
+    raw_snapshot: Snapshot,
+    /// Opened snapshot with decrypted manifests and plaintext blob lengths.
     snapshot: Snapshot,
+    /// Encrypted heads that could not be decrypted with the configured keys, by machine name.
+    locked: HashMap<String, String>,
     this_machine: String,
     shown: Shown,
     indexes: OnceLock<Vec<DepotIndex>>,
@@ -232,10 +239,11 @@ pub fn with_depot<T>(
     read: impl Fn(&Depot) -> Result<T>,
 ) -> Result<T> {
     let target = SyncTarget::resolve(config)?;
+    let keyring = KeyRing::resolve(config)?;
     let client = DepotClient::new(&target);
     let mut attempt = 1;
     loop {
-        let result = Depot::open(paths, &target, &client, shown).and_then(|depot| {
+        let result = Depot::open(paths, &target, &keyring, &client, shown).and_then(|depot| {
             let result = read(&depot);
             depot.pages.keep();
             result
@@ -252,30 +260,89 @@ impl Depot {
     fn open(
         paths: &Paths,
         target: &SyncTarget,
+        keyring: &KeyRing,
         client: &DepotClient,
         shown: &Shown,
     ) -> Result<Self> {
-        let snapshot = client.snapshot()?;
+        let raw_snapshot = client.snapshot()?;
+        let mut opened_heads = Vec::with_capacity(raw_snapshot.heads.len());
+        let mut locked = HashMap::new();
+        for wire in &raw_snapshot.heads {
+            match keyring.open_head(wire, None) {
+                Ok(opened) => {
+                    client.register_ciphers(&wire.machine, opened.ciphers);
+                    opened_heads.push(opened.head);
+                }
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    client.register_missing_head(wire, &message);
+                    locked.insert(wire.machine.clone(), message);
+                    opened_heads.push(wire.clone());
+                }
+            }
+        }
+        let snapshot = Snapshot {
+            heads: opened_heads,
+            removed: raw_snapshot.removed.clone(),
+        };
         let cache = paths.root.join("sync").join("cache");
-        directory::prune_cache(&cache, &snapshot.heads);
-        let pages = pages::Pages::open(client.clone(), &cache, &snapshot.heads);
+        directory::prune_cache(&cache, &raw_snapshot.heads);
+        let pages = pages::Pages::open(client.clone(), &cache, &raw_snapshot.heads);
         let depot = Self {
             client: client.clone(),
             cache,
             pages: Arc::new(pages),
             paths: paths.clone(),
+            raw_snapshot,
             snapshot,
+            locked,
             this_machine: target.machine.clone(),
             shown: shown.clone(),
             indexes: OnceLock::new(),
             catalog: OnceLock::new(),
         };
+        depot.check_locked()?;
         if let Shown::One(name) = shown
             && !depot.machines().contains(name.as_str())
         {
             bail!("no machine named '{name}' has published history; see `memex sync status`");
         }
         Ok(depot)
+    }
+
+    /// Fail with a clear decryption error if any selected machine (or `FOLDS` covering a selected
+    /// machine) has an encrypted manifest this machine cannot unlock.
+    fn check_locked(&self) -> Result<()> {
+        for head in self.heads() {
+            if let Some(error) = self.locked.get(&head.machine) {
+                bail!("{error}");
+            }
+        }
+        if let Some(error) = self.locked.get(FOLDS) {
+            let shared = self
+                .raw_snapshot
+                .heads
+                .iter()
+                .find(|head| head.machine == FOLDS);
+            let touches_selected = shared
+                .into_iter()
+                .flat_map(|head| &head.folded_origins)
+                .any(|origin| {
+                    let live = self
+                        .raw_snapshot
+                        .heads
+                        .iter()
+                        .any(|head| head.machine == origin.machine);
+                    let removed = self.raw_snapshot.removed.get(&origin.machine);
+                    self.selected(&origin.machine)
+                        && !live
+                        && removed.is_none_or(|at| *at < origin.committed_at_ms)
+                });
+            if touches_selected {
+                bail!("{error}");
+            }
+        }
+        Ok(())
     }
 
     fn selected(&self, machine: &str) -> bool {
@@ -474,49 +541,87 @@ pub fn adopt_edits(paths: &Paths, config: &UserConfig) -> Result<Snapshot> {
         if !edits.is_empty() {
             SessionMetaStore::open(&paths.state)?.merge(&edits)?;
         }
-        Ok(depot.snapshot.clone())
+        Ok(depot.raw_snapshot.clone())
     })
 }
 
 /// What each machine has published, for `memex sync status`.
 pub fn status(config: &SyncConfig) -> Result<Vec<serde_json::Value>> {
     let target = SyncTarget::resolve(config)?;
+    let keyring = KeyRing::resolve(config)?;
     let snapshot = DepotClient::new(&target).snapshot()?;
     let mut rows = Vec::new();
     for head in snapshot.heads.iter().filter(|head| head.machine != FOLDS) {
-        let segments = head.meta["segments"].as_array();
-        let records = segments.into_iter().flatten().map(|segment| {
-            let deleted = segment["deletes"]["num_deleted_docs"].as_u64();
-            segment["max_doc"].as_u64().unwrap_or(0) - deleted.unwrap_or(0)
-        });
+        let encrypted = head.manifest.is_some();
+        let records = match keyring.open_head(head, None) {
+            Ok(opened) => {
+                let segments = opened.head.meta["segments"].as_array();
+                let count: u64 = segments
+                    .into_iter()
+                    .flatten()
+                    .map(|segment| {
+                        let deleted = segment["deletes"]["num_deleted_docs"].as_u64();
+                        segment["max_doc"].as_u64().unwrap_or(0) - deleted.unwrap_or(0)
+                    })
+                    .sum();
+                serde_json::Value::from(count)
+            }
+            Err(_) => serde_json::Value::Null,
+        };
         rows.push(serde_json::json!({
             "machine": head.machine,
             "this_machine": head.machine == target.machine,
-            "records": records.sum::<u64>(),
+            "records": records,
             "bytes": head.blobs.values().map(|blob| blob.bytes).sum::<u64>(),
             "published_at_ms": head.committed_at_ms,
             "merged": false,
+            "encrypted": encrypted,
         }));
     }
-    let mut merged: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-    let folds = snapshot
-        .heads
-        .iter()
-        .filter(|head| head.machine == FOLDS)
-        .flat_map(|head| &head.folds);
-    for origin in folds.flat_map(|fold| &fold.origins) {
-        if view::is_current(&snapshot, origin) {
-            let entry = merged.entry(&origin.machine).or_default();
-            *entry = (entry.0 + origin.docs, origin.committed_at_ms);
+    let mut merged: BTreeMap<String, (serde_json::Value, u64, bool)> = BTreeMap::new();
+    if let Some(shared) = snapshot.heads.iter().find(|head| head.machine == FOLDS) {
+        let encrypted = shared.manifest.is_some();
+        match keyring.open_head(shared, None) {
+            Ok(opened) => {
+                for origin in opened.head.folds.iter().flat_map(|fold| &fold.origins) {
+                    if view::is_current(&snapshot, origin) {
+                        let entry = merged
+                            .entry(origin.machine.clone())
+                            .or_insert_with(|| (serde_json::Value::from(0u64), 0, encrypted));
+                        let total = entry.0.as_u64().unwrap_or(0) + origin.docs;
+                        *entry = (
+                            serde_json::Value::from(total),
+                            origin.committed_at_ms,
+                            entry.2 || encrypted,
+                        );
+                    }
+                }
+            }
+            Err(_) => {
+                for origin in &shared.folded_origins {
+                    let live = snapshot
+                        .heads
+                        .iter()
+                        .any(|head| head.machine == origin.machine);
+                    let removed = snapshot.removed.get(&origin.machine);
+                    if !live && removed.is_none_or(|at| *at < origin.committed_at_ms) {
+                        merged.insert(
+                            origin.machine.clone(),
+                            (serde_json::Value::Null, origin.committed_at_ms, true),
+                        );
+                    }
+                }
+            }
         }
     }
-    for (machine, (records, published_at_ms)) in merged {
+    for (machine, (records, published_at_ms, encrypted)) in merged {
         rows.push(serde_json::json!({
             "machine": machine,
             "this_machine": machine == target.machine,
             "records": records,
             "published_at_ms": published_at_ms,
             "merged": true,
+            "encrypted": encrypted,
         }));
     }
     Ok(rows)

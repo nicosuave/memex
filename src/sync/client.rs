@@ -1,10 +1,12 @@
 use super::SyncTarget;
+use super::crypto::BlobCipher;
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use memex_depot::{Head, PART_BYTES, Snapshot};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
@@ -40,11 +42,19 @@ fn allow_connections() {
 }
 
 #[derive(Clone)]
+enum BlobEntry {
+    Cipher(BlobCipher),
+    MissingKey(String),
+}
+
+#[derive(Clone)]
 pub struct DepotClient {
     agent: Agent,
     base: String,
     authorization: String,
     missing: Arc<AtomicBool>,
+    /// Unwrapped per-blob ciphers (or missing-key diagnostics) for encrypted blobs in the snapshot.
+    ciphers: Arc<RwLock<HashMap<(String, String), BlobEntry>>>,
 }
 
 struct Answer {
@@ -79,7 +89,57 @@ impl DepotClient {
             base: format!("{}/v1", target.url),
             authorization: format!("Bearer {}", target.token),
             missing: Arc::default(),
+            ciphers: Arc::default(),
         }
+    }
+
+    /// Register unwrapped per-blob ciphers for an opened head.
+    pub(super) fn register_ciphers(&self, machine: &str, ciphers: HashMap<String, BlobCipher>) {
+        if ciphers.is_empty() {
+            return;
+        }
+        let mut map = self
+            .ciphers
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        for (blob_id, cipher) in ciphers {
+            map.insert((machine.to_string(), blob_id), BlobEntry::Cipher(cipher));
+        }
+    }
+
+    /// Mark every blob of an undecryptable head as missing its key so any attempted read fails
+    /// loudly with the exact key error.
+    pub(super) fn register_missing_head(&self, head: &Head, error: &str) {
+        if head.blobs.is_empty() {
+            return;
+        }
+        let mut map = self
+            .ciphers
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        for blob_id in head.blobs.keys() {
+            map.insert(
+                (head.machine.clone(), blob_id.clone()),
+                BlobEntry::MissingKey(error.to_string()),
+            );
+        }
+    }
+
+    fn entry_for(&self, machine: &str, blob: &str) -> Option<BlobEntry> {
+        self.ciphers
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(machine.to_string(), blob.to_string()))
+            .cloned()
+    }
+
+    /// Which stored 8 MiB part holds the start of `plain_offset` (ciphertext-aware).
+    pub(super) fn part_of(&self, machine: &str, blob: &str, plain_offset: u64) -> u64 {
+        let offset = match self.entry_for(machine, blob) {
+            Some(BlobEntry::Cipher(cipher)) => cipher.cipher_offset(plain_offset),
+            _ => plain_offset,
+        };
+        offset / PART_BYTES
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {
@@ -135,8 +195,26 @@ impl DepotClient {
         Ok(())
     }
 
-    /// Read part of a blob. The range may cross stored parts.
+    /// Read part of a blob in plaintext coordinates. Encrypted blobs are fetched at enclosing
+    /// chunk boundaries, verified, decrypted, and sliced to `range`.
     pub fn read(&self, machine: &str, blob: &str, range: Range<u64>) -> Result<Vec<u8>> {
+        match self.entry_for(machine, blob) {
+            Some(BlobEntry::Cipher(cipher)) => {
+                let (cipher_range, first_chunk, end_chunk) =
+                    cipher.cipher_range_for(range.clone())?;
+                if cipher_range.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let ciphertext = self.read_raw(machine, blob, cipher_range)?;
+                cipher.decrypt_range(first_chunk, end_chunk, &ciphertext, range)
+            }
+            Some(BlobEntry::MissingKey(error)) => bail!("{error}"),
+            None => self.read_raw(machine, blob, range),
+        }
+    }
+
+    /// Read raw stored bytes of a blob. The range may cross stored parts.
+    fn read_raw(&self, machine: &str, blob: &str, range: Range<u64>) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity((range.end - range.start) as usize);
         let mut at = range.start;
         while at < range.end {

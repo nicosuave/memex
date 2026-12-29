@@ -3,7 +3,7 @@
 use super::client::{DepotClient, GAP_BYTES, PARALLEL_REQUESTS};
 use super::page_file::PageFile;
 use anyhow::Result;
-use memex_depot::{Head, PART_BYTES};
+use memex_depot::Head;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::ops::Range;
@@ -227,7 +227,10 @@ impl Pages {
             }
             let (blob, number) = page;
             // Parts are separate objects, so a request cannot span two.
-            let part = |number: u64| number * PAGE_BYTES / PART_BYTES;
+            let part = |number: u64| {
+                self.client
+                    .part_of(&blob.machine, &blob.name, number * PAGE_BYTES)
+            };
             if let Some((last, numbers)) = requests.last_mut()
                 && *last == blob
                 && part(numbers.start) == part(number)

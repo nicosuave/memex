@@ -651,6 +651,87 @@ fn unused_files_go_without_another_commit() {
     assert_eq!(clean_up(&depot, &push, "/v1/retired", HOUR), 403);
 }
 
+#[test]
+fn manifest_folds_close_sources_and_reject_mixed_plaintext() {
+    use memex_depot::{FOLDS, FoldedOrigin};
+
+    let depot = depot();
+    let sandbox = token(Scope::Push, "sandbox");
+    let full = token(Scope::Full, "laptop");
+
+    // A head mixing `manifest` with plaintext `meta` is refused.
+    let mixed = Head {
+        machine: "sandbox".into(),
+        generation: 1,
+        meta: serde_json::json!({ "segments": [] }),
+        manifest: Some("mxm1.opaque".into()),
+        ..Head::default()
+    };
+    let reply = call(
+        &depot,
+        &sandbox,
+        Method::Put,
+        "/v1/heads/sandbox",
+        &serde_json::to_vec(&mixed).unwrap(),
+        10,
+    );
+    assert_eq!(reply.status, 400);
+
+    // Commit an encrypted sandbox head, then fold it via `manifest` + `folded_origins`.
+    upload(&depot, "sandbox", "1-a", 10);
+    let sandbox_head = Head {
+        machine: "sandbox".into(),
+        generation: 1,
+        blobs: [("1-a".to_string(), Blob { bytes: 4 })].into(),
+        manifest: Some("mxm1.sandbox".into()),
+        ..Head::default()
+    };
+    let reply = call(
+        &depot,
+        &sandbox,
+        Method::Put,
+        "/v1/heads/sandbox",
+        &serde_json::to_vec(&sandbox_head).unwrap(),
+        10,
+    );
+    assert_eq!(reply.status, 200);
+
+    let put = call(
+        &depot,
+        &full,
+        Method::Put,
+        &format!("/v1/blobs/{FOLDS}/1-f/0"),
+        b"data",
+        20,
+    );
+    assert_eq!(put.status, 200);
+    let fold_head = Head {
+        machine: FOLDS.into(),
+        generation: 1,
+        blobs: [("1-f".to_string(), Blob { bytes: 4 })].into(),
+        manifest: Some("mxm1.folds".into()),
+        folded_origins: vec![FoldedOrigin {
+            machine: "sandbox".into(),
+            generation: 1,
+            committed_at_ms: 10,
+        }],
+        ..Head::default()
+    };
+    let reply = call(
+        &depot,
+        &full,
+        Method::Put,
+        &format!("/v1/heads/{FOLDS}"),
+        &serde_json::to_vec(&fold_head).unwrap(),
+        20,
+    );
+    assert_eq!(reply.status, 200);
+    // The folded sandbox head was closed, and its retired blob is cleaned up after grace.
+    assert!(!snapshot(&depot).contains_key("sandbox"));
+    assert_eq!(clean_up(&depot, &full, "/v1/retired", HOUR + 25), 200);
+    assert!(!depot.store.has("blobs/sandbox/"));
+}
+
 impl Memory {
     fn list_heads(&self) -> usize {
         let objects = self.0.borrow();
