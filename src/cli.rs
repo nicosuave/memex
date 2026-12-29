@@ -1685,6 +1685,11 @@ pub fn run() -> Result<()> {
                     "TUI requires an interactive human terminal; use `memex search` or `memex sessions` for agent/script output"
                 ));
             }
+            if std::env::var_os("TERM").as_deref() == Some(std::ffi::OsStr::new("dumb")) {
+                anyhow::bail!(
+                    "TUI requires a terminal with cursor control (TERM=dumb). Use `memex search` or `memex sessions` instead."
+                );
+            }
             let update = check_updates
                 .then(|| available_update(root.clone()))
                 .flatten();
