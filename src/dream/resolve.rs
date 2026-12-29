@@ -275,6 +275,7 @@ impl EvidenceSource for LiveEvidence<'_> {
             min_score: None,
             project_grouping: None,
             text_limit: None,
+            strip_ansi: false,
             tags: Vec::new(),
         };
         match machine::federated_search(

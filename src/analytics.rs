@@ -2258,6 +2258,9 @@ fn parse_copilot_workspace_cwd(contents: &str) -> CopilotWorkspaceCwd {
 
 #[allow(clippy::while_let_loop)]
 pub fn sanitize_label(raw: &str) -> String {
+    // A hidden control string may itself contain markup.
+    let cleaned = crate::ansi::strip_ansi(raw);
+    let raw = cleaned.as_ref();
     // Reference previews are context; only the explicit request following them
     // belongs in a prompt-derived title. Preserve it before collapsing lines.
     let trimmed = raw.trim_start();
@@ -2306,24 +2309,17 @@ pub fn sanitize_label(raw: &str) -> String {
     finish_label(raw)
 }
 
-/// Single-allocation finish pass for `sanitize_label`: ANSI strip (borrowed
-/// when there is no ESC), whitespace collapse, control-char removal, and
+/// Single-allocation finish pass for `sanitize_label`: whitespace collapse,
+/// control-char removal, and
 /// the boilerplate suppressions. Equivalent to the old
 /// split-whitespace-join plus control-filter pipeline: after collapsing,
 /// the only surviving whitespace is ' ', and the suppression patterns are
 /// pure ASCII so `eq_ignore_ascii_case` matches `to_lowercase` + compare
 /// on them without a whole-message lowercase copy.
 fn finish_label(text: &str) -> String {
-    let stripped;
-    let no_ansi: &str = if text.contains('\x1b') {
-        stripped = strip_ansi(text);
-        &stripped
-    } else {
-        text
-    };
-    let mut collapsed = String::with_capacity(no_ansi.len().min(1024));
+    let mut collapsed = String::with_capacity(text.len().min(1024));
     let mut pending_space = false;
-    for c in no_ansi.chars() {
+    for c in text.chars() {
         // Whitespace first: newlines/tabs are also control characters, and
         // dropping them here would glue words together ("hello\nworld" must
         // collapse to "hello world", not "helloworld").
@@ -2474,58 +2470,6 @@ fn starts_ascii_ci(haystack: &str, needle: &str) -> bool {
     haystack
         .get(..needle.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(needle))
-}
-
-fn strip_ansi(input: &str) -> String {
-    if !input.contains('\x1b') {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b {
-            // CSI: ESC [ ... letter
-            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-                i += 2;
-                while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-                continue;
-            }
-            // OSC: ESC ] ... BEL or ESC \
-            if i + 1 < bytes.len() && bytes[i + 1] == b']' {
-                i += 2;
-                while i < bytes.len()
-                    && bytes[i] != 0x07
-                    && !(bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\')
-                {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == 0x07 {
-                    i += 1;
-                } else if i + 1 < bytes.len() && bytes[i] == 0x1b {
-                    i += 2;
-                }
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        // Copy one full UTF-8 scalar value: pushing a single byte as char
-        // would corrupt multi-byte sequences (e.g. emoji) into mojibake and
-        // inflate char counts used by truncation. `i` always rests on a char
-        // boundary here because every skipped escape sequence is pure ASCII.
-        let Some(ch) = input[i..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 fn opencode_title_for_session(db_path: &str, session_id: &str) -> Option<String> {
@@ -5273,6 +5217,32 @@ mod tests {
             &mut OpencodeLookupCache::default(),
         );
         assert_eq!(kind2.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn strip_ansi_before_interpreting_label_markup() {
+        assert_eq!(
+            sanitize_label("before \x1bPq<context>\x1b\\ after"),
+            "before after"
+        );
+        assert_eq!(
+            sanitize_label(
+                "\x1b[1m## Referenced ChatGPT conversation:\x1b[0m\ncontext\n## My request:\nmy task"
+            ),
+            "my task"
+        );
+    }
+
+    #[test]
+    fn strip_ansi_keeps_text_after_control_sequences() {
+        assert_eq!(
+            sanitize_label("\x1b[200~12345 hello\x1b[201~\n\x1b[2@world\x1b[5~!"),
+            "12345 hello world!"
+        );
+        assert_eq!(
+            sanitize_label("\x1b]8;;https://example.com\x07link\x1b]8;;\x1b\\\x1bPdata\x1b\\ end"),
+            "link end"
+        );
     }
 
     #[test]

@@ -92,6 +92,9 @@ pub struct SearchSpec {
     /// starts at the first query term when that lies beyond the cap.
     #[serde(default)]
     pub text_limit: Option<usize>,
+    /// Remove terminal escapes before choosing a TUI preview window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strip_ansi: bool,
     /// Only records from sessions carrying every one of these user tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
@@ -159,6 +162,11 @@ impl SearchSpec {
         let matchers = crate::cli::build_matchers(&self.query).unwrap_or_default();
         for result in results {
             let (_, record) = result.parts_mut();
+            if self.strip_ansi
+                && let std::borrow::Cow::Owned(plain) = crate::ansi::strip_ansi(&record.text)
+            {
+                record.text = plain;
+            }
             abbreviate_field(&mut record.text, limit, &matchers);
             if let Some(input) = record.tool_input.as_mut() {
                 abbreviate_field(input, limit, &matchers);
@@ -4738,6 +4746,7 @@ mod tests {
             min_score: None,
             project_grouping: None,
             text_limit: None,
+            strip_ansi: false,
             tags: Vec::new(),
         }
     }

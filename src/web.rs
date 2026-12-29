@@ -1702,6 +1702,7 @@ fn search_payload(paths: &Paths, params: &SearchRequest) -> Result<SearchPayload
                 min_score: None,
                 project_grouping: Some(ProjectGrouping::Flat),
                 text_limit: Some(crate::machine::SEARCH_TEXT_BUDGET),
+                strip_ansi: false,
                 tags: params.tags.clone(),
             },
             &crate::search::Selection::conversations(target, params.origin),

@@ -177,6 +177,7 @@ pub(super) fn run(args: WhyArgs) -> Result<()> {
             min_score: None,
             project_grouping: None,
             text_limit: Some(SEARCH_PREVIEW_CHARS),
+            strip_ansi: false,
             tags: Vec::new(),
         };
         let mut classifications = HashMap::new();

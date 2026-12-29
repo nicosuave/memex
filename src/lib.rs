@@ -1,4 +1,5 @@
 pub mod analytics;
+mod ansi;
 pub mod browser_history;
 pub mod cli;
 pub mod config;
