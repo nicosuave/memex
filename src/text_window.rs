@@ -106,6 +106,10 @@ fn score(hits: &[Hit], start: usize, end: usize, best_by_term: &mut [(u32, bool)
 /// Hits of the first [`MAX_TERMS`] distinct matchers in `text`, sorted by start.
 fn hits(text: &str, matchers: &[Regex]) -> Vec<Hit> {
     let mut hits = Vec::new();
+    if matchers.is_empty() {
+        return hits;
+    }
+    let folded = crate::tokenizer::FoldedText::new(text);
     let mut seen = Vec::new();
     for (term, matcher) in matchers.iter().take(MAX_TERMS).enumerate() {
         if seen.contains(&matcher.as_str()) {
@@ -114,15 +118,12 @@ fn hits(text: &str, matchers: &[Regex]) -> Vec<Hit> {
         seen.push(matcher.as_str());
         let first = hits.len();
         let (mut whole, mut partial) = (0, 0);
-        for found in matcher.find_iter(text) {
+        for found in folded.matches(matcher) {
             if found.is_empty() {
                 continue;
             }
-            let is_whole = !text[..found.start()]
-                .chars()
-                .next_back()
-                .is_some_and(is_word)
-                && !text[found.end()..].chars().next().is_some_and(is_word);
+            let is_whole = !text[..found.start].chars().next_back().is_some_and(is_word)
+                && !text[found.end..].chars().next().is_some_and(is_word);
             let count = if is_whole { whole } else { partial };
             if count >= MAX_HITS_PER_KIND {
                 if whole >= MAX_HITS_PER_KIND && partial >= MAX_HITS_PER_KIND {
@@ -135,11 +136,11 @@ fn hits(text: &str, matchers: &[Regex]) -> Vec<Hit> {
             } else {
                 partial += 1;
             }
-            let (weight, identifier) = hit_weight(found.as_str());
+            let (weight, identifier) = hit_weight(&text[found.clone()]);
             hits.push(Hit {
-                byte: found.start(),
-                start: found.start(),
-                end: found.end(),
+                byte: found.start,
+                start: found.start,
+                end: found.end,
                 term,
                 weight: if is_whole { 2 * weight } else { weight },
                 identifier,

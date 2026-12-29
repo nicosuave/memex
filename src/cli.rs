@@ -8833,7 +8833,9 @@ pub(crate) fn query_literals(query: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for term in terms {
-        let term = term
+        let folded = crate::tokenizer::FoldedText::new(&term);
+        let term = folded
+            .as_str()
             .trim_matches(|c: char| !c.is_alphanumeric())
             .to_lowercase();
         if term.is_empty() || !seen.insert(term.clone()) {
@@ -8848,11 +8850,9 @@ pub(crate) fn build_matchers(query: &str) -> Result<Vec<regex::Regex>> {
     query_literals(query)
         .into_iter()
         .map(|term| {
-            Ok(
-                RegexBuilder::new(&crate::tokenizer::accent_insensitive_pattern(&term))
-                    .case_insensitive(true)
-                    .build()?,
-            )
+            Ok(RegexBuilder::new(&regex::escape(&term))
+                .case_insensitive(true)
+                .build()?)
         })
         .collect()
 }
@@ -8883,19 +8883,20 @@ fn collect_matches(text: &str, matchers: &[regex::Regex], max: usize) -> Vec<Mat
         return Vec::new();
     }
     let mut out = Vec::new();
+    let folded = crate::tokenizer::FoldedText::new(text);
     for re in matchers {
-        for m in re.find_iter(text) {
+        for m in folded.matches(re) {
             if out.len() >= max {
                 return out;
             }
-            let start = m.start();
-            let end = m.end();
+            let start = m.start;
+            let end = m.end;
             let before = take_last_chars(&text[..start], 40);
             let after = take_first_chars(&text[end..], 40);
             out.push(MatchSpan {
                 start,
                 end,
-                text: m.as_str().to_string(),
+                text: text[m].to_string(),
                 before,
                 after,
             });
@@ -10445,6 +10446,35 @@ mod tests {
         replace_binary(&release, &installed).unwrap();
         assert_eq!(std::fs::read_to_string(&installed).unwrap(), "new binary");
         assert!(!temp.path().join("memex.old").exists());
+    }
+
+    #[test]
+    fn accent_folding_preserves_literal_spans_and_previews() {
+        for (query, stored) in [
+            ("bateria", "BATERÍA"),
+            ("batería", "bateria"),
+            ("bateria", "bateri\u{301}a"),
+            ("bateri\u{301}a", "batería"),
+            ("lodz", "Łódź"),
+            ("dvorak", "Dvořák"),
+            ("strasse", "Straße"),
+            ("straße", "strasse"),
+            ("a.c", "a.ç"),
+            ("cafe", "cafe\u{301}"),
+        ] {
+            let text = format!("abc {} café 界 {stored} fin", "padding ".repeat(100));
+            let matchers = build_matchers(query).unwrap();
+            let matches = collect_matches(&text, &matchers, 8);
+            let hit = matches.last().unwrap();
+            assert_eq!(&text[hit.start..hit.end], stored);
+            assert_eq!(hit.text, stored);
+            assert!(match_preview(&text, &matchers, 160).contains(stored));
+        }
+        assert_eq!(
+            collect_matches("batería", &build_matchers("batería OR bateria").unwrap(), 8).len(),
+            1
+        );
+        assert!(collect_matches("abc", &build_matchers("a.c").unwrap(), 8).is_empty());
     }
 
     #[test]

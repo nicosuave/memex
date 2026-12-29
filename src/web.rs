@@ -2431,9 +2431,10 @@ fn summarize(text: &str, max_chars: usize) -> String {
 }
 
 fn snippet_match_spans(text: &str, matchers: &[regex::Regex]) -> Vec<SnippetMatch> {
+    let folded = crate::tokenizer::FoldedText::new(text);
     let mut byte_spans = matchers
         .iter()
-        .flat_map(|matcher| matcher.find_iter(text).map(|hit| (hit.start(), hit.end())))
+        .flat_map(|matcher| folded.matches(matcher).map(|hit| (hit.start, hit.end)))
         .collect::<Vec<_>>();
     byte_spans.sort_unstable();
 
@@ -3779,6 +3780,23 @@ mod tests {
         assert_eq!(payload.results[0].ts, 1);
         assert_eq!(payload.results[0].record_id, expected_record_id);
         assert!(payload.has_more);
+    }
+
+    #[test]
+    fn accent_folding_maps_web_matches_to_original_character_offsets() {
+        let text = "界 café Straße y bateri\u{301}a";
+        let matchers = crate::cli::build_matchers("strasse bateria").unwrap();
+        let spans = snippet_match_spans(text, &matchers);
+        let hits: Vec<String> = spans
+            .iter()
+            .map(|hit| {
+                text.chars()
+                    .skip(hit.start)
+                    .take(hit.end - hit.start)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(hits, ["Straße", "bateri\u{301}a"]);
     }
 
     #[test]

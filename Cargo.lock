@@ -3191,6 +3191,7 @@ dependencies = [
  "toon-format",
  "tower-http",
  "tui-markdown",
+ "unicode-normalization",
  "ureq 3.6.0",
  "url",
  "usearch",
