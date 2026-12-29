@@ -19,6 +19,23 @@ fn homebrew_opt(path: &Path) -> Option<PathBuf> {
     None
 }
 
+pub(super) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+fn memex_binary_name() -> String {
+    format!("memex{}", std::env::consts::EXE_SUFFIX)
+}
+
 pub(super) fn service_executable() -> Result<PathBuf> {
     let current = std::env::current_exe()?.canonicalize()?;
     if let Some(opt) = homebrew_opt(&current) {
@@ -32,19 +49,19 @@ pub(super) fn service_executable() -> Result<PathBuf> {
     let invoked = std::env::args_os().next().map(PathBuf::from);
     let candidate = invoked
         .filter(|path| path.is_absolute())
-        .or_else(|| find_in_path("memex"));
+        .or_else(|| find_in_path(&memex_binary_name()));
     if let Some(path) = candidate
         && !nix_store(&path)
         && path.canonicalize().ok().as_ref() == Some(&current)
     {
-        return Ok(path);
+        return Ok(strip_windows_verbatim_prefix(path));
     }
     if nix_store(&current) {
         return Err(anyhow!(
             "Use a Nix profile's memex to register a daemon, or configure the NixOS/Home Manager daemon module"
         ));
     }
-    Ok(current)
+    Ok(strip_windows_verbatim_prefix(current))
 }
 
 /// Check the installed file identity without interrupting an indexing pass.
@@ -76,7 +93,7 @@ impl Replacement {
                 .next()
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
-                .or_else(|| find_in_path("memex"));
+                .or_else(|| find_in_path(&memex_binary_name()));
             observed_executable(&current, invoked.as_deref())
         };
         Ok(Self {
@@ -326,11 +343,23 @@ fn upgrade_launchd_scheduling(contents: String) -> String {
 
 pub(super) fn reconcile(root: Option<PathBuf>) -> Result<()> {
     anyhow::ensure!(
-        !cfg!(windows),
-        "background service scheduling is only supported on macOS and Linux"
+        cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows"
+        )),
+        "background service scheduling is only supported on macOS, Linux, and Windows"
     );
     let paths = Paths::new(root)?;
     let config = UserConfig::load(&paths)?;
+    if cfg!(windows) {
+        windows_task::reconcile(&config, &paths)
+    } else {
+        reconcile_unix(&config, &paths)
+    }
+}
+
+fn reconcile_unix(config: &UserConfig, paths: &Paths) -> Result<()> {
     let macos = cfg!(target_os = "macos");
     let label = config.index_service_label.clone().unwrap_or_else(|| {
         if macos {
@@ -424,7 +453,7 @@ pub(super) fn reconcile(root: Option<PathBuf>) -> Result<()> {
     };
     if updated == contents
         && continuous
-        && let Some(info) = crate::daemon_runtime::read(&paths)?
+        && let Some(info) = crate::daemon_runtime::read(paths)?
         && info.executable_id == current_executable_identity()?
     {
         if info.ready {
@@ -432,7 +461,7 @@ pub(super) fn reconcile(root: Option<PathBuf>) -> Result<()> {
         } else {
             // A retry must not restart a healthy process still doing its first
             // index pass. Wait for that same installed process to finish startup.
-            wait_ready(&paths, Duration::from_secs(30))?;
+            wait_ready(paths, Duration::from_secs(30))?;
         }
         return Ok(());
     }
@@ -471,7 +500,7 @@ pub(super) fn reconcile(root: Option<PathBuf>) -> Result<()> {
         run_systemctl(&["--user", "restart", &unit], "daemon restart")?;
     }
     if continuous {
-        wait_ready(&paths, Duration::from_secs(30))?;
+        wait_ready(paths, Duration::from_secs(30))?;
     } else {
         println!("daemon: interval registration updated; next invocation uses installed binary");
     }
@@ -590,6 +619,22 @@ mod tests {
                 Path::new("/usr/bin/memex")
             )
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn windows_verbatim_prefixes_are_stripped_for_service_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\alice\memex.exe")),
+            PathBuf::from(r"C:\Users\alice\memex.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\memex.exe")),
+            PathBuf::from(r"\\server\share\memex.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/usr/local/bin/memex")),
+            PathBuf::from("/usr/local/bin/memex")
         );
     }
 }

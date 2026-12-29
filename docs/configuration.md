@@ -243,7 +243,7 @@ auto = false  # with enabled, let the daemon start dream runs
 # executor = "claude"  # "claude" or "codex"; unset picks whichever is on PATH
 ```
 
-Daemon logs and the plist live under `~/.memex` by default (macOS). On Linux, systemd units are created in `~/.config/systemd/user/`.
+Daemon logs and the plist live under `~/.memex` by default (macOS). On Linux, systemd units are created in `~/.config/systemd/user/`. On Windows, Memex registers a per-user Task Scheduler task and saves its XML definition at `~/.memex/index-service.xml`.
 
 `index_freshness` sets how far reads may trail the transcripts on disk. A search first takes in
 what the file-system journal names as changed (macOS), and a session read first takes in what its

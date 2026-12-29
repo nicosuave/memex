@@ -110,6 +110,7 @@ jobs:
           mbx test --locked --test daemon_cli daemon_event_mode_indexes_new_transcripts_without_resync
           mbx test --locked --lib daemon_runtime::tests
           mbx test --locked --lib lease::tests
+          mbx test --locked --lib cli::windows_task::tests
 
       - name: Test vector storage
         run: mbx test --locked --lib vector::tests
