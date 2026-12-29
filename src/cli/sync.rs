@@ -66,6 +66,15 @@ enum SyncCommand {
         #[arg(long)]
         data: Option<PathBuf>,
     },
+    /// Generate a client-side encryption keypair for the depot
+    ///
+    /// Keep the private key (`mxk1...`) on machines that search and fold; give the public key
+    /// (`mxp1...`) to push-only sandboxes so they can upload encrypted history without reading
+    /// other machines.
+    Keygen {
+        #[command(flatten)]
+        output: OutputArgs,
+    },
     /// Host a depot over a directory or an S3 bucket
     Serve {
         /// Directory to keep everything in, or `s3://bucket/prefix` with the usual AWS_* variables
@@ -127,6 +136,17 @@ pub(super) fn run(args: SyncArgs) -> Result<()> {
                 mint(&secret, &claims).map_err(|error| anyhow!(error))?
             );
             Ok(())
+        }
+        SyncCommand::Keygen { output } => {
+            let private = crate::sync::VaultPrivateKey::generate()?;
+            print(
+                output,
+                vec![serde_json::json!({
+                    "private_key": private.encode(),
+                    "public_key": private.public_key().encode(),
+                    "key_id": private.key_id(),
+                })],
+            )
         }
         SyncCommand::Push {
             no_index,

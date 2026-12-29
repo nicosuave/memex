@@ -2732,3 +2732,272 @@ fn the_daemon_holds_back_the_same_sessions() {
         }
     }
 }
+
+fn keygen() -> (String, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_memex"))
+        .args(["sync", "keygen"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let row: Value = serde_json::from_slice(&output.stdout).unwrap();
+    (
+        row["private_key"].as_str().unwrap().to_string(),
+        row["public_key"].as_str().unwrap().to_string(),
+        row["key_id"].as_str().unwrap().to_string(),
+    )
+}
+
+fn raw_depot_bytes(data: &Path) -> Vec<u8> {
+    let mut said = Vec::new();
+    for entry in walkdir::WalkDir::new(data).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let bytes = fs::read(entry.path()).unwrap();
+        said.extend_from_slice(&bytes);
+        said.push(b'\n');
+        for at in 0..bytes.len().saturating_sub(4) {
+            if bytes[at..at + 4] == [0x28, 0xB5, 0x2F, 0xFD]
+                && let Ok(frame) = zstd::stream::read::Decoder::with_buffer(&bytes[at..])
+            {
+                let _ = std::io::Read::read_to_end(&mut frame.single_frame(), &mut said);
+                said.push(b'\n');
+            }
+        }
+    }
+    said
+}
+
+#[test]
+fn encrypted_sandbox_push_and_search_hides_all_plaintext_from_depot() {
+    let depot = Depot::start();
+    let (private_key, public_key, _) = keygen();
+    let model = format!(
+        "embeddings = \"remote\"\nmodel = \"topics\"\nembedding_base_url = {:?}\n{REDACTED}",
+        embedding_server()
+    );
+    // Write-only sandbox only receives the public key (mxp1).
+    let sandbox = Machine::new(&depot, "sandbox", "push", &model);
+    sandbox.configure(|config| format!("{config}encryption_key = {public_key:?}\n"));
+
+    // Reader receives the private key (mxk1).
+    let reader = Machine::new(&depot, "reader", "read", &model);
+    reader.configure(|config| format!("{config}encryption_key = {private_key:?}\n"));
+
+    // A reader with only the public key or no key cannot decrypt.
+    let public_only_reader = Machine::new(&depot, "pubreader", "read", REDACTED);
+    public_only_reader.configure(|config| format!("{config}encryption_key = {public_key:?}\n"));
+    let keyless_reader = Machine::new(&depot, "keyless", "read", REDACTED);
+
+    sandbox.say(
+        "secret-session-42",
+        1,
+        "tuning the postgres pool for quokka deployment",
+    );
+    sandbox.output(&["index"]);
+    sandbox.output(&["session", "tag", "add", "secret-session-42", "platypus"]);
+    sandbox.output(&["index", "embed"]);
+    let first = sandbox.push();
+    assert!(first["writes"].as_u64().unwrap() > 0);
+    // A second push with no changes writes nothing, even though the sandbox lacks the private key.
+    assert_eq!(sandbox.push()["writes"], 0);
+
+    // Nothing sensitive—not even file names, sessions/vectors/edits keys, or Tantivy meta—appears
+    // anywhere in the depot's raw files (heads or blobs).
+    if let Some((_, data)) = &depot.server {
+        let everything = raw_depot_bytes(data.path());
+        for secret in [
+            "quokka",
+            "postgres",
+            "platypus",
+            "secret-session-42",
+            "only-on-that-machine",
+            ".store",
+            ".term",
+            "sessions/",
+            "vectors/",
+            "edits/",
+        ] {
+            assert!(
+                !says(&everything, secret),
+                "depot leaked plaintext '{secret}'"
+            );
+        }
+        let heads = fs::read_dir(data.path().join("heads").join(&sandbox.name)).unwrap();
+        let newest = heads.map(|head| head.unwrap().path()).max().unwrap();
+        let head: Value = serde_json::from_slice(&fs::read(newest).unwrap()).unwrap();
+        assert!(head["manifest"].as_str().unwrap().starts_with("mxm1."));
+        assert!(head.get("meta").is_none());
+        assert!(head.get("files").is_none());
+        assert!(head.get("data").is_none());
+        assert!(head.get("folds").is_none());
+    }
+
+    // Lexical search, semantic search, sessions, tags, and status all work for the private reader.
+    let hits = reader.hits(&["quokka", "--machine", "sync"]);
+    assert_eq!(
+        hits,
+        [(
+            sandbox.id(),
+            "tuning the postgres pool for quokka deployment".into()
+        )]
+    );
+    let semantic = reader.hits(&["database", "--semantic", "--machine", "sync"]);
+    assert!(
+        semantic.contains(&(
+            sandbox.id(),
+            "tuning the postgres pool for quokka deployment".into()
+        )),
+        "got: {semantic:?}"
+    );
+    assert_eq!(
+        reader.sessions(&["--tag", "platypus"]),
+        [(sandbox.id(), "secret-session-42".into())]
+    );
+    let status = reader.run(&["sync", "status"]);
+    let row = status
+        .iter()
+        .find(|row| row["machine"] == sandbox.name)
+        .unwrap();
+    assert_eq!(row["encrypted"], true);
+    assert_eq!(row["records"], 1);
+
+    // If a push-only sandbox loses its local `self.key`, the next push gracefully republishes
+    // without getting wedged, and the reader still sees the history.
+    fs::remove_file(sandbox.root.join("sync/self.key")).unwrap();
+    sandbox.say("secret-session-43", 2, "wombat recovery check");
+    assert!(sandbox.push()["writes"].as_u64().unwrap() > 0);
+    assert_eq!(sandbox.push()["writes"], 0);
+    assert_eq!(reader.find("wombat").len(), 1);
+
+    // Readers without the private key are rejected cleanly.
+    let pub_err = public_only_reader
+        .try_output(&["search", "quokka", "--machine", "sync"])
+        .unwrap_err();
+    assert!(pub_err.contains("public (mxp1)"), "stderr: {pub_err}");
+
+    let keyless_err = keyless_reader
+        .try_output(&["search", "quokka", "--machine", "sync"])
+        .unwrap_err();
+    assert!(
+        keyless_err.contains("cannot decrypt"),
+        "stderr: {keyless_err}"
+    );
+
+    // Tampering with a single ciphertext byte on the depot is caught by AEAD authentication.
+    if let Some((_, data)) = &depot.server {
+        let blobs_dir = data.path().join("blobs").join(&sandbox.name);
+        for blob in fs::read_dir(blobs_dir).unwrap() {
+            let part = blob.unwrap().path().join("00000000");
+            let mut bytes = fs::read(&part).unwrap();
+            bytes[0] ^= 0xff;
+            fs::write(&part, bytes).unwrap();
+        }
+        // Clear the reader's local cache so it must fetch the tampered ciphertext.
+        let _ = fs::remove_dir_all(reader.root.join("sync"));
+        let tampered = reader
+            .try_output(&["search", "quokka", "--machine", "sync"])
+            .unwrap_err();
+        assert!(
+            tampered.contains("authenticate and decrypt") || tampered.contains("decryption failed"),
+            "stderr: {tampered}"
+        );
+    }
+}
+
+#[test]
+fn encrypted_sandboxes_fold_rotate_keys_and_refuse_downgrade() {
+    let depot = Depot::start();
+    let (old_sk, old_pk, _) = keygen();
+    let (new_sk, new_pk, _) = keygen();
+
+    let box1 = Machine::new(&depot, "box1", "push", REDACTED);
+    box1.configure(|config| format!("{config}encryption_key = {old_pk:?}\n"));
+    box1.say("s-box1", 1, "axolotl diagnostic report");
+    box1.push();
+
+    let box2 = Machine::new(&depot, "box2", "push", REDACTED);
+    box2.configure(|config| format!("{config}encryption_key = {old_pk:?}\n"));
+    box2.say("s-box2", 1, "capybara benchmark trace");
+    box2.push();
+
+    // Trusted laptop folds both encrypted sandboxes into a Tier 2 encrypted fold.
+    // Guarded on `depot.server` because `heads/folds` cannot be deleted on a shared external depot
+    // and would otherwise leave an encrypted fold head for later unencrypted fold tests.
+    if let Some((_, data)) = &depot.server {
+        let laptop = Machine::new(&depot, "laptop", "full", REDACTED);
+        laptop.configure(|config| format!("{config}encryption_key = {old_sk:?}\n"));
+        let folded = laptop.run(&["sync", "fold", "--min-machines", "2", "--idle-minutes", "0"]);
+        assert_eq!(folded[0]["folded"], 2);
+
+        let everything = raw_depot_bytes(data.path());
+        for secret in ["axolotl", "capybara", ".store", "sessions/"] {
+            assert!(!says(&everything, secret), "leaked '{secret}'");
+        }
+        let heads = fs::read_dir(data.path().join("heads/folds")).unwrap();
+        let newest = heads.map(|head| head.unwrap().path()).max().unwrap();
+        let fold_head: Value = serde_json::from_slice(&fs::read(newest).unwrap()).unwrap();
+        assert!(fold_head["manifest"].as_str().unwrap().starts_with("mxm1."));
+        assert!(fold_head.get("folds").is_none());
+        assert_eq!(fold_head["folded_origins"].as_array().unwrap().len(), 2);
+    }
+
+    // Key rotation: box1 switches to the new public key and pushes again.
+    box1.configure(|config| config.replace(&old_pk, &new_pk));
+    box1.say("s-box1-new", 2, "narwhal migration complete");
+    let rotated = box1.push();
+    assert!(rotated["writes"].as_u64().unwrap() > 0);
+
+    // Reader with new private key + old decryption_keys searches both rotated and old-key folds.
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    reader.configure(|config| {
+        format!("{config}encryption_key = {new_sk:?}\ndecryption_keys = [{old_sk:?}]\n")
+    });
+    assert_eq!(reader.find("narwhal").len(), 1);
+    assert_eq!(reader.find("axolotl").len(), 1);
+    assert_eq!(reader.find("capybara").len(), 1);
+
+    // Downgrade guard: removing encryption_key from box1 refuses to overwrite encrypted history.
+    box1.configure(|config| {
+        config
+            .lines()
+            .filter(|line| !line.starts_with("encryption_key"))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    });
+    let downgrade = box1.try_output(&["sync", "push"]).unwrap_err();
+    assert!(
+        downgrade.contains("refusing to replace encrypted history"),
+        "stderr: {downgrade}"
+    );
+}
+
+#[test]
+fn mixed_plaintext_and_encrypted_machines_coexist_on_one_depot() {
+    let depot = Depot::start();
+    let (sk, pk, _) = keygen();
+
+    let plain = Machine::new(&depot, "plain", "push", REDACTED);
+    plain.say("s-plain", 1, "echidna legacy note");
+    plain.push();
+
+    let secret = Machine::new(&depot, "secret", "push", REDACTED);
+    secret.configure(|config| format!("{config}encryption_key = {pk:?}\n"));
+    secret.say("s-secret", 1, "pangolin encrypted note");
+    secret.push();
+
+    // Reader with the private key searches both plaintext and encrypted machines together.
+    let reader = Machine::new(&depot, "reader", "read", REDACTED);
+    reader.configure(|config| format!("{config}encryption_key = {sk:?}\n"));
+    assert_eq!(reader.find("echidna").len(), 1);
+    assert_eq!(reader.find("pangolin").len(), 1);
+
+    // A reader without any key can still query the plaintext machine specifically.
+    let keyless = Machine::new(&depot, "keyless", "read", REDACTED);
+    let hits = keyless.hits(&["echidna", "--machine", &plain.id()]);
+    assert_eq!(hits, [(plain.id(), "echidna legacy note".into())]);
+}

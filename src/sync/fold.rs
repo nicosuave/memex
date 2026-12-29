@@ -4,13 +4,14 @@
 //! ones add up. A trusted machine merges them into one segment in the shared head, and the depot
 //! then deletes the originals. A machine that publishes again simply gets a head again.
 
+use super::crypto::{BlobKey, KeyRing, OpenedHead};
 use super::directory::cached_files;
 use super::push::{NewFile, Packed};
 use super::view::{self, Layout, is_current, layout_key, layouts};
 use super::{DepotClient, SyncTarget, data};
 use crate::config::{Paths, UserConfig};
 use anyhow::{Context, Result, bail};
-use memex_depot::{FOLDS, FileSpan, Fold, Head, Origin, Snapshot};
+use memex_depot::{Blob, FOLDS, FileSpan, Fold, Head, Origin, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -82,52 +83,79 @@ pub fn fold(
     snapshot: Option<Snapshot>,
 ) -> Result<FoldReport> {
     let target = SyncTarget::resolve(&config.sync)?;
+    let keyring = KeyRing::resolve(&config.sync)?;
     let client = DepotClient::new(&target);
-    let snapshot = snapshot.map_or_else(|| client.snapshot(), Ok)?;
-    let previous = snapshot
+    let raw_snapshot = snapshot.map_or_else(|| client.snapshot(), Ok)?;
+    let previous_raw = raw_snapshot
         .heads
         .iter()
         .find(|head| head.machine == FOLDS)
         .cloned()
         .unwrap_or_default();
+    if previous_raw.manifest.is_some() && keyring.encrypt_key().is_none() {
+        bail!(
+            "refusing to replace encrypted folds with plaintext: configure `[sync] \
+             encryption_key` or {}",
+            super::crypto::ENCRYPTION_KEY_ENV
+        );
+    }
+    let previous = keyring.open_head(&previous_raw, None)?;
+    client.register_ciphers(FOLDS, previous.ciphers.clone());
+
     let leftover = |head: &Head| {
-        let mut origins = previous.folds.iter().flat_map(|fold| &fold.origins);
+        let mut origins = previous.head.folds.iter().flat_map(|fold| &fold.origins);
         origins.any(|origin| holds(origin, head))
     };
     // Folded records count until their machine publishes something else or is removed.
     let current = |origin: &Origin| {
-        is_current(&snapshot, origin) || snapshot.heads.iter().any(|head| holds(origin, head))
+        is_current(&raw_snapshot, origin)
+            || raw_snapshot.heads.iter().any(|head| holds(origin, head))
     };
     let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    let quiet: Vec<&Head> = snapshot
+    let quiet_raw: Vec<&Head> = raw_snapshot
         .heads
         .iter()
         .filter(|head| {
             let bytes: u64 = head.blobs.values().map(|blob| blob.bytes).sum();
             let idle = now.saturating_sub(head.committed_at_ms) >= options.idle.as_millis() as u64;
+            let has_content = !head.files.is_empty() || head.manifest.is_some();
             head.machine != FOLDS
                 && head.machine != target.machine
                 && idle
                 && bytes <= MAX_MACHINE_BYTES
-                && !head.files.is_empty()
+                && has_content
                 && !leftover(head)
         })
         .collect();
+    let mut quiet: Vec<OpenedHead> = Vec::with_capacity(quiet_raw.len());
+    for raw in quiet_raw {
+        let opened = keyring.open_head(raw, None)?;
+        if !opened.head.files.is_empty() {
+            client.register_ciphers(&opened.head.machine, opened.ciphers.clone());
+            quiet.push(opened);
+        }
+    }
     let outdated = |fold: &Fold| !fold.origins.iter().all(current);
 
-    let mut kept = previous.folds.clone();
+    let encrypt_folds = keyring.encrypt_key().is_some();
+    let mut kept = previous.head.folds.clone();
     let mut report = FoldReport::default();
-    let mut head = Head {
-        machine: FOLDS.to_string(),
-        generation: previous.generation + 1,
-        ..Head::default()
-    };
-    let schemas = quiet.iter().map(|head| layout_key(&head.meta));
-    let schemas = schemas.chain(previous.folds.iter().map(|fold| layout_key(&fold.meta)));
+    let mut stored_blobs: BTreeMap<String, Blob> = BTreeMap::new();
+    let mut blob_keys: BTreeMap<String, BlobKey> = BTreeMap::new();
+    let generation = previous_raw.generation + 1;
+
+    let schemas = quiet.iter().map(|opened| layout_key(&opened.head.meta));
+    let schemas = schemas.chain(
+        previous
+            .head
+            .folds
+            .iter()
+            .map(|fold| layout_key(&fold.meta)),
+    );
     for schema in schemas.collect::<BTreeSet<_>>() {
         let mut sources: Vec<&Head> = quiet
             .iter()
-            .copied()
+            .map(|opened| &opened.head)
             .filter(|head| layout_key(&head.meta) == schema)
             .collect();
         if sources.len() < options.min_machines {
@@ -141,7 +169,9 @@ pub fn fold(
         let (rewritten, rest): (Vec<Fold>, Vec<Fold>) = kept.into_iter().partition(|fold| {
             let bytes: u64 = fold.files.values().map(|file| file.bytes).sum();
             let small = !sources.is_empty() && bytes <= new_bytes * MAX_REWRITE_RATIO;
-            layout_key(&fold.meta) == schema && (small || outdated(fold))
+            let needs_reencrypt = encrypt_folds
+                && previous.key_id.as_deref() != keyring.encrypt_key().map(|key| key.key_id());
+            layout_key(&fold.meta) == schema && (small || outdated(fold) || needs_reencrypt)
         });
         kept = rest;
         if sources.is_empty() && rewritten.is_empty() {
@@ -150,11 +180,12 @@ pub fn fold(
         let scratch = tempfile::tempdir_in(super::directory_of(paths)?)?;
         let inputs = Inputs {
             client: &client,
-            generation: head.generation,
+            encrypt: encrypt_folds,
+            generation,
             current: &current,
             sources,
             rewritten,
-            previous: &previous,
+            previous: &previous.head,
         };
         if let Some((fold, packed)) =
             inputs.merge(&paths.root.join("sync/cache"), scratch.path())?
@@ -162,27 +193,47 @@ pub fn fold(
             let (writes, bytes) = packed.upload(&client, FOLDS)?;
             report.writes += writes;
             report.uploaded_bytes += bytes;
-            head.blobs.extend(packed.blobs);
+            stored_blobs.extend(packed.blobs);
+            blob_keys.extend(packed.blob_keys);
             kept.push(fold);
         }
         report.folded += inputs.sources.len();
     }
-    if kept == previous.folds {
+    if kept == previous.head.folds
+        && (!encrypt_folds
+            || previous.key_id.as_deref() == keyring.encrypt_key().map(|k| k.key_id()))
+    {
         // A commit would have made the depot try again to delete these.
-        if snapshot.heads.iter().any(leftover) {
+        if raw_snapshot.heads.iter().any(leftover) {
             client.clean_up(None)?;
         }
         return Ok(FoldReport::default());
     }
     for fold in &kept {
         for span in fold.files.values().chain(&fold.archive) {
-            if let Some(blob) = previous.blobs.get(&span.blob) {
-                head.blobs.insert(span.blob.clone(), blob.clone());
+            if let Some(blob) = previous_raw.blobs.get(&span.blob) {
+                stored_blobs.insert(span.blob.clone(), blob.clone());
+            }
+            if let Some(key) = previous.blob_keys.get(&span.blob) {
+                blob_keys.insert(span.blob.clone(), key.clone());
             }
         }
     }
-    head.folds = kept;
-    if !client.commit(&head)? {
+    let plain_head = Head {
+        machine: FOLDS.to_string(),
+        generation,
+        folds: kept,
+        ..Head::default()
+    };
+    let wire_head = if encrypt_folds {
+        keyring.seal_head(&plain_head, stored_blobs, blob_keys, None)?
+    } else {
+        Head {
+            blobs: stored_blobs,
+            ..plain_head
+        }
+    };
+    if !client.commit(&wire_head)? {
         // Another machine folded at the same time. Its result stands, and what is left will be
         // folded next time.
         return Ok(FoldReport::default());
@@ -193,6 +244,7 @@ pub fn fold(
 
 struct Inputs<'a> {
     client: &'a DepotClient,
+    encrypt: bool,
     /// Of the shared head that this will be part of.
     generation: u64,
     current: &'a dyn Fn(&Origin) -> bool,
@@ -257,7 +309,7 @@ impl Inputs<'_> {
             });
             // The list above only names the blob; it is too long to publish.
         }
-        let packed = Packed::new(files, self.generation);
+        let packed = Packed::new(files, FOLDS, self.generation, self.encrypt, None)?;
         for (name, span) in &packed.spans {
             match name.strip_prefix(INDEX_FILE) {
                 Some(file) => {

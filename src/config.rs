@@ -704,6 +704,14 @@ pub struct SyncConfig {
     pub exclude: Vec<String>,
     /// With `exclude`, still publish sessions whose folder is not known (default false).
     pub allow_unknown_folders: Option<bool>,
+    /// Client-side encryption key (`mxk1...` private key for read/full machines, or `mxp1...`
+    /// public key for push-only sandboxes). Can also be set via `MEMEX_SYNC_ENCRYPTION_KEY`.
+    #[serde(default, skip_serializing)]
+    pub encryption_key: Option<String>,
+    /// Additional private (`mxk1...`) keys for decrypting history encrypted before a key
+    /// rotation. Can also be set via comma-separated `MEMEX_SYNC_DECRYPTION_KEYS`.
+    #[serde(default, skip_serializing)]
+    pub decryption_keys: Vec<String>,
 }
 
 /// `[dream]`: the offline pass that consolidates agent history into cited dreams. Opt-in:

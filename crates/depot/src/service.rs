@@ -275,8 +275,19 @@ impl<S: Store> Depot<S> {
                 format!("expected generation {expected}, got {}", head.generation),
             ));
         }
-        if machine != FOLDS && !head.folds.is_empty() {
+        if machine != FOLDS && (!head.folds.is_empty() || !head.folded_origins.is_empty()) {
             return Err(Reply::error(400, "only the shared head holds folds"));
+        }
+        if head.manifest.is_some()
+            && (!head.meta.is_null()
+                || !head.files.is_empty()
+                || !head.data.is_empty()
+                || !head.folds.is_empty())
+        {
+            return Err(Reply::error(
+                400,
+                "a head with a manifest must not also carry plaintext index fields",
+            ));
         }
         for (name, span) in spans(&head) {
             let fits = head.blobs.get(&span.blob).is_some_and(|blob| {
@@ -381,7 +392,9 @@ impl<S: Store> Depot<S> {
                 .filter_map(|part| part_key(machine, &entry.blob, &part.to_string()).ok())
         });
         let _ = self.delete_all(parts).await;
-        if machine == FOLDS && head.folds != previous.folds {
+        if machine == FOLDS
+            && (head.folds != previous.folds || head.folded_origins != previous.folded_origins)
+        {
             let _ = self.forget_removals(&head).await;
         }
         if !foreign.is_empty() {
@@ -474,7 +487,7 @@ impl<S: Store> Depot<S> {
 
     /// The live heads whose exact contents `shared` holds as folds.
     async fn folded_heads(&self, shared: &Head) -> Result<Vec<Head>, Reply> {
-        if shared.folds.is_empty() {
+        if shared.folds.is_empty() && shared.folded_origins.is_empty() {
             return Ok(Vec::new());
         }
         if origins(shared).any(|(machine, ..)| machine == FOLDS || !valid_name(machine)) {
@@ -658,7 +671,8 @@ fn spans(head: &Head) -> impl Iterator<Item = (&str, &FileSpan)> {
 }
 
 fn origins(head: &Head) -> impl Iterator<Item = (&str, u64, u64)> {
-    head.folds
+    let plain = head
+        .folds
         .iter()
         .flat_map(|fold| &fold.origins)
         .map(|origin| {
@@ -667,7 +681,15 @@ fn origins(head: &Head) -> impl Iterator<Item = (&str, u64, u64)> {
                 origin.generation,
                 origin.committed_at_ms,
             )
-        })
+        });
+    let encrypted = head.folded_origins.iter().map(|origin| {
+        (
+            origin.machine.as_str(),
+            origin.generation,
+            origin.committed_at_ms,
+        )
+    });
+    plain.chain(encrypted)
 }
 
 fn internal(error: impl std::fmt::Display) -> Reply {
