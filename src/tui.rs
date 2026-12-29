@@ -1,4 +1,5 @@
 use crate::analytics::{AnalyticsStore, ProjectGrouping, SessionRow, analytics_path};
+use crate::ansi::strip_ansi;
 use crate::config::{Paths, UserConfig};
 use crate::index::{QueryOptions, SearchIndex};
 use crate::ingest::{IngestOptions, ingest_if_stale};
@@ -4482,7 +4483,7 @@ fn session_result_line(
         .is_some_and(|k| k != "main");
     if session.snippet.is_empty() {
         if let Some(label) = session.label.as_deref().filter(|s| !s.is_empty()) {
-            let mut detail = truncate_middle(label, detail_width);
+            let mut detail = truncate_middle(&strip_ansi_and_controls(label), detail_width);
             if is_subagent {
                 // Prepend a subtle subagent indicator; keep width calculation simple
                 detail = format!("[sub] {detail}");
@@ -5699,7 +5700,7 @@ fn enrich_session_titles(index: &SearchIndex, sessions: &mut [SessionSummary]) {
                 &session.source_path,
                 opening.as_deref(),
             )
-            .map(|title| summarize(&title, 120))
+            .map(|title| summarize(&strip_ansi(&title), 120))
             .unwrap_or_default();
     }
 }
@@ -5857,7 +5858,7 @@ fn add_record_to_session(
             hit_count: 0,
             top_score: score,
             title: String::new(),
-            snippet: crate::cli::match_preview(&record.text, matchers, 160),
+            snippet: String::new(),
             source_path: record.source_path.clone(),
             source_dir: parent_dir(&record.source_path),
             label: None,
@@ -5875,11 +5876,11 @@ fn add_record_to_session(
     if record.ts > entry.last_ts {
         entry.last_ts = record.ts;
     }
-    if score >= entry.top_score {
+    if entry.hit_count == 1 || score >= entry.top_score {
         entry.top_score = score;
         entry.best_record_id = Some(crate::retrieval::canonical_record_id(&record));
         entry.best_record_source = Some(record.source);
-        let snippet = crate::cli::match_preview(&record.text, matchers, 160);
+        let snippet = crate::cli::match_preview(&strip_ansi(&record.text), matchers, 160);
         if !snippet.is_empty() {
             entry.snippet = snippet;
         }
@@ -5934,7 +5935,7 @@ fn add_located_record_to_session(
         hit_count: 0,
         top_score: score,
         title: String::new(),
-        snippet: crate::cli::match_preview(&record.text, matchers, 160),
+        snippet: String::new(),
         source_path: source_path.clone(),
         source_dir: parent_dir(&source_path),
         label: None,
@@ -5949,12 +5950,12 @@ fn add_located_record_to_session(
         entry.conversation_kind = record_kind;
     }
     entry.last_ts = entry.last_ts.max(record.ts);
-    if score >= entry.top_score {
+    if entry.hit_count == 1 || score >= entry.top_score {
         entry.top_score = score;
         entry.best_record_id = Some(crate::retrieval::canonical_record_id(&record));
         entry.best_record_source = Some(record.source);
         entry.matched_in = matched_in;
-        let snippet = crate::cli::match_preview(&record.text, matchers, 160);
+        let snippet = crate::cli::match_preview(&strip_ansi(&record.text), matchers, 160);
         if !snippet.is_empty() {
             entry.snippet = snippet;
         }
@@ -6097,6 +6098,7 @@ fn run_search_request(
                 min_score: None,
                 project_grouping: Some(request.grouping),
                 text_limit: Some(crate::machine::SEARCH_TEXT_BUDGET),
+                strip_ansi: true,
                 tags,
             },
             &crate::search::Selection::conversations(RESULT_LIMIT, request.kind),
@@ -6362,37 +6364,25 @@ fn build_detail_lines_from_records(
                 if matchers.is_empty() {
                     lines.push(PreviewLine::Text("no valid query terms".to_string()));
                 } else {
-                    let mut matches_all = false;
-                    let mut matches_non_tools = false;
-                    for record in records.iter() {
-                        if matches_any(&record.text, &matchers) {
-                            matches_all = true;
-                            if !is_tool_role(&record.role) {
-                                matches_non_tools = true;
-                            }
-                        }
-                    }
+                    let mut hidden_match = false;
                     let mut indices = Vec::new();
                     for (idx, record) in records.iter().enumerate() {
-                        if !show_tools && is_tool_role(&record.role) {
+                        if !matches_any(&strip_ansi(&record.text), &matchers) {
                             continue;
                         }
-                        if matches_any(&record.text, &matchers) {
+                        if !show_tools && is_tool_role(&record.role) {
+                            hidden_match = true;
+                        } else {
                             indices.push(idx);
                         }
                     }
                     if indices.is_empty() {
-                        if !matches_all {
-                            lines.push(PreviewLine::Text(
-                                "no literal matches (search matched via tokenizer)".to_string(),
-                            ));
-                        } else if !show_tools && !matches_non_tools {
-                            lines.push(PreviewLine::Text(
-                                "matches only in tool messages (press t to show)".to_string(),
-                            ));
+                        let message = if hidden_match {
+                            "matches only in tool messages (press t to show)"
                         } else {
-                            lines.push(PreviewLine::Text("no matches in session".to_string()));
-                        }
+                            "no literal matches (search matched via tokenizer)"
+                        };
+                        lines.push(PreviewLine::Text(message.to_string()));
                     } else {
                         let mut last_added: Option<usize> = None;
                         for idx in indices {
@@ -6759,14 +6749,7 @@ fn append_record_with_markdown(
         ts,
         highlight,
     });
-    let preview_text = record_preview_text(record);
-    let text = if preview_text.len() > MAX_MESSAGE_CHARS {
-        let trimmed = summarize(&preview_text, MAX_MESSAGE_CHARS);
-        Cow::Owned(format!("{trimmed} …"))
-    } else {
-        preview_text
-    };
-    let sanitized = sanitize_preview_lines(&text);
+    let sanitized = sanitize_preview_lines(&record_preview_text(record));
     if sanitized.is_empty() {
         lines.push(PreviewLine::Text("<empty>".to_string()));
     } else if render_markdown && supports_markdown_preview(role) {
@@ -6809,7 +6792,15 @@ fn append_markdown(lines: &mut Vec<PreviewLine>, markdown: &str) {
 }
 
 fn sanitize_preview_lines(text: &str) -> Vec<String> {
-    text.split('\n').map(strip_ansi_and_controls).collect()
+    // A control string can span lines or cross the preview cutoff.
+    let text = strip_ansi(text);
+    let text = if text.len() > MAX_MESSAGE_CHARS {
+        let trimmed = summarize(&text, MAX_MESSAGE_CHARS);
+        Cow::Owned(format!("{trimmed} …"))
+    } else {
+        text
+    };
+    text.split('\n').map(strip_controls).collect()
 }
 
 fn record_preview_text(record: &Record) -> Cow<'_, str> {
@@ -7037,25 +7028,13 @@ fn render_preview_line<'a>(line: &'a PreviewLine, theme: &Theme) -> Line<'a> {
 }
 
 fn strip_ansi_and_controls(line: &str) -> String {
+    strip_controls(&strip_ansi(line))
+}
+
+fn strip_controls(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
     let mut count = 0usize;
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            if matches!(chars.peek(), Some('[')) {
-                chars.next();
-                loop {
-                    match chars.next() {
-                        Some(c) if !c.is_ascii_alphabetic() => continue,
-                        Some(_) | None => break,
-                    }
-                }
-            }
-            continue;
-        }
-        if ch == '\r' {
-            continue;
-        }
+    for ch in line.chars() {
         if ch == '\t' {
             out.push(' ');
             count += 1;
@@ -8375,7 +8354,12 @@ cat '{peers}'/"$host.response"
         paths.ensure_dirs().unwrap();
         let index = SearchIndex::open_or_create_for_ingest(&paths.index).unwrap();
         let mut writer = index.writer().unwrap();
+        let long_link = format!(
+            "\x1b]8;;https://example.com/{}\x07needle\x1b]8;;\x07",
+            "x".repeat(3000)
+        );
         for (id, session, role, text) in [
+            (6, "session-link", "assistant", long_link.as_str()),
             (1, "session-a", "assistant", "background context"),
             (2, "session-a", "tool", "needle needle tool output"),
             (
@@ -8434,7 +8418,14 @@ cat '{peers}'/"$host.response"
             20,
         )
         .unwrap();
-        assert_eq!(actual.hits.len(), 3);
+        assert_eq!(actual.hits.len(), 4);
+        let link_index = actual
+            .hits
+            .iter()
+            .position(|h| h.record.session_id == "session-link")
+            .unwrap();
+        assert_eq!(actual.snippets[link_index], "needle");
+        assert_eq!(actual.hits[link_index].record.text, long_link);
         assert!(actual.hits.iter().any(|hit| hit.record.role == "tool"));
         for ((hit, snippet), summary) in actual.hits.iter().zip(&actual.snippets).zip(expected) {
             assert_eq!(
@@ -8486,6 +8477,54 @@ cat '{peers}'/"$host.response"
                 kind: "subagent".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn transcript_matches_use_visible_text_and_respect_tool_visibility() {
+        let visible = record("tool_result", "nee\x1b[31mdle\x1b[0m");
+        let hidden = record("user", "\x1b]8;;https://needle\x07label\x1b]8;;\x07");
+        let mut sessions = HashMap::new();
+        add_record_to_session(&mut sessions, 1.0, visible.clone(), &[]);
+        let session = sessions.values().next().unwrap();
+        let detail = |records, tools| {
+            build_detail_lines_from_records(records, session, PreviewMode::Matches, "needle", tools)
+                .unwrap()
+        };
+        let has = |lines: &[PreviewLine], prefix: &str| {
+            lines
+                .iter()
+                .any(|line| matches!(line, PreviewLine::Text(text) if text.starts_with(prefix)))
+        };
+        assert!(has(
+            &detail(vec![hidden.clone()], true),
+            "no literal matches"
+        ));
+        assert!(has(
+            &detail(vec![hidden, visible.clone()], false),
+            "matches only in tool messages"
+        ));
+        assert!(has(&detail(vec![visible], true), "needle"));
+    }
+
+    #[test]
+    fn transcript_controls_are_stripped_before_rendering_and_truncation() {
+        let link = format!(
+            "\x1b]8;;https://example.com/{}\x07hello\x1b]8;;\x1b\\",
+            "x".repeat(200)
+        );
+        let text = format!("{link}\t\x1b[200~12345 \x1b[2@世界\x1b[201~\x1bPdata\nmore\x1b\\!");
+        let hit = record("tool_result", &text);
+        let mut lines = Vec::new();
+        append_record(&mut lines, &hit, false);
+        assert!(matches!(&lines[1], PreviewLine::Text(value) if value == "hello 12345 世界!"));
+        let mut sessions = HashMap::new();
+        add_record_to_session(&mut sessions, 1.0, hit, &build_matchers("hello").unwrap());
+        let summary = sessions.values_mut().next().unwrap();
+        assert_eq!(summary.snippet, "hello 12345 世界!");
+        summary.snippet.clear();
+        summary.label = Some(link);
+        let line = session_result_line(summary, &[], 8, 10, &Theme::new());
+        assert_eq!(line.spans.last().unwrap().content, "hello");
     }
 
     #[test]

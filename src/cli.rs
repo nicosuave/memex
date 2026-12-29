@@ -4523,6 +4523,7 @@ fn collect_search_with_auto_index(
             min_score,
             project_grouping: None,
             text_limit,
+            strip_ansi: false,
             tags: normalize_tags(&tags)?,
         },
         &crate::search::Selection {
