@@ -112,6 +112,9 @@ jobs:
           mbx test --locked --lib lease::tests
           mbx test --locked --lib cli::windows_task::tests
 
+      - name: Test Windows TUI keyboard events
+        run: mbx test --locked --lib tui::tests::key_releases_do_not_edit_search_or_quit_but_repeats_work -- --exact
+
       - name: Test vector storage
         run: mbx test --locked --lib vector::tests
 

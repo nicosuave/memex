@@ -3010,6 +3010,11 @@ fn run_loop(terminal: &mut TuiTerminal, app: &mut App) -> Result<()> {
 }
 
 fn handle_key(key: KeyEvent, terminal: &mut TuiTerminal, app: &mut App) -> Result<bool> {
+    // Windows reports key-up separately. Return to the drain loop's poll
+    // so a release never blocks pending searches or consumes another key.
+    if key.is_release() {
+        return Ok(false);
+    }
     app.text_selection = None;
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(
@@ -7619,7 +7624,6 @@ fn list_index_from_mouse(pos: ratatui::layout::Position, area: Rect, len: usize)
 mod tests {
     use super::*;
     use crate::types::{RecordLinks, SourceKind};
-    #[cfg(unix)]
     use ratatui::{TerminalOptions, Viewport};
     use ratatui::{backend::TestBackend, buffer::Buffer, widgets::Widget};
     use std::hint::black_box;
@@ -7664,6 +7668,40 @@ mod tests {
             },
         );
         (tmp, app)
+    }
+
+    #[test]
+    fn key_releases_do_not_edit_search_or_quit_but_repeats_work() {
+        use crossterm::event::KeyEventKind::{Press, Release, Repeat};
+
+        let (_tmp, mut app) = test_app();
+        #[cfg(unix)]
+        let writer = std::fs::File::create("/dev/null").unwrap();
+        #[cfg(not(unix))]
+        let writer = std::io::stdout();
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(writer),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap();
+        for (code, kind, query) in [
+            (KeyCode::Char('a'), Press, "a"),
+            (KeyCode::Char('a'), Release, "a"),
+            (KeyCode::Char('b'), Press, "ab"),
+            (KeyCode::Char('b'), Repeat, "abb"),
+            (KeyCode::Char('b'), Release, "abb"),
+            (KeyCode::Backspace, Press, "ab"),
+            (KeyCode::Backspace, Repeat, "a"),
+            (KeyCode::Backspace, Release, "a"),
+        ] {
+            let key = KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+            assert!(!handle_key(key, &mut terminal, &mut app).unwrap());
+            assert_eq!(app.query, query);
+        }
+        let quit = KeyEvent::new_with_kind(KeyCode::Char('c'), KeyModifiers::CONTROL, Release);
+        assert!(!handle_key(quit, &mut terminal, &mut app).unwrap());
     }
 
     #[test]
