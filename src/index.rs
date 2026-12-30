@@ -18,6 +18,7 @@ pub(crate) use published::{HotRanges, hot_ranges_in};
 pub(crate) use remote::{RemoteDirectory, deletion_list, in_parallel, merge_all, stub_store};
 
 use crate::state::SessionScope;
+use crate::tokenizer;
 use crate::types::{Record, RecordLinks, SourceFilter};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -870,6 +871,7 @@ impl SearchIndex {
         } else {
             Index::create(directory, build_schema()?, docstore_settings())?
         };
+        tokenizer::register(&index);
         Ok(Self {
             fields: load_fields(index.schema())?,
             index,
@@ -896,6 +898,7 @@ impl SearchIndex {
 
     fn open_legacy(dir: &Path, writable: bool) -> Result<Self> {
         let index = Index::open_in_dir(dir)?;
+        tokenizer::register(&index);
         if !schema_is_current(&index.schema()) {
             return Err(stale_schema_error(dir));
         }
@@ -955,16 +958,15 @@ impl SearchIndex {
         } else {
             ingest_writer_threads(input_bytes)
         };
+        let index = tokenizer::for_writer(&self.index);
         let writer = match threads {
             Some(1) => {
                 crate::profiling::count!("lexical.single_thread_batches", 1);
-                self.index.writer_with_num_threads(1, 64_000_000)?
+                index.writer_with_num_threads(1, 64_000_000)?
             }
-            Some(threads) => self
-                .index
-                .writer_with_num_threads(threads, INGEST_MEMORY_BUDGET_BYTES)?,
-            None if self.bulk_rebuild => self.index.writer(REBUILD_MEMORY_BUDGET_BYTES)?,
-            None => self.index.writer(INGEST_MEMORY_BUDGET_BYTES)?,
+            Some(threads) => index.writer_with_num_threads(threads, INGEST_MEMORY_BUDGET_BYTES)?,
+            None if self.bulk_rebuild => index.writer(REBUILD_MEMORY_BUDGET_BYTES)?,
+            None => index.writer(INGEST_MEMORY_BUDGET_BYTES)?,
         };
         if self.defer_merges {
             writer.set_merge_policy(Box::new(NoMergePolicy));
@@ -1004,6 +1006,7 @@ impl SearchIndex {
         snapshot_version: String,
     ) -> Result<Self> {
         let index = Index::open(directory.clone())?;
+        tokenizer::register(&index);
         if !schema_is_current(&index.schema()) {
             bail!("this index was written by an incompatible Memex version; update Memex");
         }
@@ -2784,6 +2787,7 @@ fn create_index_in_dir(dir: &Path) -> Result<SearchIndex> {
         .schema(schema.clone())
         .settings(docstore_settings())
         .create_in_dir(dir)?;
+    tokenizer::register(&index);
     let fields = load_fields(schema)?;
     Ok(SearchIndex {
         index,
@@ -2831,6 +2835,7 @@ fn open_sealed_generation(dir: &Path) -> Result<SearchIndex> {
         })
     };
     let index = Index::open(directory)?;
+    tokenizer::register(&index);
     if !schema_is_current(&index.schema()) {
         return Err(stale_schema_error(dir));
     }
@@ -3240,9 +3245,9 @@ fn build_schema_with_options(
     builder.add_text_field("role", STRING | STORED | FAST);
     builder.add_text_field("source", session_identity_options.clone());
 
-    // `en_stem` lowercases and applies the English Snowball stemmer, so a query for
-    // "migration" also matches "migrations" and "migrated". Existing indexes keep the
-    // tokenizer recorded in their on-disk schema until `memex index rebuild`.
+    // Keep the built-in name for old depot readers. The empty, unindexed marker
+    // below distinguishes folded generations from old en_stem indexes, including
+    // when sync groups segments by schema for merging.
     let text_indexing = TextFieldIndexing::default()
         .set_tokenizer("en_stem")
         .set_index_option(IndexRecordOption::WithFreqsAndPositions);
@@ -3268,6 +3273,7 @@ fn build_schema_with_options(
     builder.add_text_field("source_tool_assistant_uuid", STRING | STORED);
     builder.add_text_field("reader_metadata", STORED);
     builder.add_text_field("source_path", session_identity_options);
+    builder.add_text_field(tokenizer::FOLDED_STEM, TextOptions::default());
 
     Ok(builder.build())
 }
@@ -5617,6 +5623,96 @@ mod tests {
         assert_eq!(search_text_count(&index, "migrated"), 1);
         assert_eq!(search_text_count(&index, "Databases"), 1);
         assert_eq!(search_text_count(&index, "rollback"), 0);
+    }
+
+    #[test]
+    fn text_search_ignores_accents_after_reopening() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        {
+            let index = SearchIndex::open_or_create(tmp.path()).expect("index");
+            let mut writer = index.writer().expect("writer");
+            for (id, text) in [(1, "cambié la batería"), (2, "bateria nova")] {
+                index
+                    .add_record(&mut writer, &test_record(id, text))
+                    .expect("add record");
+            }
+            writer.commit().expect("commit");
+        }
+
+        let index = SearchIndex::open_or_create(tmp.path()).expect("reopen");
+        assert_eq!(search_text_count(&index, "bateria"), 2);
+        assert_eq!(search_text_count(&index, "BATERÍA"), 2);
+        assert_eq!(search_text_count(&index, "\"cambie la bateria\""), 1);
+    }
+
+    #[test]
+    fn accent_folding_keeps_published_phrases_searchable_by_legacy_readers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = SearchIndex::open_or_create_for_ingest(tmp.path()).unwrap();
+        let mut writer = index.writer().unwrap();
+        for (id, text) in [
+            (1, "cambié la batería hoy"),
+            (2, "cambie la bateri\u{301}a hoy"),
+            (3, "cambie la bateria hoy"),
+        ] {
+            index
+                .add_record(&mut writer, &test_record(id, text))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        index.publish_generation().unwrap();
+
+        // Open the published files without any Memex tokenizers, like a pre-folding depot client.
+        let published = SearchIndex::published_files(tmp.path()).unwrap();
+        let old = &published.index;
+        let parser = tantivy::query::QueryParser::for_index(
+            old,
+            vec![old.schema().get_field("text").unwrap()],
+        );
+        let searcher = old.reader().unwrap().searcher();
+        for (query, count) in [
+            ("hoy", 3),
+            ("\"cambié la batería hoy\"", 1),
+            ("\"cambie la bateria hoy\"", 3),
+        ] {
+            assert_eq!(
+                searcher
+                    .search(
+                        &parser.parse_query(query).unwrap(),
+                        &tantivy::collector::Count
+                    )
+                    .unwrap(),
+                count,
+                "{query}"
+            );
+        }
+        let current = SearchIndex::open_existing(tmp.path()).unwrap();
+        assert_eq!(
+            search_text_count(&current, "\"cambié la bateri\u{301}a hoy\""),
+            3
+        );
+    }
+
+    #[test]
+    fn index_built_with_en_stem_stays_searchable_and_writable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut schema = serde_json::to_value(build_schema().unwrap()).unwrap();
+        schema
+            .as_array_mut()
+            .unwrap()
+            .retain(|field| field["name"] != tokenizer::FOLDED_STEM);
+        let schema: Schema = serde_json::from_value(schema).unwrap();
+        drop(Index::create_in_dir(tmp.path(), schema).expect("en_stem index"));
+
+        let index = SearchIndex::open_or_create(tmp.path()).expect("index");
+        let mut writer = index.writer().expect("writer");
+        index
+            .add_record(&mut writer, &test_record(1, "cambié la batería"))
+            .expect("add record");
+        writer.commit().expect("commit");
+        assert_eq!(search_text_count(&index, "batería"), 1);
+        assert_eq!(search_text_count(&index, "bateria"), 0);
     }
 
     #[test]

@@ -52,6 +52,7 @@ sha2 = "0.10"
 signal-hook = "0.3"
 simd-json = { version = "0.13", features = ["serde"] }
 tantivy = { version = "0.22", features = ["quickwit", "zstd-compression"] }
+unicode-normalization = "0.1"
 usearch = "2"
 toml = "0.8"
 toml_edit = "0.22"

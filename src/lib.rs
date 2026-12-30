@@ -39,6 +39,7 @@ pub(crate) mod sqlite;
 pub mod state;
 pub mod sync;
 mod text_window;
+mod tokenizer;
 pub mod transfer;
 pub mod tui;
 pub mod types;

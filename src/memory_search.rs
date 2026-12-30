@@ -11,6 +11,7 @@ use crate::memory::{
     MemorySnapshot, MemoryStore, reparse_memory_document,
 };
 use crate::read_budget::{ContentContinuation, ContentPage, ReadField};
+use crate::tokenizer;
 use crate::types::SourceKind;
 use crate::vector::VectorIndex;
 use anyhow::{Context, Result, anyhow, bail};
@@ -429,6 +430,10 @@ fn search_memory_with_cache(
                 .then_with(|| left.0.cmp(&right.0))
         });
     }
+    let mut matchers = Vec::new();
+    for query in &queries {
+        matchers.extend(crate::cli::build_matchers(query)?);
+    }
     let mut document_counts = HashMap::<&str, usize>::new();
     let mut hits = Vec::with_capacity(options.limit);
     for (vector_id, score) in ranked {
@@ -462,7 +467,7 @@ fn search_memory_with_cache(
             event_dates: document.event_dates.clone(),
             start_line: section.start_line,
             end_line: section.end_line,
-            snippet: make_snippet(&section.content, &queries),
+            snippet: make_snippet(&section.content, &matchers),
             text: options.include_text.then(|| section.content.clone()),
             refs: refs_for_lines(document, section.start_line, section.end_line),
             freshness,
@@ -990,13 +995,14 @@ impl LexicalMemoryIndex {
         let key = schema.add_u64_field("key", INDEXED | STORED);
         let stemmed = TextOptions::default().set_indexing_options(
             TextFieldIndexing::default()
-                .set_tokenizer("en_stem")
+                .set_tokenizer(tokenizer::FOLDED_STEM)
                 .set_index_option(IndexRecordOption::WithFreqsAndPositions),
         );
         let text = schema.add_text_field("text", stemmed.clone());
         let heading = schema.add_text_field("heading", stemmed.clone());
         let title = schema.add_text_field("title", stemmed);
         let index = Index::create_in_ram(schema.build());
+        tokenizer::register(&index);
         let mut writer = index.writer(15_000_000)?;
         for candidate in candidates {
             let document = &snapshot.documents[candidate.document];
@@ -1349,26 +1355,16 @@ fn source_freshness(document: &MemoryDocument) -> (MemoryFreshness, bool) {
     }
 }
 
-fn make_snippet(text: &str, queries: &[&str]) -> String {
-    let start_byte = queries
+fn make_snippet(text: &str, matchers: &[regex::Regex]) -> String {
+    let folded = tokenizer::FoldedText::new(text);
+    let start_byte = matchers
         .iter()
-        .flat_map(|query| query.split_whitespace())
-        .filter(|term| term.chars().count() >= 2)
-        .filter_map(|term| find_term(text, term))
+        .filter_map(|matcher| folded.matches(matcher).next())
+        .map(|hit| hit.start)
         .min()
         .unwrap_or(0);
     let start_char = text[..start_byte].chars().count().saturating_sub(120);
     char_range(text, start_char, SEARCH_SNIPPET_CHARS)
-}
-
-fn find_term(text: &str, term: &str) -> Option<usize> {
-    text.find(term).or_else(|| {
-        term.is_ascii().then(|| {
-            text.as_bytes()
-                .windows(term.len())
-                .position(|window| window.eq_ignore_ascii_case(term.as_bytes()))
-        })?
-    })
 }
 
 fn char_range(value: &str, offset: usize, count: usize) -> String {
@@ -1876,6 +1872,41 @@ mod tests {
         assert_eq!(hits[0].memory_id, "two");
         assert_ne!(hits[0].memory_id, hits[1].memory_id);
         assert!(hits.iter().all(|hit| !hit.changed_since_search));
+    }
+
+    #[test]
+    fn accent_folding_centers_memory_snippets_on_the_original_spelling() {
+        let temp = TempDir::new().unwrap();
+        let paths = Paths::new(Some(temp.path().join("store"))).unwrap();
+        let content = format!(
+            "{} cambié la bateri\u{301}a en Łódź",
+            "padding ".repeat(120)
+        );
+        write_snapshot(
+            &paths,
+            vec![document(
+                temp.path().join("one.md"),
+                "one",
+                "Notes",
+                100,
+                &[("a", &content)],
+            )],
+        );
+        for query in ["bateria", "BATERÍA", "lodz"] {
+            let hits = search_memory(
+                &paths,
+                &MemorySearchOptions {
+                    query: query.into(),
+                    ..MemorySearchOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert!(
+                hits[0].snippet.contains("bateri\u{301}a en Łódź"),
+                "{query}"
+            );
+        }
     }
 
     #[test]

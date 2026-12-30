@@ -4215,13 +4215,14 @@ fn match_context_spans(
         return Vec::new();
     }
     let chars: Vec<char> = text.chars().collect();
+    let folded = crate::tokenizer::FoldedText::new(text);
     let mut matches: Vec<(usize, usize, usize)> = matchers
         .iter()
         .enumerate()
         .flat_map(|(matcher_index, matcher)| {
-            matcher.find_iter(text).map(move |found| {
-                let start = text[..found.start()].chars().count();
-                let len = text[found.start()..found.end()].chars().count();
+            folded.matches(matcher).map(move |found| {
+                let start = text[..found.start].chars().count();
+                let len = text[found].chars().count();
                 (start, start + len, matcher_index)
             })
         })
@@ -6582,7 +6583,8 @@ fn build_matchers(query: &str) -> Result<Vec<regex::Regex>> {
     let mut terms = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for part in query.split_whitespace() {
-        let cleaned = part.trim_matches(|c: char| !c.is_alphanumeric());
+        let folded = crate::tokenizer::FoldedText::new(part);
+        let cleaned = folded.as_str().trim_matches(|c: char| !c.is_alphanumeric());
         if cleaned.len() < 2 {
             continue;
         }
@@ -6602,7 +6604,8 @@ fn build_matchers(query: &str) -> Result<Vec<regex::Regex>> {
 }
 
 fn matches_any(text: &str, matchers: &[regex::Regex]) -> bool {
-    matchers.iter().any(|re| re.is_match(text))
+    let folded = crate::tokenizer::FoldedText::new(text);
+    matchers.iter().any(|re| re.is_match(folded.as_str()))
 }
 
 fn append_records<'a, I>(lines: &mut Vec<PreviewLine>, records: I)
@@ -8759,11 +8762,8 @@ cat '{peers}'/"$host.response"
         app.query = "text:needlé".to_string();
         app.refresh_render_matchers();
         assert_eq!(app.render_matcher_query.as_deref(), Some("text:needlé"));
-        assert!(
-            app.render_matchers
-                .iter()
-                .any(|matcher| matcher.is_match("NEEDLÉ"))
-        );
+        assert!(matches_any("NEEDLÉ", &app.render_matchers));
+        assert!(matches_any("needle", &app.render_matchers));
         assert!(
             !app.render_matchers
                 .iter()
@@ -9391,6 +9391,20 @@ cat '{peers}'/"$host.response"
             SourceChoice::Claude,
             "codex"
         ));
+    }
+
+    #[test]
+    fn accent_folding_highlights_original_tui_text() {
+        let text = "界 café Straße en Łódź";
+        let matchers = build_matchers("strasse lodz").unwrap();
+        assert!(matches_any(text, &matchers));
+        let spans = match_context_spans(text, &matchers, 40, &Theme::new());
+        let bold: Vec<_> = spans
+            .iter()
+            .filter(|span| span.style.add_modifier.contains(Modifier::BOLD))
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(bold, ["Straße", "Łódź"]);
     }
 
     #[test]

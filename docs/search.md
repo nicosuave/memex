@@ -56,7 +56,7 @@ semantics. This applies to shared lexical retrieval used by CLI, MCP, native app
 
 For plain queries with four or more terms, conversational matches containing the
 whole phrase come first, even when the phrase is inside a long message. Phrase
-matching uses the index tokenizer (including case folding and stemming), not byte
+matching uses the index tokenizer (including case and accent folding and stemming), not byte
 equality. Four terms is an intent heuristic for remembered passages; shorter
 keyword searches use BM25, including passage scores for long tool results. Other matches keep the existing relevance
 bonuses and remain eligible after phrase matches. This priority is applied before
@@ -480,6 +480,10 @@ memex search "your query" --format text
 | Mixed | `search "term concept" --mode hybrid` |
 
 Lexical matching stems English words, so `migration` also finds `migrations` and `migrated`.
+It also ignores accents, so `bateria` and `batería` find the same records, including when the
+accent is a separate Unicode character. Run `memex index rebuild` on each machine with an
+older index to enable this for its history. Older depot clients can still search the
+rebuilt history. Memory and dream searches pick up accent folding immediately.
 Indexes built before stemming keep matching whole words until `memex index rebuild`; memory
 search stems immediately. The same rebuild stops indexing the `tool_input` and `tool_output`
 fields, which are stored for display only; their content is already searchable through `text`.
